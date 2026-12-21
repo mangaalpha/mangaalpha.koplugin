@@ -1,0 +1,972 @@
+#!/usr/bin/env python3
+"""Comprehensive contract unit tests for Schema v2 5-gate attestation,
+blast-radius calculation, dist package integrity, privacy scan denylist,
+and two-layer pre-push hook enforcement.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from lib import gate_attestation as ga  # noqa: E402
+
+
+def _run(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+    )
+    if check and proc.returncode != 0:
+        raise AssertionError(
+            f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
+
+
+def _git(repo: Path, *args: str) -> str:
+    return _run(["git", "-C", str(repo), *args], cwd=repo, check=True).stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test Bot")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "commit.gpgsign", "false")
+
+
+def _write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def _commit_all(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _populate_mini_plugin_repo(repo: Path, *, version: str = "0.1.0", include_kobo_shim: bool = True) -> None:
+    """Create a valid self-contained mini mangaalpha.koplugin repository."""
+    _init_git_repo(repo)
+    _write(
+        repo / ".gitignore",
+        "*.zip\ndist/\n__pycache__/\n*.pyc\n",
+    )
+    _write(
+        repo / ".luacheckrc",
+        'std = "luajit"\n'
+        'max_line_length = 140\n'
+        'read_globals = { "_" }\n'
+        'files["**/*_spec.lua"] = { std = "luajit+busted" }\n',
+    )
+    _write(
+        repo / "LICENSE",
+        "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n",
+    )
+    _write(
+        repo / "NOTICE",
+        "KOReader (AGPL-3.0)\nopdsforcomic.koplugin by hugo1120 (AGPL-3.0)\n",
+    )
+    _write(repo / "README.md", "# MangaAlpha KOReader Plugin (Test Fixture)\n")
+    _write(
+        repo / "_meta.lua",
+        'local _ = function(s) return s end\n'
+        'return {\n'
+        '    fullname = _("MangaAlpha"),\n'
+        '    description = _("Test plugin metadata"),\n'
+        f'    version = "{version}",\n'
+        '}\n',
+    )
+
+    # Top-level Lua files matching package-zip.sh whitelist
+    for mod in (
+        "main.lua",
+        "storage.lua",
+        "usb_auth.lua",
+        "launcher.lua",
+        "http_worker.lua",
+        "api_client.lua",
+        "diag_logger.lua",
+    ):
+        _write(repo / mod, f"local M = {{}}\nM.TEST_CONST = 42\nreturn M\n")
+
+    _write(repo / "ui" / "theme.lua", "local M = {}\nreturn M\n")
+    _write(repo / "reader" / "stream_reader.lua", "local M = {}\nreturn M\n")
+    _write(
+        repo / "docs" / "DECISIONS.md",
+        "# Decisions\n\n"
+        "## UD-01 Sovereign\n- **UD-01**: Test sovereign decision.\n\n"
+        "## AT-01 AI Trade-offs\n"
+        "| ID | Binding | Reason |\n"
+        "| :--- | :--- | :--- |\n"
+        "| **AT-01** | `main.lua: TEST_CONST = 42` | Fixture constant |\n",
+    )
+    _write(
+        repo / "spec" / "smoke_spec.lua",
+        'describe("smoke", function()\n'
+        '  it("passes", function()\n'
+        '    assert.is_true(true)\n'
+        '  end)\n'
+        'end)\n',
+    )
+    if include_kobo_shim:
+        _write(repo / "scripts" / "kobo-shim" / "fb_shim.c", "int kobo_shim_stub(void) { return 0; }\n")
+
+    # Copy real scripts from this repository into the fixture repo
+    for rel in (
+        "scripts/package-zip.sh",
+        "scripts/privacy-scan.py",
+        "scripts/verify-decisions.py",
+        "scripts/verify-dist-package.py",
+        "scripts/compute-required-gates.py",
+        "scripts/lib/gate_attestation.py",
+        "scripts/git-hooks/pre-push",
+    ):
+        src = REPO_ROOT / rel
+        dst = repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def _make_visual_manifest(directory: Path) -> tuple[Path, dict[str, str]]:
+    shots = {
+        "kobo_bookshelf.png": hashlib.sha256(b"shot-kobo-bookshelf").hexdigest(),
+        "kindle_reader.png": hashlib.sha256(b"shot-kindle-reader").hexdigest(),
+        "android_settings.png": hashlib.sha256(b"shot-android-settings").hexdigest(),
+    }
+    manifest = {
+        "schema_version": 2,
+        "screenshots": [{"path": name, "sha256": digest} for name, digest in shots.items()],
+    }
+    manifest_path = directory / "visual_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest_path, shots
+
+
+def _build_valid_audit_report(shots: dict[str, str], *, use_prefix_for_first: bool = True) -> str:
+    items = list(shots.items())
+    shot_lines = []
+    for idx, (name, sha) in enumerate(items):
+        shown = sha[:12] if (use_prefix_for_first and idx == 0) else sha
+        shot_lines.append(f"- [x] `{name}` sha256=`{shown}` (0 FAIL / 0 failed)")
+    return "\n".join(
+        [
+            "# 3-Platform Visual Audit Report",
+            "",
+            "## Screenshot Hashes",
+            *shot_lines,
+            "",
+            "## 7-Dimension Inspection",
+            "- [x] D1 (维度 1): Layout & safe area — PASS (0 FAIL)",
+            "- [x] D2 (维度 2): Contrast & grayscale dithering — PASS",
+            "- [x] D3 (维度 3): Typography & CJK legibility — PASS",
+            "- [x] D4 (维度 4): Cover aspect ratio & borders — PASS",
+            "- [x] D5 (维度 5): Reader page fit & RTL parity — PASS",
+            "- [x] D6 (维度 6): Modal/drawer z-order & focus — PASS",
+            "- [x] D7 (维度 7): 0 failed assertions & zero clipping — PASS",
+            "",
+            "## Sign-Off",
+            "- 一级审查（Neon）: PASS | Job ID: `account-1-20261221-120000-abcdef`",
+            "- 二级复核（主控 / Coordinator）: 批准放行 (APPROVED)",
+            "",
+        ]
+    )
+
+
+class TestComputeRequiredGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-gates-")
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        _populate_mini_plugin_repo(self.repo, version="0.1.0", include_kobo_shim=True)
+        self.c1 = _commit_all(self.repo, "initial plugin baseline")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_compute(self, *extra_args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["KO_AUTO_BASE_SKIP_GH"] = "1"
+        return _run(
+            [sys.executable, str(SCRIPTS_DIR / "compute-required-gates.py"), "--repo", str(self.repo), *extra_args],
+            cwd=self.repo,
+            env=env,
+            check=check,
+        )
+
+    def test_empty_tree_first_release_triggers_all_five_gates(self) -> None:
+        proc = self._run_compute("--auto-base", "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["base_source"], "empty_tree")
+        self.assertEqual(data["base_sha"], ga.EMPTY_TREE_SHA)
+        self.assertEqual(data["required_gates"], list(ga.GATE_ORDER))
+        self.assertEqual(data["required_gcp_stages"], list(ga.GCP_STAGE_ORDER))
+
+    def test_docs_only_change_triggers_only_fast_ci(self) -> None:
+        _write(self.repo / "docs" / "NOTES.md", "# Docs only\n")
+        c2 = _commit_all(self.repo, "docs update")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["required_gates"], ["fast_ci"])
+        self.assertEqual(data["required_gcp_stages"], [])
+
+    def test_spec_lua_change_does_not_falsely_match_root_lua_rule(self) -> None:
+        _write(self.repo / "spec" / "extra_spec.lua", "describe('x', function() end)\n")
+        c2 = _commit_all(self.repo, "test-only lua")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["required_gates"], ["fast_ci"])
+        self.assertEqual(data["required_gcp_stages"], [])
+
+    def test_kobo_shim_change_triggers_visual_and_c_shim_asan_only(self) -> None:
+        _write(self.repo / "scripts" / "kobo-shim" / "fb_shim.c", "int kobo_shim_stub(void) { return 1; }\n")
+        c2 = _commit_all(self.repo, "update kobo shim")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(
+            data["required_gates"],
+            ["fast_ci", "eink_3platform_real_visual", "gcp_arm64_heavy"],
+        )
+        self.assertEqual(data["required_gcp_stages"], ["c-shim-asan"])
+
+    def test_fuzz_change_triggers_fuzz_soak_and_arm64_fuzz_lowram(self) -> None:
+        _write(self.repo / "scripts" / "fuzz" / "seed.lua", "return {}\n")
+        c2 = _commit_all(self.repo, "add fuzz seed")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(
+            data["required_gates"],
+            ["fast_ci", "lua_ffi_fuzz_soak", "gcp_arm64_heavy"],
+        )
+        self.assertEqual(data["required_gcp_stages"], ["arm64-lua-fuzz", "arm64-lowram-soak"])
+
+    def test_include_release_gates_forces_all_gates_and_stages(self) -> None:
+        _write(self.repo / "docs" / "NOTES.md", "# Docs only\n")
+        c2 = _commit_all(self.repo, "docs update")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--include-release-gates", "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["required_gates"], list(ga.GATE_ORDER))
+        self.assertEqual(data["required_gcp_stages"], list(ga.GCP_STAGE_ORDER))
+
+    def test_no_manual_record_receipt_cli_backdoor(self) -> None:
+        proc = self._run_compute("--record-receipt", "fast_ci", check=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unrecognized arguments", proc.stderr)
+
+
+class TestGateAttestationHmacAndInheritance(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-attest-")
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.receipts = self.root / "receipts"
+        self.repo.mkdir()
+        _populate_mini_plugin_repo(self.repo, version="0.1.0", include_kobo_shim=True)
+        self.c1 = _commit_all(self.repo, "baseline c1")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_permissions_dirty_guard_and_hmac_tamper_detection(self) -> None:
+        # Dirty worktree must be rejected by default
+        _write(self.repo / "docs" / "UNTRACKED.md", "dirty\n")
+        with self.assertRaises(ga.DirtyWorktreeError):
+            ga.record_gate_receipt(
+                self.repo,
+                "fast_ci",
+                runner="scripts/verify-fast-ci.sh",
+                receipts_dir=self.receipts,
+            )
+        (self.repo / "docs" / "UNTRACKED.md").unlink()
+
+        # Clean issuance works and sets 0700/0600 permissions
+        ga.record_gate_receipt(
+            self.repo,
+            "fast_ci",
+            runner="scripts/verify-fast-ci.sh",
+            receipts_dir=self.receipts,
+        )
+        dir_mode = stat.S_IMODE(self.receipts.stat().st_mode)
+        key_mode = stat.S_IMODE((self.receipts / ".hmac_key").stat().st_mode)
+        rcpt_path = self.receipts / f"{self.c1}.json"
+        rcpt_mode = stat.S_IMODE(rcpt_path.stat().st_mode)
+        self.assertEqual(dir_mode, 0o700)
+        self.assertEqual(key_mode, 0o600)
+        self.assertEqual(rcpt_mode, 0o600)
+
+        # Valid receipt passes verification
+        ver = ga.verify_receipts(self.repo, ["fast_ci"], [], receipts_dir=self.receipts)
+        self.assertTrue(ver["ok"])
+
+        # Tampering any field in receipt immediately fails verification
+        raw = json.loads(rcpt_path.read_text(encoding="utf-8"))
+        raw["gates"]["fast_ci"]["runner"] = "tampered-runner"
+        rcpt_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        ver_tampered = ga.verify_receipts(self.repo, ["fast_ci"], [], receipts_dir=self.receipts)
+        self.assertFalse(ver_tampered["ok"])
+        self.assertTrue(ver_tampered["errors"])
+
+        # Re-issue cleanly in a fresh receipts dir and test tampering .hmac_key
+        rdir2 = self.root / "receipts2"
+        ga.record_gate_receipt(
+            self.repo,
+            "fast_ci",
+            runner="scripts/verify-fast-ci.sh",
+            receipts_dir=rdir2,
+        )
+        self.assertTrue(ga.verify_receipts(self.repo, ["fast_ci"], [], receipts_dir=rdir2)["ok"])
+        (rdir2 / ".hmac_key").write_text("0" * 64 + "\n", encoding="utf-8")
+        ver_bad_key = ga.verify_receipts(self.repo, ["fast_ci"], [], receipts_dir=rdir2)
+        self.assertFalse(ver_bad_key["ok"])
+        self.assertTrue(ver_bad_key["errors"])
+
+    def test_exact_head_non_inheritance_and_anti_shadowing_inheritance(self) -> None:
+        # Issue fast_ci, dist_package_integrity, and lua_ffi_fuzz_soak on c1
+        ga.record_gate_receipt(self.repo, "fast_ci", runner="scripts/verify-fast-ci.sh", receipts_dir=self.receipts)
+        ga.record_gate_receipt(
+            self.repo, "dist_package_integrity", runner="scripts/verify-dist-package.py", receipts_dir=self.receipts
+        )
+        ga.record_gate_receipt(
+            self.repo, "lua_ffi_fuzz_soak", runner="scripts/run-fuzz-and-soak.sh", receipts_dir=self.receipts
+        )
+
+        # c2 touches only docs/ -> fast_ci & dist_package_integrity MUST NOT inherit, lua_ffi_fuzz_soak MUST inherit
+        _write(self.repo / "docs" / "CHANGELOG.md", "notes\n")
+        c2 = _commit_all(self.repo, "docs only c2")
+
+        ver_c2 = ga.verify_receipts(
+            self.repo,
+            ["fast_ci", "dist_package_integrity", "lua_ffi_fuzz_soak"],
+            [],
+            receipts_dir=self.receipts,
+            head_ref=c2,
+        )
+        self.assertFalse(ver_c2["ok"])
+        self.assertFalse(ver_c2["gates"]["fast_ci"]["covered"])
+        self.assertFalse(ver_c2["gates"]["dist_package_integrity"]["covered"])
+        self.assertTrue(ver_c2["gates"]["lua_ffi_fuzz_soak"]["covered"])
+        self.assertEqual(ver_c2["gates"]["lua_ffi_fuzz_soak"]["source"], "ancestor")
+        self.assertEqual(ver_c2["gates"]["lua_ffi_fuzz_soak"]["source_commit"], self.c1)
+
+        # c3 touches controlled Lua file -> lua_ffi_fuzz_soak inheritance MUST immediately invalidate
+        _write(self.repo / "main.lua", "local M = {}\nM.TEST_CONST = 42\nM.CHANGED = true\nreturn M\n")
+        c3 = _commit_all(self.repo, "touch main.lua c3")
+        ver_c3 = ga.verify_receipts(
+            self.repo,
+            ["lua_ffi_fuzz_soak"],
+            [],
+            receipts_dir=self.receipts,
+            head_ref=c3,
+        )
+        self.assertFalse(ver_c3["ok"])
+        self.assertFalse(ver_c3["gates"]["lua_ffi_fuzz_soak"]["covered"])
+
+        # Anti-shadowing: c4 reverts main.lua back + edits docs; c1 MUST STILL NOT be inherited because c3 touched main.lua
+        _write(self.repo / "main.lua", "local M = {}\nM.TEST_CONST = 42\nreturn M\n")
+        _write(self.repo / "docs" / "CHANGELOG.md", "notes 2\n")
+        c4 = _commit_all(self.repo, "revert main.lua in c4")
+        ver_c4 = ga.verify_receipts(
+            self.repo,
+            ["lua_ffi_fuzz_soak"],
+            [],
+            receipts_dir=self.receipts,
+            head_ref=c4,
+        )
+        self.assertFalse(ver_c4["ok"])
+        self.assertFalse(ver_c4["gates"]["lua_ffi_fuzz_soak"]["covered"])
+
+
+class TestVisualAuditAndGcpHeavy(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-vis-gcp-")
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.receipts = self.root / "receipts"
+        self.artifacts = self.root / "artifacts"
+        self.repo.mkdir()
+        self.artifacts.mkdir()
+        _populate_mini_plugin_repo(self.repo, version="0.1.0", include_kobo_shim=True)
+        self.c1 = _commit_all(self.repo, "baseline c1")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_visual_audit_partial_to_pass_mechanical_checks(self) -> None:
+        manifest_path, shots = _make_visual_manifest(self.artifacts)
+
+        # Direct PASS issuance must be refused
+        with self.assertRaises(ga.GateAttestationError):
+            ga.record_gate_receipt(
+                self.repo,
+                "eink_3platform_real_visual",
+                status="PASS",
+                runner="scripts/verify-koplugin-real-e2e.sh",
+                receipts_dir=self.receipts,
+                visual_manifest_path=manifest_path,
+            )
+
+        # Record PARTIAL receipt bound to visual_manifest.json
+        ga.record_gate_receipt(
+            self.repo,
+            "eink_3platform_real_visual",
+            status="PARTIAL",
+            runner="scripts/verify-koplugin-real-e2e.sh",
+            receipts_dir=self.receipts,
+            visual_manifest_path=manifest_path,
+        )
+        ver_partial = ga.verify_receipts(
+            self.repo, ["eink_3platform_real_visual"], [], receipts_dir=self.receipts
+        )
+        self.assertFalse(ver_partial["ok"])
+        self.assertEqual(ver_partial["gates"]["eink_3platform_real_visual"]["status"], "PARTIAL")
+
+        valid_text = _build_valid_audit_report(shots, use_prefix_for_first=True)
+
+        # 1. Missing 1 screenshot SHA-256 -> reject
+        missing_shot_sha = shots["android_settings.png"]
+        r_missing_shot = self.artifacts / "missing_shot.md"
+        r_missing_shot.write_text(valid_text.replace(missing_shot_sha, "deadbeef" * 8), encoding="utf-8")
+        with self.assertRaises(ga.VisualAuditError) as ctx:
+            ga.promote_visual_audit_receipt(self.repo, r_missing_shot, receipts_dir=self.receipts)
+        self.assertIn("android_settings.png", str(ctx.exception))
+
+        # 2. Unchecked checkbox '- [ ]' -> reject
+        r_unchecked = self.artifacts / "unchecked.md"
+        r_unchecked.write_text(valid_text + "\n- [ ] pending item\n", encoding="utf-8")
+        with self.assertRaises(ga.VisualAuditError) as ctx:
+            ga.promote_visual_audit_receipt(self.repo, r_unchecked, receipts_dir=self.receipts)
+        self.assertIn("unchecked checkbox", str(ctx.exception))
+
+        # 3. Blocking words (TBD / 未通过) -> reject
+        for bad_word in ("TBD", "未通过", "REJECTED", "尚未通过", "待审", "拒绝放行", "1 FAIL"):
+            r_bad = self.artifacts / f"bad_{abs(hash(bad_word))}.md"
+            r_bad.write_text(valid_text + f"\nNote: {bad_word}\n", encoding="utf-8")
+            with self.assertRaises(ga.VisualAuditError):
+                ga.promote_visual_audit_receipt(self.repo, r_bad, receipts_dir=self.receipts)
+
+        # 4. Missing Tier-2 Coordinator sign-off -> reject
+        r_no_t2 = self.artifacts / "no_t2.md"
+        no_t2_lines = [ln for ln in valid_text.splitlines() if "二级复核" not in ln]
+        r_no_t2.write_text("\n".join(no_t2_lines), encoding="utf-8")
+        with self.assertRaises(ga.VisualAuditError) as ctx:
+            ga.promote_visual_audit_receipt(self.repo, r_no_t2, receipts_dir=self.receipts)
+        self.assertIn("Tier-2", str(ctx.exception))
+
+        # 5. Missing Tier-1 Job ID -> reject
+        r_no_t1 = self.artifacts / "no_t1.md"
+        r_no_t1.write_text(valid_text.replace("Job ID: `account-1-20261221-120000-abcdef`", ""), encoding="utf-8")
+        with self.assertRaises(ga.VisualAuditError) as ctx:
+            ga.promote_visual_audit_receipt(self.repo, r_no_t1, receipts_dir=self.receipts)
+        self.assertIn("Tier-1", str(ctx.exception))
+
+        # 6. Missing dimension D7 -> reject
+        r_no_d7 = self.artifacts / "no_d7.md"
+        no_d7_lines = [ln for ln in valid_text.splitlines() if "D7" not in ln]
+        r_no_d7.write_text("\n".join(no_d7_lines), encoding="utf-8")
+        with self.assertRaises(ga.VisualAuditError) as ctx:
+            ga.promote_visual_audit_receipt(self.repo, r_no_d7, receipts_dir=self.receipts)
+        self.assertIn("D7", str(ctx.exception))
+
+        # 7. Complete valid 7-dim report with benign "0 FAIL / 0 failed" + dual sign-off + 100% hashes -> PASS!
+        r_valid = self.artifacts / "valid_audit.md"
+        r_valid.write_text(valid_text, encoding="utf-8")
+        promoted = ga.promote_visual_audit_receipt(self.repo, r_valid, receipts_dir=self.receipts)
+        vis_entry = promoted["gates"]["eink_3platform_real_visual"]
+        self.assertEqual(vis_entry["status"], "PASS")
+        self.assertEqual(
+            vis_entry["visual_audit_report_sha256"],
+            hashlib.sha256(r_valid.read_bytes()).hexdigest(),
+        )
+        self.assertTrue(vis_entry["visual_audit_signed_at"])
+
+        ver_pass = ga.verify_receipts(
+            self.repo, ["eink_3platform_real_visual"], [], receipts_dir=self.receipts
+        )
+        self.assertTrue(ver_pass["ok"])
+
+        # Subsequent docs-only commit can inherit promoted PASS receipt
+        _write(self.repo / "docs" / "MORE.md", "docs\n")
+        c2 = _commit_all(self.repo, "docs only c2")
+        ver_inh = ga.verify_receipts(
+            self.repo, ["eink_3platform_real_visual"], [], receipts_dir=self.receipts, head_ref=c2
+        )
+        self.assertTrue(ver_inh["ok"])
+        self.assertEqual(ver_inh["gates"]["eink_3platform_real_visual"]["source"], "ancestor")
+
+    def test_gcp_arm64_heavy_cleanup_and_stage_accumulation_and_inheritance(self) -> None:
+        # cleanup_verified=False MUST be rejected
+        with self.assertRaises(ga.GateAttestationError):
+            ga.record_gate_receipt(
+                self.repo,
+                "gcp_arm64_heavy",
+                runner="scripts/run-koplugin-heavy-verify.sh",
+                receipts_dir=self.receipts,
+                cleanup_verified=False,
+                stages=["arm64-lua-fuzz"],
+            )
+
+        # Round 1: 2 stages -> PARTIAL
+        doc1 = ga.record_gate_receipt(
+            self.repo,
+            "gcp_arm64_heavy",
+            runner="scripts/run-koplugin-heavy-verify.sh",
+            receipts_dir=self.receipts,
+            cleanup_verified=True,
+            stages=["arm64-lua-fuzz", "c-shim-asan"],
+        )
+        self.assertEqual(doc1["gates"]["gcp_arm64_heavy"]["status"], "PARTIAL")
+        ver1 = ga.verify_receipts(
+            self.repo, ["gcp_arm64_heavy"], list(ga.GCP_STAGE_ORDER), receipts_dir=self.receipts
+        )
+        self.assertFalse(ver1["ok"])
+        self.assertEqual(
+            ver1["gates"]["gcp_arm64_heavy"]["missing_stages"],
+            ["arm64-lowram-soak", "arm64-android14-apk"],
+        )
+
+        # Round 2: remaining 2 stages on same commit -> auto-merged to PASS!
+        doc2 = ga.record_gate_receipt(
+            self.repo,
+            "gcp_arm64_heavy",
+            runner="scripts/run-koplugin-heavy-verify.sh",
+            receipts_dir=self.receipts,
+            cleanup_verified=True,
+            stages=["arm64-lowram-soak", "arm64-android14-apk"],
+        )
+        self.assertEqual(doc2["gates"]["gcp_arm64_heavy"]["status"], "PASS")
+        self.assertEqual(
+            sorted(doc2["gates"]["gcp_arm64_heavy"]["stages"].keys()),
+            sorted(ga.GCP_STAGE_ORDER),
+        )
+        ver2 = ga.verify_receipts(
+            self.repo, ["gcp_arm64_heavy"], list(ga.GCP_STAGE_ORDER), receipts_dir=self.receipts
+        )
+        self.assertTrue(ver2["ok"])
+
+        # Child commit edits only kobo-shim -> c-shim-asan invalidates, other 3 inherit!
+        _write(self.repo / "scripts" / "kobo-shim" / "fb_shim.c", "int kobo_shim_stub(void) { return 2; }\n")
+        c2 = _commit_all(self.repo, "edit kobo-shim")
+        ver_c2_before = ga.verify_receipts(
+            self.repo, ["gcp_arm64_heavy"], list(ga.GCP_STAGE_ORDER), receipts_dir=self.receipts, head_ref=c2
+        )
+        self.assertFalse(ver_c2_before["ok"])
+        self.assertEqual(ver_c2_before["gates"]["gcp_arm64_heavy"]["missing_stages"], ["c-shim-asan"])
+
+        # Record ONLY c-shim-asan on c2 -> mixed (head + ancestor) passes all 4 stages!
+        ga.record_gate_receipt(
+            self.repo,
+            "gcp_arm64_heavy",
+            runner="scripts/run-koplugin-heavy-verify.sh",
+            receipts_dir=self.receipts,
+            cleanup_verified=True,
+            stages=["c-shim-asan"],
+        )
+        ver_c2_after = ga.verify_receipts(
+            self.repo, ["gcp_arm64_heavy"], list(ga.GCP_STAGE_ORDER), receipts_dir=self.receipts, head_ref=c2
+        )
+        self.assertTrue(ver_c2_after["ok"])
+        self.assertEqual(ver_c2_after["gates"]["gcp_arm64_heavy"]["source"], "mixed")
+
+
+class TestDistPackageAndPrivacyScan(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-dist-priv-")
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _populate_mini_plugin_repo(self.repo, version="0.1.0", include_kobo_shim=False)
+        self.c1 = _commit_all(self.repo, "baseline c1")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_verify_dist_package_accepts_clean_zip_and_rejects_polluted_zips(self) -> None:
+        clean_zip = self.root / "clean.zip"
+        _run(["bash", str(self.repo / "scripts" / "package-zip.sh"), str(clean_zip)], cwd=self.repo, check=True)
+
+        # Clean zip passes
+        ok_proc = _run(
+            [
+                sys.executable,
+                str(self.repo / "scripts" / "verify-dist-package.py"),
+                "--repo",
+                str(self.repo),
+                "--zip-path",
+                str(clean_zip),
+                "--no-receipt",
+            ],
+            cwd=self.repo,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+
+        # Helper to append a polluted entry to a copy of clean_zip
+        def verify_with_extra(arcname: str, payload: bytes) -> subprocess.CompletedProcess[str]:
+            bad_zip = self.root / f"bad_{abs(hash(arcname))}.zip"
+            shutil.copyfile(clean_zip, bad_zip)
+            with zipfile.ZipFile(bad_zip, "a") as zf:
+                zf.writestr(arcname, payload)
+            return _run(
+                [
+                    sys.executable,
+                    str(self.repo / "scripts" / "verify-dist-package.py"),
+                    "--repo",
+                    str(self.repo),
+                    "--zip-path",
+                    str(bad_zip),
+                    "--no-receipt",
+                ],
+                cwd=self.repo,
+            )
+
+        # Polluted with spec/ -> blocked
+        res_spec = verify_with_extra("mangaalpha.koplugin/spec/leak_spec.lua", b"-- leaked\n")
+        self.assertNotEqual(res_spec.returncode, 0)
+        self.assertIn("spec", res_spec.stderr)
+
+        # Polluted with .so binary -> blocked
+        res_so = verify_with_extra("mangaalpha.koplugin/libnative.so", b"\x7fELF")
+        self.assertNotEqual(res_so.returncode, 0)
+        self.assertIn(".so", res_so.stderr)
+
+        # Polluted with hidden file -> blocked
+        res_hidden = verify_with_extra("mangaalpha.koplugin/.DS_Store", b"junk")
+        self.assertNotEqual(res_hidden.returncode, 0)
+        self.assertIn("hidden", res_hidden.stderr.lower())
+
+        # Polluted with selftest_canary -> blocked
+        res_canary = verify_with_extra("mangaalpha.koplugin/selftest_canary.lua", b"return 1\n")
+        self.assertNotEqual(res_canary.returncode, 0)
+        self.assertIn("selftest_canary", res_canary.stderr)
+
+        # Existing zip with file content SHA-256 drift -> blocked
+        drifted_zip = self.root / "drifted.zip"
+        with zipfile.ZipFile(clean_zip, "r") as zin, zipfile.ZipFile(drifted_zip, "w") as zout:
+            for zi in zin.infolist():
+                data = zin.read(zi.filename)
+                if zi.filename == "mangaalpha.koplugin/README.md":
+                    data = b"# drifted content\n"
+                zout.writestr(zi, data)
+        res_drift = _run(
+            [
+                sys.executable,
+                str(self.repo / "scripts" / "verify-dist-package.py"),
+                "--repo",
+                str(self.repo),
+                "--zip-path",
+                str(drifted_zip),
+                "--no-receipt",
+            ],
+            cwd=self.repo,
+        )
+        self.assertNotEqual(res_drift.returncode, 0)
+        self.assertIn("drift", res_drift.stderr.lower())
+
+        # Deprecated `name` field in _meta.lua -> blocked
+        _write(
+            self.repo / "_meta.lua",
+            'local _ = function(s) return s end\n'
+            'return {\n'
+            '    name = "mangaalpha",\n'
+            '    fullname = _("MangaAlpha"),\n'
+            '    description = _("Test"),\n'
+            '    version = "0.1.0",\n'
+            '}\n',
+        )
+        res_deprecated_name = _run(
+            [
+                sys.executable,
+                str(self.repo / "scripts" / "verify-dist-package.py"),
+                "--repo",
+                str(self.repo),
+                "--no-receipt",
+            ],
+            cwd=self.repo,
+        )
+        self.assertNotEqual(res_deprecated_name.returncode, 0)
+        self.assertIn("deprecated 'name'", res_deprecated_name.stderr)
+
+    def test_authoritative_runners_issue_verified_receipts_and_freeze_check(self) -> None:
+        receipts_dir = self.root / "runner_receipts"
+        shutil.copy2(REPO_ROOT / "scripts" / "verify-fast-ci.sh", self.repo / "scripts" / "verify-fast-ci.sh")
+        _write(
+            self.repo / "scripts" / "test_gates_and_privacy.py",
+            "import unittest\nclass MiniOk(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+        )
+        c2 = _commit_all(self.repo, "add verify-fast-ci and mini test")
+
+        env = dict(os.environ)
+        env["KO_PRIVACY_DENYLIST"] = str(self.root / "no-such-denylist.txt")
+        env["KO_AUTO_BASE_SKIP_GH"] = "1"
+
+        # 1. verify-fast-ci.sh issues fast_ci=PASS receipt on clean worktree
+        p_fast = _run(
+            [
+                "bash",
+                str(self.repo / "scripts" / "verify-fast-ci.sh"),
+                "--repo",
+                str(self.repo),
+                "--receipts-dir",
+                str(receipts_dir),
+                "--freeze-check",
+                self.c1,
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(p_fast.returncode, 0, f"STDOUT:\n{p_fast.stdout}\nSTDERR:\n{p_fast.stderr}")
+
+        # 2. verify-dist-package.py issues dist_package_integrity=PASS receipt and --rebuild writes zip
+        out_zip = self.repo / "dist" / "mangaalpha.koplugin.zip"
+        p_dist = _run(
+            [
+                sys.executable,
+                str(self.repo / "scripts" / "verify-dist-package.py"),
+                "--repo",
+                str(self.repo),
+                "--zip-path",
+                str(out_zip),
+                "--receipts-dir",
+                str(receipts_dir),
+                "--rebuild",
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertEqual(p_dist.returncode, 0, p_dist.stderr)
+        self.assertTrue(out_zip.is_file())
+
+        ver = ga.verify_receipts(
+            self.repo,
+            ["fast_ci", "dist_package_integrity"],
+            [],
+            receipts_dir=receipts_dir,
+            head_ref=c2,
+        )
+        self.assertTrue(ver["ok"], json.dumps(ver, indent=2))
+
+        # 3. --freeze-check fails if a frozen Lua file is modified
+        _write(self.repo / "main.lua", "local M = {}\nM.TEST_CONST = 42\nM.MUTATED = 1\nreturn M\n")
+        p_freeze_fail = _run(
+            [
+                "bash",
+                str(self.repo / "scripts" / "verify-fast-ci.sh"),
+                "--repo",
+                str(self.repo),
+                "--no-receipt",
+                "--freeze-check",
+                self.c1,
+            ],
+            cwd=self.repo,
+            env=env,
+        )
+        self.assertNotEqual(p_freeze_fail.returncode, 0)
+
+    def test_privacy_scan_optional_denylist_and_ci_degradation(self) -> None:
+        canary = "SYNTHETIC_DENY_" + "CANARY_98765"
+        denylist = self.root / "denylist.txt"
+        denylist.write_text(f"# test denylist\n{canary}\n", encoding="utf-8")
+
+        # Clean repo passes with denylist
+        env_with = dict(os.environ, KO_PRIVACY_DENYLIST=str(denylist))
+        p_ok = _run(
+            [sys.executable, str(self.repo / "scripts" / "privacy-scan.py"), "--repo", str(self.repo)],
+            cwd=self.repo,
+            env=env_with,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+
+        # Committing the canary term is detected when denylist is loaded
+        _write(self.repo / "docs" / "LEAK.md", f"oops {canary} leaked\n")
+        _commit_all(self.repo, "add canary")
+        p_fail = _run(
+            [sys.executable, str(self.repo / "scripts" / "privacy-scan.py"), "--repo", str(self.repo)],
+            cwd=self.repo,
+            env=env_with,
+        )
+        self.assertNotEqual(p_fail.returncode, 0)
+        self.assertIn("denylist:literal", p_fail.stderr)
+
+        # Missing denylist file (CI environment) gracefully degrades to generic rules
+        env_missing = dict(os.environ, KO_PRIVACY_DENYLIST=str(self.root / "nonexistent-denylist.txt"))
+        p_ci = _run(
+            [sys.executable, str(self.repo / "scripts" / "privacy-scan.py"), "--repo", str(self.repo)],
+            cwd=self.repo,
+            env=env_missing,
+        )
+        self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
+
+
+class TestPrePushHookEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-prepush-")
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.receipts = self.root / "receipts"
+        self.artifacts = self.root / "artifacts"
+        self.repo.mkdir()
+        self.artifacts.mkdir()
+        _populate_mini_plugin_repo(self.repo, version="0.1.0", include_kobo_shim=True)
+        self.c1 = _commit_all(self.repo, "release 0.1.0 candidate")
+        _git(self.repo, "tag", "v0.1.0", self.c1)
+        _git(self.repo, "tag", "v0.2.0", self.c1)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_pre_push(
+        self,
+        stdin_lines: str,
+        *,
+        remote_main_sha: str | None = None,
+        skip_gh_ci: bool = True,
+        extra_path: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["KO_GATE_RECEIPTS_DIR"] = str(self.receipts)
+        env["KO_PRIVACY_DENYLIST"] = str(self.root / "no-such-denylist.txt")
+        env["KO_AUTO_BASE_SKIP_GH"] = "1"
+        env["KO_PREPUSH_SKIP_GH_CI"] = "1" if skip_gh_ci else "0"
+        env["KO_PREPUSH_REMOTE_MAIN_SHA"] = remote_main_sha if remote_main_sha is not None else self.c1
+        if extra_path is not None:
+            env["PATH"] = f"{extra_path}:{env.get('PATH', '')}"
+        return _run(
+            ["bash", str(self.repo / "scripts" / "git-hooks" / "pre-push"), "origin"],
+            cwd=self.repo,
+            env=env,
+            stdin_text=stdin_lines,
+        )
+
+    def test_branch_push_only_passes_layer1(self) -> None:
+        stdin = f"refs/heads/main {self.c1} refs/heads/main {'0' * 40}\n"
+        res = self._run_pre_push(stdin)
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+    def test_mixed_branch_and_release_tag_push_blocked(self) -> None:
+        stdin = (
+            f"refs/heads/main {self.c1} refs/heads/main {'0' * 40}\n"
+            f"refs/tags/v0.1.0 {self.c1} refs/tags/v0.1.0 {'0' * 40}\n"
+        )
+        res = self._run_pre_push(stdin)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Lock 1", res.stderr)
+
+    def test_tag_not_matching_remote_main_blocked(self) -> None:
+        stdin = f"refs/tags/v0.1.0 {self.c1} refs/tags/v0.1.0 {'0' * 40}\n"
+        res = self._run_pre_push(stdin, remote_main_sha="a" * 40)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Lock 2", res.stderr)
+
+    def test_meta_version_mismatch_blocked(self) -> None:
+        stdin = f"refs/tags/v0.2.0 {self.c1} refs/tags/v0.2.0 {'0' * 40}\n"
+        res = self._run_pre_push(stdin)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Lock 3", res.stderr)
+
+    def test_missing_and_partial_receipts_blocked_then_all_five_pass_allowed(self) -> None:
+        stdin = f"refs/tags/v0.1.0 {self.c1} refs/tags/v0.1.0 {'0' * 40}\n"
+
+        # 1. Zero receipts -> blocked
+        res_empty = self._run_pre_push(stdin)
+        self.assertNotEqual(res_empty.returncode, 0)
+
+        # 2. Record 4 PASS + 1 PARTIAL (visual audit not promoted) -> still blocked!
+        ga.record_gate_receipt(self.repo, "fast_ci", runner="scripts/verify-fast-ci.sh", receipts_dir=self.receipts)
+        ga.record_gate_receipt(
+            self.repo, "dist_package_integrity", runner="scripts/verify-dist-package.py", receipts_dir=self.receipts
+        )
+        ga.record_gate_receipt(
+            self.repo, "lua_ffi_fuzz_soak", runner="scripts/run-fuzz-and-soak.sh", receipts_dir=self.receipts
+        )
+        ga.record_gate_receipt(
+            self.repo,
+            "gcp_arm64_heavy",
+            runner="scripts/run-koplugin-heavy-verify.sh",
+            receipts_dir=self.receipts,
+            cleanup_verified=True,
+            stages=list(ga.GCP_STAGE_ORDER),
+        )
+        manifest_path, shots = _make_visual_manifest(self.artifacts)
+        ga.record_gate_receipt(
+            self.repo,
+            "eink_3platform_real_visual",
+            status="PARTIAL",
+            runner="scripts/verify-koplugin-real-e2e.sh",
+            receipts_dir=self.receipts,
+            visual_manifest_path=manifest_path,
+        )
+
+        res_partial = self._run_pre_push(stdin)
+        self.assertNotEqual(res_partial.returncode, 0)
+        self.assertIn("PARTIAL", res_partial.stdout + res_partial.stderr)
+
+        # 3. Promote visual audit with complete 7-dim dual-signed report -> all 5 gates PASS -> ALLOWED!
+        report_path = self.artifacts / "audit_ok.md"
+        report_path.write_text(_build_valid_audit_report(shots), encoding="utf-8")
+        ga.promote_visual_audit_receipt(self.repo, report_path, receipts_dir=self.receipts)
+
+        res_pass = self._run_pre_push(stdin)
+        self.assertEqual(res_pass.returncode, 0, f"STDOUT:\n{res_pass.stdout}\nSTDERR:\n{res_pass.stderr}")
+        self.assertIn("All Layer 1 & Layer 2 release guards passed", res_pass.stdout)
+
+        # 4. Verify Lock 4 rejects run_attempt==2 rerun and accepts run_attempt==1 green (using mock gh)
+        fake_bin = self.root / "fake_bin"
+        fake_bin.mkdir()
+        fake_gh = fake_bin / "gh"
+
+        def write_mock_gh(attempt: int) -> None:
+            payload = {
+                "workflow_runs": [
+                    {
+                        "id": 99999,
+                        "head_sha": self.c1,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "run_attempt": attempt,
+                    }
+                ]
+            }
+            fake_gh.write_text(
+                f"#!/usr/bin/env bash\ncat <<'JSON'\n{json.dumps(payload)}\nJSON\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_gh, 0o755)
+
+        write_mock_gh(attempt=2)
+        res_rerun = self._run_pre_push(stdin, skip_gh_ci=False, extra_path=fake_bin)
+        self.assertNotEqual(res_rerun.returncode, 0)
+        self.assertIn("Attempt-1", res_rerun.stderr)
+
+        write_mock_gh(attempt=1)
+        res_attempt1 = self._run_pre_push(stdin, skip_gh_ci=False, extra_path=fake_bin)
+        self.assertEqual(res_attempt1.returncode, 0, f"STDOUT:\n{res_attempt1.stdout}\nSTDERR:\n{res_attempt1.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,43 +1,229 @@
 #!/usr/bin/env bash
-# Pre-push guard for mangaalpha.koplugin:
-#   1. Full-history + tracked-tree privacy & secret scan (zero waiver).
+# Two-layer pre-push guard for mangaalpha.koplugin:
+#
+# Layer 1 (non-exemptible, runs on EVERY push):
+#   1. Full-history + tracked-tree privacy & secret scan (auto-probing local denylist).
 #   2. docs/DECISIONS.md AT-* constant ledger verification.
-#   3. luacheck, LuaJIT bytecode loadfile (60-upvalue guard), and busted verification.
+#   3. luacheck .
+#   4. Full-repo LuaJIT bytecode loadfile (60-upvalue & syntax guard).
+#   5. busted --lua=luajit
+#
+# Layer 2 (triggered when pushing any release tag refs/tags/v*):
+#   Lock 1: No mixed push (forbid pushing refs/heads/* alongside refs/tags/v*).
+#   Lock 2: Exact main alignment (tag commit SHA == remote origin/main SHA).
+#   Lock 3: Strict SemVer vX.Y.Z == _meta.lua version + verify-dist-package.py.
+#   Lock 4: Cloud CI workflow ci.yml completed+success with run_attempt == 1.
+#   Gate Verification: compute-required-gates.py --auto-base --verify-receipts.
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:$PATH"
 
+REMOTE_NAME="${1:-origin}"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+ZERO_SHA="0000000000000000000000000000000000000000"
 
-# Consume stdin ref lines cleanly so child processes never read stdin.
-while IFS= read -r _line; do
-  :
+HAS_BRANCH_PUSH=0
+RELEASE_TAGS=()
+RELEASE_TAG_SHAS=()
+
+# Consume all stdin ref lines cleanly before invoking child processes.
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [[ -n "${local_ref:-}" ]]; do
+  [[ -z "${local_ref:-}" && -z "${local_sha:-}" ]] && continue
+  if [[ "${local_sha:-}" == "${ZERO_SHA}" ]]; then
+    continue
+  fi
+  if [[ "${local_ref:-}" == refs/heads/* || "${remote_ref:-}" == refs/heads/* ]]; then
+    HAS_BRANCH_PUSH=1
+  fi
+  tag_ref=""
+  if [[ "${remote_ref:-}" == refs/tags/v* ]]; then
+    tag_ref="${remote_ref}"
+  elif [[ "${local_ref:-}" == refs/tags/v* ]]; then
+    tag_ref="${local_ref}"
+  fi
+  if [[ -n "${tag_ref}" ]]; then
+    tag_name="${tag_ref#refs/tags/}"
+    commit_sha="$(git -C "${REPO_ROOT}" rev-parse --verify "${local_sha}^{commit}")"
+    RELEASE_TAGS+=("${tag_name}")
+    RELEASE_TAG_SHAS+=("${commit_sha}")
+  fi
 done
 
-echo "[pre-push] Running privacy & secret scan..."
+for tool in python3 git luacheck luajit busted; do
+  if ! command -v "${tool}" >/dev/null 2>&1; then
+    echo "[pre-push BLOCKED] Required tool not found in PATH: ${tool}" >&2
+    exit 1
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# Layer 1: Non-exemptible fast checks on every push
+# ---------------------------------------------------------------------------
+echo "[pre-push] [Layer 1] Running privacy & secret scan..."
 python3 "${REPO_ROOT}/scripts/privacy-scan.py" --repo "${REPO_ROOT}"
 
-echo "[pre-push] Verifying docs/DECISIONS.md AT-* constants..."
+echo "[pre-push] [Layer 1] Verifying docs/DECISIONS.md AT-* constants..."
 python3 "${REPO_ROOT}/scripts/verify-decisions.py"
 
-if command -v luacheck >/dev/null 2>&1; then
-  echo "[pre-push] Running luacheck..."
-  (cd "${REPO_ROOT}" && luacheck .)
+echo "[pre-push] [Layer 1] Running luacheck..."
+(cd "${REPO_ROOT}" && luacheck .)
+
+echo "[pre-push] [Layer 1] Running LuaJIT bytecode loadfile check (60-upvalue guard)..."
+(
+  cd "${REPO_ROOT}"
+  while IFS= read -r -d '' f; do
+    LUA_CHECK_FILE="$f" luajit -e 'assert(loadfile(assert(os.getenv("LUA_CHECK_FILE"))))'
+  done < <(find . -name '*.lua' -not -path './.git/*' -print0)
+)
+
+echo "[pre-push] [Layer 1] Running busted (--lua=luajit)..."
+(cd "${REPO_ROOT}" && busted --lua=luajit)
+
+# ---------------------------------------------------------------------------
+# Layer 2: Release tag enforcement (refs/tags/v*)
+# ---------------------------------------------------------------------------
+if [[ "${#RELEASE_TAGS[@]}" -eq 0 ]]; then
+  echo "[pre-push] All Layer 1 guards passed."
+  exit 0
 fi
 
-if command -v luajit >/dev/null 2>&1; then
-  echo "[pre-push] Running LuaJIT bytecode loadfile check (60-upvalue guard)..."
-  (
-    cd "${REPO_ROOT}"
-    while IFS= read -r -d '' f; do
-      LUA_CHECK_FILE="$f" luajit -e 'assert(loadfile(assert(os.getenv("LUA_CHECK_FILE"))))'
-    done < <(find . -name '*.lua' -not -path './.git/*' -print0)
+echo "[pre-push] [Layer 2] Release tag push detected (${RELEASE_TAGS[*]}); enforcing 4 locks + 5-gate Schema v2 receipts..."
+
+# Lock 1: Forbid mixing branch push with release tag push
+if [[ "${HAS_BRANCH_PUSH}" -ne 0 ]]; then
+  echo "[pre-push BLOCKED] [Lock 1] Mixing branch push (refs/heads/*) and release tag push (refs/tags/v*) in a single git push is forbidden." >&2
+  echo "  Push the branch first, wait for CI Attempt-1 green, then push the release tag separately." >&2
+  exit 1
+fi
+
+# Resolve remote main SHA once for Lock 2
+if [[ -n "${KO_PREPUSH_REMOTE_MAIN_SHA:-}" ]]; then
+  REMOTE_MAIN_SHA="${KO_PREPUSH_REMOTE_MAIN_SHA}"
+else
+  REMOTE_MAIN_SHA="$(git -C "${REPO_ROOT}" ls-remote --heads "${REMOTE_NAME}" refs/heads/main | awk 'NR==1 {print $1}')"
+fi
+
+if [[ ! "${REMOTE_MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "[pre-push BLOCKED] [Lock 2] Unable to resolve remote ${REMOTE_NAME}/main commit SHA (got: '${REMOTE_MAIN_SHA}')." >&2
+  exit 1
+fi
+
+TAG_SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+for idx in "${!RELEASE_TAGS[@]}"; do
+  TAG_NAME="${RELEASE_TAGS[$idx]}"
+  TAG_COMMIT_SHA="${RELEASE_TAG_SHAS[$idx]}"
+
+  echo "[pre-push] [Layer 2] Auditing release tag ${TAG_NAME} -> ${TAG_COMMIT_SHA}..."
+
+  # Lock 2: Exact remote main alignment
+  if [[ "${TAG_COMMIT_SHA}" != "${REMOTE_MAIN_SHA}" ]]; then
+    echo "[pre-push BLOCKED] [Lock 2] Tag ${TAG_NAME} commit (${TAG_COMMIT_SHA}) does not match remote ${REMOTE_NAME}/main (${REMOTE_MAIN_SHA})." >&2
+    exit 1
+  fi
+
+  # Lock 3: Strict SemVer vX.Y.Z, exact _meta.lua version match, and dist package verification
+  if [[ ! "${TAG_NAME}" =~ ${TAG_SEMVER_RE} ]]; then
+    echo "[pre-push BLOCKED] [Lock 3] Release tag '${TAG_NAME}' does not match strict SemVer ^vX.Y.Z$." >&2
+    exit 1
+  fi
+
+  EXPECTED_VERSION="${TAG_NAME#v}"
+  META_VERSION="$(
+    git -C "${REPO_ROOT}" show "${TAG_COMMIT_SHA}:_meta.lua" | python3 -c '
+import re, sys
+raw = sys.stdin.read()
+raw = re.sub(r"--\[\[.*?\]\]", "", raw, flags=re.DOTALL)
+raw = re.sub(r"--[^\n]*", "", raw)
+m = re.search(r"""(?<![A-Za-z0-9_])version\s*=\s*["\x27]([^"\x27]+)["\x27]""", raw)
+print(m.group(1).strip() if m else "")
+'
+  )"
+
+  if [[ -z "${META_VERSION}" || "${META_VERSION}" != "${EXPECTED_VERSION}" ]]; then
+    echo "[pre-push BLOCKED] [Lock 3] _meta.lua version ('${META_VERSION}') does not strictly match release tag '${TAG_NAME}' (expected '${EXPECTED_VERSION}')." >&2
+    exit 1
+  fi
+
+  echo "[pre-push] [Lock 3] Verifying dist package integrity..."
+  python3 "${REPO_ROOT}/scripts/verify-dist-package.py" --repo "${REPO_ROOT}" --no-receipt
+
+  # Lock 4: GitHub Actions CI Attempt-1 green
+  if [[ "${KO_PREPUSH_SKIP_GH_CI:-0}" == "1" ]]; then
+    echo "[pre-push] [Lock 4] KO_PREPUSH_SKIP_GH_CI=1 set (offline test mode); skipping GitHub Actions CI check."
+  else
+    if ! command -v gh >/dev/null 2>&1; then
+      echo "[pre-push BLOCKED] [Lock 4] GitHub CLI 'gh' is required to verify CI Attempt-1 status." >&2
+      exit 1
+    fi
+    echo "[pre-push] [Lock 4] Verifying GitHub Actions ci.yml Attempt-1 green for ${TAG_COMMIT_SHA}..."
+    CI_JSON="$(gh api "repos/mangaalpha/mangaalpha.koplugin/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT_SHA}")"
+    CI_JSON="${CI_JSON}" python3 - "${TAG_COMMIT_SHA}" <<'PY'
+import json
+import os
+import sys
+
+expected_sha = sys.argv[1].strip().lower()
+try:
+    payload = json.loads(os.environ.get("CI_JSON", ""))
+except json.JSONDecodeError as exc:
+    print(f"[pre-push BLOCKED] [Lock 4] Invalid JSON from GitHub Actions API: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+runs = payload.get("workflow_runs")
+if not isinstance(runs, list):
+    print("[pre-push BLOCKED] [Lock 4] Missing workflow_runs array in GitHub Actions API response.", file=sys.stderr)
+    raise SystemExit(1)
+
+attempt1_ok = [
+    r for r in runs
+    if isinstance(r, dict)
+    and str(r.get("head_sha", "")).lower() == expected_sha
+    and r.get("status") == "completed"
+    and r.get("conclusion") == "success"
+    and r.get("run_attempt") == 1
+]
+if attempt1_ok:
+    run_id = attempt1_ok[0].get("id")
+    print(f"[pre-push] [Lock 4] CI Attempt-1 green verified (run_id={run_id}).")
+    raise SystemExit(0)
+
+rerun_ok = [
+    r for r in runs
+    if isinstance(r, dict)
+    and str(r.get("head_sha", "")).lower() == expected_sha
+    and r.get("status") == "completed"
+    and r.get("conclusion") == "success"
+    and isinstance(r.get("run_attempt"), int)
+    and r.get("run_attempt") > 1
+]
+if rerun_ok:
+    print(
+        f"[pre-push BLOCKED] [Lock 4] Only rerun (run_attempt={rerun_ok[0].get('run_attempt')}) passed for {expected_sha}; Attempt-1 green is mandatory.",
+        file=sys.stderr,
+    )
+else:
+    print(
+        f"[pre-push BLOCKED] [Lock 4] No completed+success Attempt-1 ci.yml run found for commit {expected_sha}.",
+        file=sys.stderr,
+    )
+raise SystemExit(1)
+PY
+  fi
+
+  # 5-Gate Schema v2 HMAC Attestation Verification
+  echo "[pre-push] [Layer 2] Verifying Schema v2 HMAC gate receipts for ${TAG_NAME}..."
+  GATE_ARGS=(
+    --repo "${REPO_ROOT}"
+    --auto-base
+    --verify-receipts
+    --tag "${TAG_NAME}"
+    --head "${TAG_COMMIT_SHA}"
   )
-fi
+  if [[ -n "${KO_GATE_RECEIPTS_DIR:-}" ]]; then
+    GATE_ARGS+=(--receipts-dir "${KO_GATE_RECEIPTS_DIR}")
+  fi
+  python3 "${REPO_ROOT}/scripts/compute-required-gates.py" "${GATE_ARGS[@]}"
+done
 
-if command -v busted >/dev/null 2>&1; then
-  echo "[pre-push] Running busted..."
-  (cd "${REPO_ROOT}" && busted)
-fi
-
-echo "[pre-push] All guards passed."
+echo "[pre-push] All Layer 1 & Layer 2 release guards passed."

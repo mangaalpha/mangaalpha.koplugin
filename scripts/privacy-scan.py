@@ -31,14 +31,26 @@ ALLOW_FIXTURE_MARKER = "privacy-scan: allow-test-fixture"
 
 
 def load_denylist() -> list[tuple[str, re.Pattern[str]]]:
-    env_path = os.environ.get("MA_PRIVACY_DENYLIST_FILE", "").strip()
-    candidates = [Path(env_path)] if env_path else [
-        Path.home() / ".local" / "share" / "mangaalpha" / "privacy-denylist.txt",
-    ]
+    ko_env = os.environ.get("KO_PRIVACY_DENYLIST", "").strip()
+    ma_env = os.environ.get("MA_PRIVACY_DENYLIST_FILE", "").strip()
+    if ko_env:
+        candidates = [Path(ko_env).expanduser()]
+    elif ma_env:
+        candidates = [Path(ma_env).expanduser()]
+    else:
+        candidates = [
+            Path.home() / ".local" / "share" / "fake-komga-115" / "private" / "privacy-denylist.txt",
+            Path.home() / ".local" / "share" / "mangaalpha" / "privacy-denylist.txt",
+        ]
     rules: list[tuple[str, re.Pattern[str]]] = []
+    seen: set[Path] = set()
     for path in candidates:
         if not path.is_file():
             continue
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
         for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -47,7 +59,6 @@ def load_denylist() -> list[tuple[str, re.Pattern[str]]]:
                 rules.append((f"denylist:{line}", re.compile(line[3:], re.IGNORECASE)))
             else:
                 rules.append(("denylist:literal", re.compile(re.escape(line), re.IGNORECASE)))
-        break
     return rules
 
 

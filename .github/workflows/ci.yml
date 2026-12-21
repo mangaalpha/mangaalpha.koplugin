@@ -41,3 +41,25 @@ jobs:
 
       - name: Run repository privacy scan
         run: python3 scripts/privacy-scan.py --tree-only
+
+      - name: Run Schema v2 gates & pre-push contract tests
+        run: python3 -m unittest -v scripts/test_gates_and_privacy.py
+
+      - name: Verify dist package integrity & whitelist purity
+        run: python3 scripts/verify-dist-package.py --no-receipt
+
+      - name: Build and ASan+UBSan verify Kobo mxcfb C shim
+        run: bash scripts/kobo-shim/build-shim.sh --asan
+
+      - name: Check Python and shell test harness syntax
+        run: |
+          python3 -m py_compile \
+            scripts/e2e/synthetic_ma_server.py \
+            scripts/e2e/android_koreader_driver.py \
+            scripts/e2e/verify-visual-groundtruth.py
+          bash -n \
+            scripts/kobo-shim/build-shim.sh \
+            scripts/heavy-verify/run-all.sh \
+            scripts/fuzz/run-fuzz-and-soak.sh \
+            scripts/verify-fast-ci.sh \
+            scripts/git-hooks/pre-push
