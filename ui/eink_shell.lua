@@ -2553,11 +2553,73 @@ function EinkShell:openBook(book, ctx)
     if type(self.on_open_book) == "function" then
         return self.on_open_book(book, ctx)
     end
+    local book_obj = (type(book) == "table" and type(book.raw) == "table") and book.raw or book
+    if type(book_obj) ~= "table" then
+        return nil
+    end
+
+    -- 1. Online reflowable/DRM EPUB -> hand off to native KOReader ReaderUI via NativeEpubBridge.
+    local NativeEpubBridge = H.safeRequire("reader/native_epub_bridge")
+    if type(NativeEpubBridge) == "table"
+        and type(NativeEpubBridge.isTextOrDrmEpub) == "function"
+        and NativeEpubBridge.isTextOrDrmEpub(book_obj) then
+        local bridge = (type(NativeEpubBridge.default) == "function")
+            and NativeEpubBridge.default() or NativeEpubBridge
+        if type(bridge) == "table" and type(bridge.openEpub) == "function" then
+            local epub_ctx = {
+                api_client = self.api_client,
+                storage = self._storage,
+                storage_opts = self.storage_opts,
+                launcher = self._launcher,
+                diag = self._diag,
+                books = type(ctx) == "table" and ctx.books or nil,
+                index = type(ctx) == "table" and ctx.index or nil,
+                series = type(ctx) == "table" and ctx.series or nil,
+                ui_manager = self.ui_manager,
+            }
+            return bridge:openEpub(book_obj, epub_ctx)
+        end
+    end
+
+    -- 2. Comic archive (CBZ/CBR/PDF/DIVINA) -> open inside our low-memory streaming MangaReader.
+    local StreamReader = H.safeRequire("reader/stream_reader")
+    if type(StreamReader) == "table" and type(StreamReader.new) == "function" then
+        local reader = StreamReader.new({
+            book = book_obj,
+            books = type(ctx) == "table" and ctx.books or nil,
+            book_index = type(ctx) == "table" and ctx.index or nil,
+            series = type(ctx) == "table" and ctx.series or nil,
+            api_client = self.api_client,
+            storage = self._storage,
+            storage_opts = self.storage_opts,
+            diag = self._diag,
+            device_id = self.device_id,
+            is_admin = self.is_admin == true,
+            screen = self.screen,
+            device = self.device,
+            ui_manager = self.ui_manager,
+            text_scale = self.text_scale,
+            on_close = function()
+                self:_setDirty("ui")
+            end,
+        })
+        if reader then
+            if type(reader.open) == "function" then
+                reader:open()
+            end
+            local ui_mgr = self:_getUIManager()
+            if ui_mgr and type(ui_mgr.show) == "function" then
+                ui_mgr:show(reader)
+            end
+            return reader
+        end
+    end
+
     local InfoMessage = H.safeRequire("ui/widget/infomessage")
     local ui_mgr = self:_getUIManager()
     if InfoMessage and type(InfoMessage.new) == "function" and ui_mgr and type(ui_mgr.show) == "function" then
         ui_mgr:show(InfoMessage:new{
-            text = _("阅读器尚未接入（Wave K-3 提供漫画/EPUB 阅读入口）。"),
+            text = _("阅读器模块加载失败。"),
             timeout = 2,
         })
     end

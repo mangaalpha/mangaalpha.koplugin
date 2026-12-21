@@ -1,0 +1,1009 @@
+--[[--
+MangaAlpha KOReader Plugin (AGPL-3.0)
+Copyright (C) 2026 MangaAlpha Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Three-layer orthogonal reader settings evaluator (series > device > global > defaults),
+strict hardware-preference device isolation, and 250ms debounced koreader.* cloud sync
+with legacy-server HTTP 400 silent degradation (UD-01, UD-06).
+--]]--
+
+local ApiClient = require("api_client")
+local Storage = require("storage")
+
+local ReaderSettings = {}
+ReaderSettings.__index = ReaderSettings
+
+local SYNC_DEBOUNCE_SEC = 0.25
+
+-- Strict hardware-specific keys: ONLY read/written under cfg.devices[device_id].device_prefs.
+ReaderSettings.DEVICE_ONLY_KEYS = {
+    grid_density = true,
+    text_scale = true,
+    shelf_full_refresh_every = true,
+    auto_full_refresh_pages = true,
+    default_layout_mode = true,
+    refresh_policy = true,
+    swipe_mode = true,
+    exit_to_native = true,
+    server_offload = true,
+}
+
+-- Complete reader/filter/device defaults (1:1 aligned with Android e-ink edition, no continuous webtoon).
+ReaderSettings.DEFAULTS = {
+    -- Tab 0: Reading mode & layout
+    reading_mode = "default_rtl",
+    rotation_mode = "follow",
+    scale_type = "fit_screen",
+    zoom_start = "auto",
+    landscape_auto_zoom_wide = false,
+    tap_pan_wide_first = true,
+    auto_crop = true,
+    split_wide_pages = false,
+    reverse_split_order = false,
+    rotate_wide_pages = false,
+    rotate_wide_180 = false,
+    dual_page_mode = "landscape_auto",
+    cover_first = false,
+    tap_zone_scheme = "default_lr",
+    tap_zone_invert = "none",
+
+    -- Tab 1: General & refresh
+    show_page_number = true,
+    always_show_chapter_transition = true,
+    show_tap_guide = false,
+    invert_hw_keys = false,
+    refresh_policy = "smart_ghosting",
+    swipe_mode = "standard",
+
+    -- Tab 2: Color & levels filter
+    level_enabled = false,
+    level_black = 12,
+    level_white = 88,
+    level_center = 46,
+    invert_colors = false,
+    grayscale_mode = false,
+
+    -- Device/display hardware defaults
+    grid_density = "standard",
+    text_scale = 1.0,
+    shelf_full_refresh_every = 5,
+    auto_full_refresh_pages = 5,
+    default_layout_mode = "single",
+    exit_to_native = true,
+    server_offload = false,
+}
+
+-- Enum whitelists (notably excludes continuous webtoon scrolling per UD-05).
+local VALID_ENUMS = {
+    reading_mode = {
+        default_rtl = true,
+        ltr = true,
+        rtl = true,
+        vertical_paged = true,
+    },
+    rotation_mode = {
+        follow = true,
+        portrait = true,
+        landscape = true,
+        portrait_inverted = true,
+    },
+    scale_type = {
+        fit_screen = true,
+        fit_width = true,
+        fit_height = true,
+        smart_fit = true,
+    },
+    zoom_start = {
+        auto = true,
+        left = true,
+        right = true,
+        center = true,
+    },
+    dual_page_mode = {
+        off = true,
+        landscape_auto = true,
+        always = true,
+    },
+    tap_zone_scheme = {
+        default_lr = true,
+        kindle = true,
+        l_shape = true,
+        edge = true,
+        off = true,
+    },
+    tap_zone_invert = {
+        none = true,
+        horizontal = true,
+        vertical = true,
+        both = true,
+    },
+    refresh_policy = {
+        smart_ghosting = true,
+        every_1 = true,
+        every_3 = true,
+        every_5 = true,
+        every_10 = true,
+        follow_koreader = true,
+    },
+    swipe_mode = {
+        off = true,
+        fast = true,
+        standard = true,
+        slow = true,
+    },
+}
+
+-- Keys that affect decoded/rendered image geometry or pixel LUTs (bump render_profile_gen).
+local VISUAL_KEYS = {
+    reading_mode = true,
+    rotation_mode = true,
+    scale_type = true,
+    zoom_start = true,
+    landscape_auto_zoom_wide = true,
+    auto_crop = true,
+    split_wide_pages = true,
+    reverse_split_order = true,
+    rotate_wide_pages = true,
+    rotate_wide_180 = true,
+    dual_page_mode = true,
+    cover_first = true,
+    level_enabled = true,
+    level_black = true,
+    level_white = true,
+    level_center = true,
+    invert_colors = true,
+    grayscale_mode = true,
+    default_layout_mode = true,
+    server_offload = true,
+}
+
+local LEVELS_PRESETS = {
+    original = {
+        level_enabled = false,
+        level_black = 0,
+        level_white = 100,
+        level_center = 50,
+    },
+    clean_contrast = {
+        level_enabled = true,
+        level_black = 12,
+        level_white = 88,
+        level_center = 46,
+    },
+}
+
+-- Bidirectional alias normalization between canonical cloud/storage keys and ReaderChrome/StreamReader keys.
+local KEY_TO_CANONICAL = {
+    levels_enabled = "level_enabled",
+    levels_black_point = "level_black",
+    levels_white_point = "level_white",
+    levels_gamma = "level_center",
+    full_refresh_policy = "refresh_policy",
+    swipe_animation = "swipe_mode",
+    show_tap_zone_guide = "show_tap_guide",
+    rotate_wide_reverse = "rotate_wide_180",
+}
+
+local function canonicalizeKeyAndValue(key, value)
+    local canon = KEY_TO_CANONICAL[key] or key
+    local val = value
+    if canon == "reading_mode" and val == "vertical" then
+        val = "vertical_paged"
+    end
+    return canon, val
+end
+
+-- ============================================================================
+-- Internal Helpers
+-- ============================================================================
+
+local function safeRequire(mod_name)
+    local ok, mod = pcall(require, mod_name)
+    if ok then
+        return mod
+    end
+    if type(mod_name) == "string" and mod_name:find("/", 1, true) then
+        local dot_name = mod_name:gsub("/", ".")
+        local ok_dot, mod_dot = pcall(require, dot_name)
+        if ok_dot then
+            return mod_dot
+        end
+    end
+    return nil
+end
+
+local function deepCopy(val)
+    if type(val) ~= "table" then
+        return val
+    end
+    local out = {}
+    for k, v in pairs(val) do
+        out[k] = deepCopy(v)
+    end
+    return out
+end
+
+local function valuesEqual(a, b)
+    if type(a) ~= type(b) then
+        return false
+    end
+    if type(a) ~= "table" then
+        return a == b
+    end
+    for k, v in pairs(a) do
+        if not valuesEqual(v, b[k]) then
+            return false
+        end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+local function parseMemTotalMb(meminfo_content)
+    local raw = meminfo_content
+    if type(raw) ~= "string" then
+        local fh = io.open("/proc/meminfo", "rb")
+        if fh then
+            raw = fh:read(4096)
+            fh:close()
+        end
+    end
+    if type(raw) ~= "string" then
+        return 0
+    end
+    local kb_str = raw:match("MemTotal:%s*(%d+)%s*[kK][bB]")
+    local kb = tonumber(kb_str)
+    if not kb or kb <= 0 then
+        return 0
+    end
+    return math.floor(kb / 1024 + 0.5)
+end
+
+local function getJsonCodec(api_client, injected_json)
+    if type(injected_json) == "table" and injected_json.encode and injected_json.decode then
+        return injected_json
+    end
+    if type(api_client) == "table" and type(api_client.json) == "table"
+        and api_client.json.encode and api_client.json.decode then
+        return api_client.json
+    end
+    return ApiClient._builtinJson
+end
+
+local function decodeSettingBlob(codec, entry)
+    local raw = entry
+    if type(entry) == "table" and entry.value ~= nil then
+        raw = entry.value
+    end
+    if type(raw) == "table" then
+        return raw
+    end
+    if type(raw) == "string" and raw ~= "" then
+        local ok, decoded = pcall(codec.decode, raw)
+        if ok and type(decoded) == "table" then
+            return decoded
+        end
+    end
+    return nil
+end
+
+local function encodeSettingBlob(codec, tbl)
+    local ok, encoded = pcall(codec.encode, tbl)
+    if ok and type(encoded) == "string" then
+        return encoded
+    end
+    return "{}"
+end
+
+local function isTableEmpty(tbl)
+    return type(tbl) ~= "table" or next(tbl) == nil
+end
+
+local function resolveDeviceId(opts, hw_profile)
+    if opts and type(opts.device_id) == "string" and opts.device_id ~= "" then
+        return opts.device_id
+    end
+    if opts and type(opts.api_client) == "table"
+        and type(opts.api_client.device_id) == "string" and opts.api_client.device_id ~= "" then
+        return opts.api_client.device_id
+    end
+    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
+        if ok and type(sid) == "string" and sid ~= "" then
+            return sid
+        end
+    end
+    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        return DEVICE_ID
+    end
+    if type(hw_profile) == "table" and type(hw_profile.model) == "string"
+        and hw_profile.model ~= "" and hw_profile.model ~= "unknown" then
+        return hw_profile.model
+    end
+    return "default-device"
+end
+
+-- ============================================================================
+-- Hardware Profile Collector
+-- ============================================================================
+
+--- Collect device hardware capabilities for per-device settings isolation & diagnostics.
+-- INVARIANT(§1.6): Every Device:is*()/has*() query MUST use colon + parentheses.
+function ReaderSettings.collectHardwareProfile(device, screen, meminfo_content)
+    local has_dev = (type(device) == "table")
+    local has_scr = (type(screen) == "table")
+
+    local is_color = has_dev
+        and type(device.hasColorScreen) == "function"
+        and device:hasColorScreen() == true
+
+    local has_hw_dither = false
+    if has_scr then
+        if screen.hw_dithering == true then
+            has_hw_dither = true
+        elseif type(screen.hasHardwareDithering) == "function" then
+            local ok_hd, res_hd = pcall(screen.hasHardwareDithering, screen)
+            has_hw_dither = ok_hd and (res_hd == true)
+        end
+    end
+    if (not has_hw_dither) and has_dev and type(device.hasHardwareDithering) == "function" then
+        has_hw_dither = device:hasHardwareDithering() == true
+    end
+
+    local platform = "unknown"
+    if has_dev then
+        if type(device.isKindle) == "function" and device:isKindle() == true then
+            platform = "kindle"
+        elseif type(device.isKobo) == "function" and device:isKobo() == true then
+            platform = "kobo"
+        elseif type(device.isPocketBook) == "function" and device:isPocketBook() == true then
+            platform = "pocketbook"
+        elseif type(device.isAndroid) == "function" and device:isAndroid() == true then
+            platform = "android"
+        elseif type(device.isSDL) == "function" and device:isSDL() == true then
+            platform = "sdl"
+        end
+    end
+
+    local model = "unknown"
+    if has_dev then
+        if type(device.model) == "string" and device.model ~= "" then
+            model = device.model
+        elseif type(device.model_name) == "string" and device.model_name ~= "" then
+            model = device.model_name
+        end
+    end
+
+    local screen_w = 0
+    local screen_h = 0
+    local dpi = 0
+    if has_scr then
+        if type(screen.getWidth) == "function" then
+            screen_w = tonumber(screen:getWidth()) or 0
+        else
+            screen_w = tonumber(screen.w) or 0
+        end
+        if type(screen.getHeight) == "function" then
+            screen_h = tonumber(screen:getHeight()) or 0
+        else
+            screen_h = tonumber(screen.h) or 0
+        end
+        if type(screen.getDPI) == "function" then
+            dpi = tonumber(screen:getDPI()) or 0
+        else
+            dpi = tonumber(screen.dpi) or 0
+        end
+    end
+
+    return {
+        model = model,
+        screen_w = screen_w,
+        screen_h = screen_h,
+        dpi = dpi,
+        is_color = is_color,
+        has_hw_dither = has_hw_dither,
+        ram_mb = parseMemTotalMb(meminfo_content),
+        platform = platform,
+    }
+end
+
+-- ============================================================================
+-- ReaderSettings Instance
+-- ============================================================================
+
+function ReaderSettings.new(opts)
+    opts = type(opts) == "table" and opts or {}
+    local storage = opts.storage or Storage
+    local device = opts.device
+    if device == nil then
+        device = safeRequire("device")
+    end
+    local screen = opts.screen
+    if screen == nil and type(device) == "table" then
+        screen = device.screen
+    end
+
+    local hw_profile = ReaderSettings.collectHardwareProfile(device, screen, opts.meminfo_content)
+    local device_id = resolveDeviceId(opts, hw_profile)
+
+    local cfg = nil
+    if type(storage.loadConfig) == "function" then
+        local ok_load, loaded = pcall(storage.loadConfig, opts.storage_opts)
+        if ok_load and type(loaded) == "table" then
+            cfg = loaded
+        end
+    end
+    if type(cfg) ~= "table" then
+        cfg = {
+            auth = { server_url = "", api_key = "", insecure_tls = false },
+            global = {},
+            devices = {},
+            series = {},
+        }
+    end
+    if type(storage.ensureDeviceNode) == "function" then
+        storage.ensureDeviceNode(cfg, device_id, hw_profile)
+    else
+        cfg.devices = type(cfg.devices) == "table" and cfg.devices or {}
+        cfg.devices[device_id] = type(cfg.devices[device_id]) == "table" and cfg.devices[device_id] or {
+            hardware_profile = hw_profile,
+            device_prefs = {},
+            server_offload = {},
+        }
+    end
+
+    return setmetatable({
+        storage = storage,
+        storage_opts = opts.storage_opts,
+        api_client = opts.api_client,
+        device_id = device_id,
+        device = device,
+        screen = screen,
+        scheduler = opts.scheduler,
+        ui_manager = opts.ui_manager,
+        json = getJsonCodec(opts.api_client, opts.json),
+        hardware_profile = hw_profile,
+        cfg = cfg,
+        render_profile_gen = 1,
+        _sync_debounce_sec = tonumber(opts.sync_debounce_sec) or SYNC_DEBOUNCE_SEC,
+        _sync_timer_cb = nil,
+        _dirty = {
+            global = false,
+            device = false,
+            series = {},
+        },
+        _deleted_series = {},
+    }, ReaderSettings)
+end
+
+function ReaderSettings:_getUIManager()
+    if self.ui_manager ~= nil then
+        return self.ui_manager
+    end
+    return safeRequire("ui/uimanager")
+end
+
+function ReaderSettings:_cancelSyncTimer()
+    local cb = self._sync_timer_cb
+    if cb == nil then
+        return
+    end
+    self._sync_timer_cb = nil
+    if type(self.scheduler) == "table" and type(self.scheduler.unschedule) == "function" then
+        pcall(self.scheduler.unschedule, self.scheduler, cb)
+        return
+    end
+    local ui_mgr = self:_getUIManager()
+    if type(ui_mgr) == "table" and type(ui_mgr.unschedule) == "function" then
+        pcall(ui_mgr.unschedule, ui_mgr, cb)
+    end
+end
+
+-- INVARIANT(§1.6): Never call UIManager:debounce; use explicit scheduleIn/unschedule timers.
+function ReaderSettings:_scheduleDebouncedSync()
+    self:_cancelSyncTimer()
+
+    local function onTimer()
+        self._sync_timer_cb = nil
+        self:flushSyncNow()
+    end
+
+    if type(self.scheduler) == "table" and type(self.scheduler.scheduleIn) == "function" then
+        self._sync_timer_cb = onTimer
+        self.scheduler:scheduleIn(self._sync_debounce_sec, onTimer)
+        return true
+    elseif type(self.scheduler) == "function" then
+        self._sync_timer_cb = onTimer
+        self.scheduler(self._sync_debounce_sec, onTimer)
+        return true
+    end
+
+    local ui_mgr = self:_getUIManager()
+    if type(ui_mgr) == "table" and type(ui_mgr.scheduleIn) == "function" then
+        self._sync_timer_cb = onTimer
+        ui_mgr:scheduleIn(self._sync_debounce_sec, onTimer)
+        return true
+    end
+
+    -- Fallback when running synchronously without a scheduler/UIManager event loop.
+    self:flushSyncNow()
+    return false
+end
+
+function ReaderSettings:_ensureOwnDeviceNode()
+    if type(self.storage.ensureDeviceNode) == "function" then
+        return self.storage.ensureDeviceNode(self.cfg, self.device_id, self.hardware_profile)
+    end
+    self.cfg.devices = type(self.cfg.devices) == "table" and self.cfg.devices or {}
+    local node = self.cfg.devices[self.device_id]
+    if type(node) ~= "table" then
+        node = {
+            hardware_profile = deepCopy(self.hardware_profile),
+            device_prefs = {},
+            server_offload = {},
+        }
+        self.cfg.devices[self.device_id] = node
+    end
+    node.device_prefs = type(node.device_prefs) == "table" and node.device_prefs or {}
+    return node
+end
+
+function ReaderSettings:getRenderProfileGen()
+    return self.render_profile_gen
+end
+
+--- Evaluate effective settings for a series_id.
+-- Hardware keys strictly read ONLY cfg.devices[device_id].device_prefs -> DEFAULTS.
+-- Reader/filter keys strictly follow series > device > global > DEFAULTS.
+function ReaderSettings:getEffective(series_id)
+    local dev_node = type(self.cfg.devices) == "table" and self.cfg.devices[self.device_id] or nil
+    local dev_prefs = (type(dev_node) == "table" and type(dev_node.device_prefs) == "table")
+        and dev_node.device_prefs or {}
+    local global_tbl = type(self.cfg.global) == "table" and self.cfg.global or {}
+    local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
+    local series_tbl = (sid and type(self.cfg.series) == "table" and type(self.cfg.series[sid]) == "table")
+        and self.cfg.series[sid] or nil
+
+    local keys_seen = {}
+    for k in pairs(ReaderSettings.DEFAULTS) do
+        keys_seen[k] = true
+    end
+    for k in pairs(global_tbl) do
+        keys_seen[k] = true
+    end
+    for k in pairs(dev_prefs) do
+        keys_seen[k] = true
+    end
+    if series_tbl then
+        for k in pairs(series_tbl) do
+            keys_seen[k] = true
+        end
+    end
+
+    local effective = {}
+    local is_series_override = {}
+
+    for k in pairs(keys_seen) do
+        if ReaderSettings.DEVICE_ONLY_KEYS[k] then
+            if dev_prefs[k] ~= nil then
+                effective[k] = deepCopy(dev_prefs[k])
+            else
+                effective[k] = deepCopy(ReaderSettings.DEFAULTS[k])
+            end
+            is_series_override[k] = false
+        else
+            if series_tbl ~= nil and series_tbl[k] ~= nil then
+                effective[k] = deepCopy(series_tbl[k])
+                is_series_override[k] = true
+            elseif dev_prefs[k] ~= nil then
+                effective[k] = deepCopy(dev_prefs[k])
+                is_series_override[k] = false
+            elseif global_tbl[k] ~= nil then
+                effective[k] = deepCopy(global_tbl[k])
+                is_series_override[k] = false
+            else
+                effective[k] = deepCopy(ReaderSettings.DEFAULTS[k])
+                is_series_override[k] = false
+            end
+        end
+    end
+
+    -- Expose legacy/UI aliases in effective view while keeping stored cfg & cloud keys strictly canonical.
+    for alias_key, canon_key in pairs(KEY_TO_CANONICAL) do
+        if effective[alias_key] == nil and effective[canon_key] ~= nil then
+            effective[alias_key] = deepCopy(effective[canon_key])
+            is_series_override[alias_key] = is_series_override[canon_key] == true
+        end
+    end
+
+    return effective, is_series_override
+end
+
+--- Update a setting in the appropriate layer and schedule 250ms debounced atomic save + cloud sync.
+function ReaderSettings:setSetting(scope, series_id, key, value)
+    if type(key) ~= "string" or key == "" then
+        return false, "invalid_setting_key"
+    end
+    key, value = canonicalizeKeyAndValue(key, value)
+    local allowed = VALID_ENUMS[key]
+    if allowed and not allowed[value] then
+        return false, "invalid_setting_value:" .. tostring(key)
+    end
+
+    local prev_val
+    if ReaderSettings.DEVICE_ONLY_KEYS[key] then
+        -- INVARIANT(§1.4): Device-only preferences never leak into cfg.global or cfg.series.
+        local node = self:_ensureOwnDeviceNode()
+        prev_val = node.device_prefs[key]
+        node.device_prefs[key] = deepCopy(value)
+        if key == "server_offload" and type(value) == "table" then
+            node.server_offload = deepCopy(value)
+        end
+        self._dirty.device = true
+    elseif scope == "series" then
+        local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
+        if not sid then
+            return false, "missing_series_id"
+        end
+        self.cfg.series = type(self.cfg.series) == "table" and self.cfg.series or {}
+        if type(self.cfg.series[sid]) ~= "table" then
+            self.cfg.series[sid] = {}
+        end
+        prev_val = self.cfg.series[sid][key]
+        self.cfg.series[sid][key] = deepCopy(value)
+        self._dirty.series[sid] = true
+        self._deleted_series[sid] = nil
+    elseif scope == "device" then
+        local node = self:_ensureOwnDeviceNode()
+        prev_val = node.device_prefs[key]
+        node.device_prefs[key] = deepCopy(value)
+        self._dirty.device = true
+    else
+        self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
+        prev_val = self.cfg.global[key]
+        self.cfg.global[key] = deepCopy(value)
+        self._dirty.global = true
+    end
+
+    if VISUAL_KEYS[key] and not valuesEqual(prev_val, value) then
+        self.render_profile_gen = self.render_profile_gen + 1
+    end
+
+    self:_scheduleDebouncedSync()
+    return true, nil
+end
+
+--- Remove a single key override for a series so it falls back to device/global/default.
+function ReaderSettings:clearSeriesKey(series_id, key)
+    local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
+    if not sid or type(key) ~= "string" or key == "" then
+        return false, "invalid_args"
+    end
+    key = KEY_TO_CANONICAL[key] or key
+    local series_tbl = type(self.cfg.series) == "table" and self.cfg.series[sid] or nil
+    if type(series_tbl) ~= "table" or series_tbl[key] == nil then
+        return true, nil
+    end
+
+    series_tbl[key] = nil
+    if VISUAL_KEYS[key] then
+        self.render_profile_gen = self.render_profile_gen + 1
+    end
+
+    if isTableEmpty(series_tbl) then
+        self.cfg.series[sid] = nil
+        self._dirty.series[sid] = nil
+        self._deleted_series[sid] = true
+    else
+        self._dirty.series[sid] = true
+    end
+
+    self:_scheduleDebouncedSync()
+    return true, nil
+end
+
+--- Reset all overrides for a series, atomically persist locally, and delete koreader.reader.series.<id> on server.
+function ReaderSettings:resetSeriesOverrides(series_id, cb)
+    local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
+    if not sid then
+        if type(cb) == "function" then
+            cb(false, "missing_series_id")
+        end
+        return false, "missing_series_id"
+    end
+
+    local prev_tbl = type(self.cfg.series) == "table" and self.cfg.series[sid] or nil
+    if type(prev_tbl) == "table" then
+        for k in pairs(prev_tbl) do
+            if VISUAL_KEYS[k] then
+                self.render_profile_gen = self.render_profile_gen + 1
+                break
+            end
+        end
+        self.cfg.series[sid] = nil
+    end
+
+    self._dirty.series[sid] = nil
+    self._deleted_series[sid] = nil
+
+    -- Local-first atomic persistence before remote DELETE.
+    local save_ok, save_err = true, nil
+    if type(self.storage.saveConfig) == "function" then
+        save_ok, save_err = self.storage.saveConfig(self.cfg, self.storage_opts)
+    end
+    if not save_ok then
+        if type(cb) == "function" then
+            cb(false, save_err)
+        end
+        return false, save_err
+    end
+
+    if self.api_client and type(self.api_client.deleteClientSettings) == "function" then
+        self.api_client:deleteClientSettings({ ApiClient.seriesKey(sid) }, function(ok, data, meta)
+            if type(cb) == "function" then
+                cb(ok, data, meta)
+            end
+        end)
+    elseif type(cb) == "function" then
+        cb(true, { local_only = true })
+    end
+    return true, nil
+end
+
+--- Apply a named levels preset ("original" or "clean_contrast": 12/88/46).
+function ReaderSettings:applyLevelsPreset(scope, series_id, preset_name)
+    local preset = LEVELS_PRESETS[preset_name]
+    if not preset then
+        return false, "unknown_levels_preset"
+    end
+    local keys = { "level_enabled", "level_black", "level_white", "level_center" }
+    for i = 1, #keys do
+        local k = keys[i]
+        local ok, err = self:setSetting(scope, series_id, k, preset[k])
+        if not ok then
+            return false, err
+        end
+    end
+    return true, nil
+end
+
+--- Immediately persist config atomically to disk, then push dirty koreader.* keys to server.
+function ReaderSettings:flushSyncNow(cb)
+    self:_cancelSyncTimer()
+
+    -- Step 1: Local-first true atomic disk write (always runs before any network request).
+    local save_ok, save_err = true, nil
+    if type(self.storage.saveConfig) == "function" then
+        save_ok, save_err = self.storage.saveConfig(self.cfg, self.storage_opts)
+    end
+    if not save_ok then
+        if type(cb) == "function" then
+            cb(false, save_err)
+        end
+        return false, save_err
+    end
+
+    -- Step 2: Build strict koreader.* PATCH / DELETE payloads (NEVER emit webui.* keys).
+    local patch_map = {}
+    local delete_keys = {}
+
+    if self._dirty.global then
+        local clean_global = {}
+        if type(self.cfg.global) == "table" then
+            for k, v in pairs(self.cfg.global) do
+                if not ReaderSettings.DEVICE_ONLY_KEYS[k] then
+                    clean_global[k] = v
+                end
+            end
+        end
+        patch_map[ApiClient.KEY_GLOBAL] = {
+            value = encodeSettingBlob(self.json, clean_global),
+        }
+    end
+
+    if self._dirty.device then
+        local node = self:_ensureOwnDeviceNode()
+        patch_map[ApiClient.deviceKey(self.device_id)] = {
+            value = encodeSettingBlob(self.json, {
+                hardware_profile = node.hardware_profile,
+                device_prefs = node.device_prefs,
+                server_offload = node.server_offload,
+            }),
+        }
+    end
+
+    for sid in pairs(self._dirty.series) do
+        local s_tbl = type(self.cfg.series) == "table" and self.cfg.series[sid] or nil
+        if type(s_tbl) == "table" and next(s_tbl) ~= nil then
+            local clean_series = {}
+            for k, v in pairs(s_tbl) do
+                if not ReaderSettings.DEVICE_ONLY_KEYS[k] then
+                    clean_series[k] = v
+                end
+            end
+            patch_map[ApiClient.seriesKey(sid)] = {
+                value = encodeSettingBlob(self.json, clean_series),
+            }
+        else
+            delete_keys[#delete_keys + 1] = ApiClient.seriesKey(sid)
+        end
+    end
+
+    for sid in pairs(self._deleted_series) do
+        local key_name = ApiClient.seriesKey(sid)
+        if patch_map[key_name] == nil then
+            delete_keys[#delete_keys + 1] = key_name
+        end
+    end
+
+    table.sort(delete_keys)
+
+    self._dirty = {
+        global = false,
+        device = false,
+        series = {},
+    }
+    self._deleted_series = {}
+
+    local has_patch = (next(patch_map) ~= nil)
+    local has_delete = (#delete_keys > 0)
+
+    if not self.api_client or (not has_patch and not has_delete) then
+        if type(cb) == "function" then
+            cb(true, { local_saved = true })
+        end
+        return true, nil
+    end
+
+    local function runDelete(prev_ok, prev_data, prev_meta)
+        if not has_delete or type(self.api_client.deleteClientSettings) ~= "function" then
+            if type(cb) == "function" then
+                cb(prev_ok, prev_data, prev_meta)
+            end
+            return
+        end
+        self.api_client:deleteClientSettings(delete_keys, function(del_ok, del_data, del_meta)
+            if type(cb) == "function" then
+                cb(prev_ok and del_ok, del_data, del_meta)
+            end
+        end)
+    end
+
+    if has_patch and type(self.api_client.patchClientSettings) == "function" then
+        self.api_client:patchClientSettings(patch_map, function(p_ok, p_data, p_meta)
+            runDelete(p_ok, p_data, p_meta)
+        end)
+    else
+        runDelete(true, { local_saved = true }, nil)
+    end
+
+    return true, nil
+end
+
+--- Pull cloud client-settings and merge ONLY koreader.reader.global, koreader.reader.series.*,
+--- and koreader.device.<own_device_id>. Never merges foreign device nodes or webui.* keys.
+function ReaderSettings:pullFromCloud(cb)
+    if not self.api_client or type(self.api_client.fetchClientSettings) ~= "function" then
+        if type(cb) == "function" then
+            cb(false, "api_client missing fetchClientSettings")
+        end
+        return nil
+    end
+
+    local own_device_key = ApiClient.deviceKey(self.device_id)
+
+    return self.api_client:fetchClientSettings(function(ok, data, meta)
+        if not ok then
+            if type(cb) == "function" then
+                cb(false, data, meta)
+            end
+            return
+        end
+
+        local visual_changed = false
+        local any_changed = false
+
+        if type(data) == "table" then
+            for cloud_key, raw_entry in pairs(data) do
+                if type(cloud_key) == "string" then
+                    if cloud_key == ApiClient.KEY_GLOBAL then
+                        local blob = decodeSettingBlob(self.json, raw_entry)
+                        if type(blob) == "table" then
+                            self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
+                            for k, v in pairs(blob) do
+                                if not ReaderSettings.DEVICE_ONLY_KEYS[k] then
+                                    if VISUAL_KEYS[k] and not valuesEqual(self.cfg.global[k], v) then
+                                        visual_changed = true
+                                    end
+                                    self.cfg.global[k] = deepCopy(v)
+                                    any_changed = true
+                                end
+                            end
+                        end
+                    elseif cloud_key == own_device_key then
+                        local blob = decodeSettingBlob(self.json, raw_entry)
+                        if type(blob) == "table" then
+                            local node = self:_ensureOwnDeviceNode()
+                            local src_prefs = type(blob.device_prefs) == "table" and blob.device_prefs or blob
+                            for k, v in pairs(src_prefs) do
+                                if k ~= "hardware_profile" and k ~= "device_prefs" and k ~= "server_offload" then
+                                    if VISUAL_KEYS[k] and not valuesEqual(node.device_prefs[k], v) then
+                                        visual_changed = true
+                                    end
+                                    node.device_prefs[k] = deepCopy(v)
+                                    any_changed = true
+                                end
+                            end
+                            if type(blob.server_offload) == "table" then
+                                node.server_offload = deepCopy(blob.server_offload)
+                                any_changed = true
+                            end
+                        end
+                    else
+                        local sid = cloud_key:match("^koreader%.reader%.series%.(.+)$")
+                        if sid and sid ~= "" then
+                            local blob = decodeSettingBlob(self.json, raw_entry)
+                            if type(blob) == "table" then
+                                self.cfg.series = type(self.cfg.series) == "table" and self.cfg.series or {}
+                                if type(self.cfg.series[sid]) ~= "table" then
+                                    self.cfg.series[sid] = {}
+                                end
+                                for k, v in pairs(blob) do
+                                    if not ReaderSettings.DEVICE_ONLY_KEYS[k] then
+                                        if VISUAL_KEYS[k] and not valuesEqual(self.cfg.series[sid][k], v) then
+                                            visual_changed = true
+                                        end
+                                        self.cfg.series[sid][k] = deepCopy(v)
+                                        any_changed = true
+                                    end
+                                end
+                            end
+                        end
+                        -- All other koreader.device.<other> and non-koreader keys (e.g. webui.*) are ignored.
+                    end
+                end
+            end
+        end
+
+        if visual_changed then
+            self.render_profile_gen = self.render_profile_gen + 1
+        end
+
+        if any_changed and type(self.storage.saveConfig) == "function" then
+            self.storage.saveConfig(self.cfg, self.storage_opts)
+        end
+
+        if type(cb) == "function" then
+            cb(true, self.cfg, meta)
+        end
+    end)
+end
+
+function ReaderSettings:close(opts)
+    local has_dirty = self._dirty.global
+        or self._dirty.device
+        or (next(self._dirty.series) ~= nil)
+        or (next(self._deleted_series) ~= nil)
+
+    self:_cancelSyncTimer()
+
+    if has_dirty then
+        if type(opts) == "table" and opts.flush == true then
+            self:flushSyncNow()
+        elseif type(self.storage.saveConfig) == "function" then
+            -- Persist locally without blocking close on network calls.
+            self.storage.saveConfig(self.cfg, self.storage_opts)
+        end
+    end
+end
+
+return ReaderSettings
