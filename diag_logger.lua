@@ -25,6 +25,8 @@ local DEFAULT_RING_CAPACITY = 300
 local MAX_FIELD_BYTES = 256
 local JSON_ENVELOPE_OVERHEAD_BYTES = 38 -- #('{"deviceId":"","label":"","report":""}')
 
+local unpack_fn = unpack
+
 local function noop() end
 
 local function safeRequire(mod_name)
@@ -1205,7 +1207,14 @@ function DiagLogger:xpcall(tag, fn, ...)
         captured.tb = raw_tb:gsub("^[\r\n]+", "")
         return captured.err_text
     end
-    return finalizeXpcall(self, tag, captured, xpcall(fn, errHandler, ...))
+    local argc = select("#", ...)
+    if argc == 0 then
+        return finalizeXpcall(self, tag, captured, xpcall(fn, errHandler))
+    end
+    local args = { ... }
+    return finalizeXpcall(self, tag, captured, xpcall(function()
+        return fn(unpack_fn(args, 1, argc))
+    end, errHandler))
 end
 
 function DiagLogger:uploadNow(api_client, label, opts, cb)
