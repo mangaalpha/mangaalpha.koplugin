@@ -1,0 +1,30 @@
+# NOTICE
+
+`mangaalpha.koplugin` — Official KOReader plugin for MangaAlpha.
+Copyright (C) 2026 MangaAlpha Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See `LICENSE` for the full text of the GNU Affero General Public License v3.0.
+
+---
+
+## Third-Party Acknowledgements & Inspirations
+
+1. **KOReader** (AGPL-3.0)
+   - Repository: https://github.com/koreader/koreader
+   - This plugin runs on KOReader and integrates with its plugin, UI, FFI, and native reader APIs.
+
+2. **opdsforcomic.koplugin** (AGPL-3.0)
+   - Author / Repository: hugo1120 (hugo2233) — https://github.com/hugo1120/opdsforcomic.koplugin (reference commit `20be364`, v0.1.6, 2026)
+   - Derived from KOReader's bundled `opds.koplugin` (AGPL-3.0).
+   - Where specific low-memory decoding, auto-crop, or reader techniques are adapted or derived from `opdsforcomic.koplugin`, the corresponding source files retain explicit AGPL-3.0 attribution headers noting the original copyright holders and modifications.
+
+---
+
+## License Isolation Notice
+
+This repository (`mangaalpha/mangaalpha.koplugin`) is distributed strictly as an independent pure-Lua KOReader plugin under AGPL-3.0. It communicates with the MangaAlpha server (`xJogger/MangaAlpha`, MIT licensed) exclusively over standard HTTP APIs.

@@ -1,0 +1,29 @@
+# Packaging & build outputs
+*.zip
+*.tar.gz
+dist/
+build/
+
+# Local secrets / device pairing files
+mangaalpha.txt
+*.key
+*.pem
+.env
+.env.*
+
+# Editor & OS artifacts
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Runtime & test logs
+*.log
+crash.log
+.luacov*
+.luarocks/
+__pycache__/
+*.pyc

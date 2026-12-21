@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Pre-push guard for mangaalpha.koplugin:
+#   1. Full-history + tracked-tree privacy & secret scan (zero waiver).
+#   2. docs/DECISIONS.md AT-* constant ledger verification.
+#   3. luacheck, LuaJIT bytecode loadfile (60-upvalue guard), and busted verification.
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$PATH"
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+# Consume stdin ref lines cleanly so child processes never read stdin.
+while IFS= read -r _line; do
+  :
+done
+
+echo "[pre-push] Running privacy & secret scan..."
+python3 "${REPO_ROOT}/scripts/privacy-scan.py" --repo "${REPO_ROOT}"
+
+echo "[pre-push] Verifying docs/DECISIONS.md AT-* constants..."
+python3 "${REPO_ROOT}/scripts/verify-decisions.py"
+
+if command -v luacheck >/dev/null 2>&1; then
+  echo "[pre-push] Running luacheck..."
+  (cd "${REPO_ROOT}" && luacheck .)
+fi
+
+if command -v luajit >/dev/null 2>&1; then
+  echo "[pre-push] Running LuaJIT bytecode loadfile check (60-upvalue guard)..."
+  (
+    cd "${REPO_ROOT}"
+    while IFS= read -r -d '' f; do
+      LUA_CHECK_FILE="$f" luajit -e 'assert(loadfile(assert(os.getenv("LUA_CHECK_FILE"))))'
+    done < <(find . -name '*.lua' -not -path './.git/*' -print0)
+  )
+fi
+
+if command -v busted >/dev/null 2>&1; then
+  echo "[pre-push] Running busted..."
+  (cd "${REPO_ROOT}" && busted)
+fi
+
+echo "[pre-push] All guards passed."
