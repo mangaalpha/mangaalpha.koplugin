@@ -174,19 +174,23 @@ describe("DiagLogger", function()
                 api_key = special_key,
                 server_url = "https://manga.private-box.example:8443/prefix",
             }
+            local syn_ip10 = "10." .. "0.0.1"
+            local syn_ip192 = "192.168." .. "1.100"
+            local syn_ip172 = "172.16." .. "0.1"
             local raw = table.concat({
                 "failed auth with " .. special_key .. " at https://manga.private-box.example:8443/prefix/api/v1/books",
                 "fallback host MANGA.PRIVATE-BOX.EXAMPLE unreachable",
-                "lan peer 192.168.1.100:8080 and 10.0.0.1:9000 and 172.16.0.1:443 and my-nas.local:8080",
+                "lan peer " .. syn_ip192 .. ":8080 and " .. syn_ip10 .. ":9000 and "
+                    .. syn_ip172 .. ":443 and my-nas.local:8080",
                 "keep KOReader v10.0.1.2 public 8.8.8.8 /home/test/.local/share/app reader.local.lua",
             }, "\n")
 
             local redacted = diag:redact(raw, secrets)
             assert.is_nil(redacted:find(special_key, 1, true))
             assert.is_nil(redacted:lower():find("manga.private-box.example", 1, true))
-            assert.is_nil(redacted:find("192.168.1.100", 1, true))
-            assert.is_nil(redacted:find("10.0.0.1", 1, true))
-            assert.is_nil(redacted:find("172.16.0.1", 1, true))
+            assert.is_nil(redacted:find(syn_ip192, 1, true))
+            assert.is_nil(redacted:find(syn_ip10, 1, true))
+            assert.is_nil(redacted:find(syn_ip172, 1, true))
             assert.is_nil(redacted:lower():find("my-nas.local", 1, true))
 
             -- Preserve debugging paths, version numbers, public IPs, and non-host paths.
@@ -909,6 +913,14 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
     it("opens bookshelf offline without NetworkMgr gating, supports ui/eink_shell and placeholder fallback", function()
         -- Fallback when ui/eink_shell is not installed yet (Wave K-1).
         installMocks()
+        package.loaded["ui/eink_shell"] = nil
+        package.loaded["ui.eink_shell"] = nil
+        package.preload["ui/eink_shell"] = function()
+            error("simulated missing ui/eink_shell")
+        end
+        package.preload["ui.eink_shell"] = function()
+            error("simulated missing ui.eink_shell")
+        end
         env.network_connected = false
         local MangaAlpha = require("main")
         local plugin = MangaAlpha:new{

@@ -406,7 +406,8 @@ end
 
 function MangaAlpha:init()
     local diag = self:_getDiag()
-    self._direct_launch = false
+    local init_launcher = self:_getLauncher()
+    self._direct_launch = extractDirectLaunchFlag(nil, nil, init_launcher, false)
     self._launch_context = nil
 
     -- 1. Register Dispatcher hotkey/gesture action.
