@@ -723,6 +723,7 @@ function ApiClient:resetCloudSyncSupport()
 end
 
 function ApiClient:close()
+    self._closed = true
     if self._owns_pool and self.pool and self.pool.closeAll then
         self.pool:closeAll()
     end
@@ -1191,17 +1192,34 @@ local function normalizeOutboxEntries(raw)
     return list, "map", raw
 end
 
+local function buildCasRemoveOpts(storage_opts, entry)
+    local remove_opts = Util.copyTable(storage_opts)
+    if type(entry) == "table" then
+        if entry.client_ts ~= nil then
+            remove_opts.expected_client_ts = entry.client_ts
+        end
+        if entry.page ~= nil then
+            remove_opts.expected_page = entry.page
+        end
+        if entry.completed ~= nil then
+            remove_opts.expected_completed = entry.completed == true
+        end
+    end
+    return remove_opts
+end
+
 local function removeFromOutboxStorage(storage_mod, storage_opts, item, raw_outbox, shape)
+    local remove_opts = buildCasRemoveOpts(storage_opts, item and item.entry)
     if type(storage_mod.removeProgressOutboxEntry) == "function" then
-        storage_mod.removeProgressOutboxEntry(item.book_id, storage_opts)
+        storage_mod.removeProgressOutboxEntry(item.book_id, remove_opts)
         return
     end
     if type(storage_mod.removeFromProgressOutbox) == "function" then
-        storage_mod.removeFromProgressOutbox(item.book_id, storage_opts)
+        storage_mod.removeFromProgressOutbox(item.book_id, remove_opts)
         return
     end
     if type(storage_mod.removeProgressOutbox) == "function" then
-        storage_mod.removeProgressOutbox(item.book_id, storage_opts)
+        storage_mod.removeProgressOutbox(item.book_id, remove_opts)
         return
     end
     if shape == "map" then

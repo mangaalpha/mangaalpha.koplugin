@@ -205,6 +205,32 @@ function H.actionLabel(action)
     return _("无操作")
 end
 
+function H.extractGesture(arg, ges)
+    if type(ges) == "table" and type(ges.pos) == "table" then
+        return ges
+    end
+    if type(arg) == "table" and type(arg.pos) == "table" then
+        return arg
+    end
+    if type(ges) == "table" then
+        return ges
+    end
+    if type(arg) == "table" then
+        return arg
+    end
+    return nil
+end
+
+function H.ensureInputContainerInit(widget)
+    if widget._ordered_touch_zones == nil then
+        if type(Theme.BaseWidget._init) == "function" then
+            Theme.BaseWidget._init(widget)
+        end
+        widget._zones = widget._zones or {}
+        widget._ordered_touch_zones = widget._ordered_touch_zones or {}
+    end
+end
+
 function H.getTapZoneRects(settings)
     local sr = Theme.safeRequire("reader.stream_reader")
     if type(sr) == "table" and type(sr.getTapZoneRects) == "function" then
@@ -271,9 +297,11 @@ local ButtonRowBlock = Theme.BaseWidget:extend{
 }
 
 function ButtonRowBlock:init()
+    H.ensureInputContainerInit(self)
     self.buttons = type(self.buttons) == "table" and self.buttons or {}
     self.text_scale = Theme.clampTextScale(self.text_scale)
     self:_recomputeSize()
+    Theme.bindTapHoldGestures(self)
 end
 
 function ButtonRowBlock:_recomputeSize()
@@ -302,18 +330,37 @@ function ButtonRowBlock:getFocusRow()
     return row
 end
 
-function ButtonRowBlock:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function ButtonRowBlock:onTap(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
         return false
     end
     for i = 1, #self.buttons do
         local btn = self.buttons[i]
-        if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-            return btn:onTap(ges)
+        if btn and Theme.rectContainsPoint(btn.dimen, g.pos) then
+            return btn:onTap(g)
         end
     end
     return false
 end
+
+ButtonRowBlock.onTapSelect = ButtonRowBlock.onTap
+
+function ButtonRowBlock:onHold(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
+        return false
+    end
+    for i = 1, #self.buttons do
+        local btn = self.buttons[i]
+        if btn and Theme.rectContainsPoint(btn.dimen, g.pos) and type(btn.onHold) == "function" then
+            return btn:onHold(g)
+        end
+    end
+    return false
+end
+
+ButtonRowBlock.onHoldSelect = ButtonRowBlock.onHold
 
 function ButtonRowBlock:paintTo(bb, x, y)
     local rx = math.floor(x or 0)
@@ -363,6 +410,7 @@ local SettingOptionBlock = Theme.BaseWidget:extend{
 }
 
 function SettingOptionBlock:init()
+    H.ensureInputContainerInit(self)
     self.text_scale = Theme.clampTextScale(self.text_scale)
     local this = self
     local btn_h = math.max(32, math.floor(34 * self.text_scale + 0.5))
@@ -392,6 +440,7 @@ function SettingOptionBlock:init()
         }
     end
     self:_recomputeSize()
+    Theme.bindTapHoldGestures(self)
 end
 
 function SettingOptionBlock:_recomputeSize()
@@ -422,18 +471,39 @@ function SettingOptionBlock:getFocusRow()
     return row
 end
 
-function SettingOptionBlock:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function SettingOptionBlock:onTap(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
         return false
     end
-    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, ges.pos) then
-        return self.reset_button:onTap(ges)
+    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos) then
+        return self.reset_button:onTap(g)
     end
-    if Theme.rectContainsPoint(self.dimen, ges.pos) then
-        return self.value_button:onTap(ges)
+    if Theme.rectContainsPoint(self.dimen, g.pos) then
+        return self.value_button:onTap(g)
     end
     return false
 end
+
+SettingOptionBlock.onTapSelect = SettingOptionBlock.onTap
+
+function SettingOptionBlock:onHold(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
+        return false
+    end
+    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos)
+        and type(self.reset_button.onHold) == "function" then
+        return self.reset_button:onHold(g)
+    end
+    if Theme.rectContainsPoint(self.dimen, g.pos)
+        and self.value_button and type(self.value_button.onHold) == "function" then
+        return self.value_button:onHold(g)
+    end
+    return false
+end
+
+SettingOptionBlock.onHoldSelect = SettingOptionBlock.onHold
 
 function SettingOptionBlock:paintTo(bb, x, y)
     local rx = math.floor(x or 0)
@@ -499,6 +569,7 @@ local SettingToggleBlock = Theme.BaseWidget:extend{
 }
 
 function SettingToggleBlock:init()
+    H.ensureInputContainerInit(self)
     self.text_scale = Theme.clampTextScale(self.text_scale)
     local this = self
     local reset_w = self.show_reset and math.max(56, math.floor(62 * self.text_scale + 0.5)) or 0
@@ -532,6 +603,7 @@ function SettingToggleBlock:init()
     end
     self._size = Theme.newGeom(0, 0, math.max(180, math.floor(self.width or 600)), self.toggle:getSize().h)
     self.dimen = self._size:copy()
+    Theme.bindTapHoldGestures(self)
 end
 
 function SettingToggleBlock:getSize()
@@ -549,18 +621,39 @@ function SettingToggleBlock:getFocusRow()
     return row
 end
 
-function SettingToggleBlock:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function SettingToggleBlock:onTap(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
         return false
     end
-    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, ges.pos) then
-        return self.reset_button:onTap(ges)
+    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos) then
+        return self.reset_button:onTap(g)
     end
-    if Theme.rectContainsPoint(self.toggle.dimen, ges.pos) then
-        return self.toggle:onTap(ges)
+    if Theme.rectContainsPoint(self.toggle.dimen, g.pos) then
+        return self.toggle:onTap(g)
     end
     return false
 end
+
+SettingToggleBlock.onTapSelect = SettingToggleBlock.onTap
+
+function SettingToggleBlock:onHold(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
+        return false
+    end
+    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos)
+        and type(self.reset_button.onHold) == "function" then
+        return self.reset_button:onHold(g)
+    end
+    if Theme.rectContainsPoint(self.toggle.dimen, g.pos)
+        and type(self.toggle.onHold) == "function" then
+        return self.toggle:onHold(g)
+    end
+    return false
+end
+
+SettingToggleBlock.onHoldSelect = SettingToggleBlock.onHold
 
 function SettingToggleBlock:paintTo(bb, x, y)
     local rx = math.floor(x or 0)
@@ -602,6 +695,7 @@ local SettingStepperBlock = Theme.BaseWidget:extend{
 }
 
 function SettingStepperBlock:init()
+    H.ensureInputContainerInit(self)
     self.text_scale = Theme.clampTextScale(self.text_scale)
     local this = self
     local reset_w = self.show_reset and math.max(56, math.floor(62 * self.text_scale + 0.5)) or 0
@@ -638,6 +732,7 @@ function SettingStepperBlock:init()
     end
     self._size = Theme.newGeom(0, 0, math.max(180, math.floor(self.width or 600)), self.stepper:getSize().h)
     self.dimen = self._size:copy()
+    Theme.bindTapHoldGestures(self)
 end
 
 function SettingStepperBlock:getSize()
@@ -652,18 +747,39 @@ function SettingStepperBlock:getFocusRow()
     return row
 end
 
-function SettingStepperBlock:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function SettingStepperBlock:onTap(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
         return false
     end
-    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, ges.pos) then
-        return self.reset_button:onTap(ges)
+    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos) then
+        return self.reset_button:onTap(g)
     end
-    if Theme.rectContainsPoint(self.stepper.dimen, ges.pos) then
-        return self.stepper:onTap(ges)
+    if Theme.rectContainsPoint(self.stepper.dimen, g.pos) then
+        return self.stepper:onTap(g)
     end
     return false
 end
+
+SettingStepperBlock.onTapSelect = SettingStepperBlock.onTap
+
+function SettingStepperBlock:onHold(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if type(g) ~= "table" or type(g.pos) ~= "table" then
+        return false
+    end
+    if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos)
+        and type(self.reset_button.onHold) == "function" then
+        return self.reset_button:onHold(g)
+    end
+    if Theme.rectContainsPoint(self.stepper.dimen, g.pos)
+        and type(self.stepper.onHold) == "function" then
+        return self.stepper:onHold(g)
+    end
+    return false
+end
+
+SettingStepperBlock.onHoldSelect = SettingStepperBlock.onHold
 
 function SettingStepperBlock:paintTo(bb, x, y)
     local rx = math.floor(x or 0)
@@ -704,6 +820,7 @@ local Chrome = Theme.BaseWidget:extend{
 }
 
 function Chrome:init()
+    H.ensureInputContainerInit(self)
     self.text_scale = Theme.clampTextScale(self.text_scale)
     self._bars_visible = false
     self._tap_guide_visible = false
@@ -723,6 +840,7 @@ function Chrome:init()
         this:hideTapZoneGuide()
     end
 
+    Theme.bindTapHoldGestures(self)
     self:syncFromReader()
 end
 
@@ -1976,50 +2094,58 @@ function Chrome:dismissTopLayer()
     return false
 end
 
-function Chrome:handleTap(ges)
+function Chrome:handleTap(arg, ges)
     if self._tap_guide_visible then
         self:hideTapZoneGuide()
         return true
     end
-    if not self._bars_visible or type(ges) ~= "table" or type(ges.pos) ~= "table" then
+    local g = H.extractGesture(arg, ges)
+    if not self._bars_visible or type(g) ~= "table" or type(g.pos) ~= "table" then
         return false
     end
-    if self.top_bar and Theme.rectContainsPoint(self.top_bar.dimen, ges.pos) then
-        self.top_bar:onTap(ges)
+    if self.top_bar and Theme.rectContainsPoint(self.top_bar.dimen, g.pos) then
+        self.top_bar:onTap(g)
         return true
     end
     for i = 1, #(self.jump_bar_buttons or {}) do
         local btn = self.jump_bar_buttons[i]
-        if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-            btn:onTap(ges)
+        if btn and Theme.rectContainsPoint(btn.dimen, g.pos) then
+            btn:onTap(g)
             return true
         end
     end
     for i = 1, #(self.action_bar_buttons or {}) do
         local btn = self.action_bar_buttons[i]
-        if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-            btn:onTap(ges)
+        if btn and Theme.rectContainsPoint(btn.dimen, g.pos) then
+            btn:onTap(g)
             return true
         end
     end
-    if self._bottom_chrome_dimen and Theme.rectContainsPoint(self._bottom_chrome_dimen, ges.pos) then
+    if self._bottom_chrome_dimen and Theme.rectContainsPoint(self._bottom_chrome_dimen, g.pos) then
         return true
     end
     return false
 end
 
-function Chrome:handleHold(ges)
-    if not self._bars_visible or type(ges) ~= "table" or type(ges.pos) ~= "table" then
+Chrome.onTap = Chrome.handleTap
+Chrome.onTapSelect = Chrome.handleTap
+
+function Chrome:handleHold(arg, ges)
+    local g = H.extractGesture(arg, ges)
+    if not self._bars_visible or type(g) ~= "table" or type(g.pos) ~= "table" then
         return false
     end
     for i = 1, #(self.action_bar_buttons or {}) do
         local btn = self.action_bar_buttons[i]
-        if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-            return btn:onHold(ges)
+        if btn and Theme.rectContainsPoint(btn.dimen, g.pos) then
+            return btn:onHold(g)
         end
     end
     return false
 end
+
+Chrome.onHold = Chrome.handleHold
+Chrome.onHoldSelect = Chrome.handleHold
 
 function Chrome:paintTo(bb, x, y)
     local metrics = self:_getScreenMetrics()
@@ -2122,6 +2248,10 @@ function Chrome:onCloseWidget()
     self._bars_visible = false
 end
 
+ReaderChrome.ButtonRowBlock = ButtonRowBlock
+ReaderChrome.SettingOptionBlock = SettingOptionBlock
+ReaderChrome.SettingToggleBlock = SettingToggleBlock
+ReaderChrome.SettingStepperBlock = SettingStepperBlock
 ReaderChrome.Chrome = Chrome
 
 function ReaderChrome.new(a, b)

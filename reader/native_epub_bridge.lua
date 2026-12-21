@@ -20,6 +20,8 @@ end
 local Launcher = require("launcher")
 local Storage = require("storage")
 
+local unpack_fn = unpack
+
 local NativeEpubBridge = {}
 NativeEpubBridge.__index = NativeEpubBridge
 
@@ -425,6 +427,8 @@ function NativeEpubBridge.new(opts)
         storage_opts = opts.storage_opts,
         launcher = opts.launcher or Launcher,
         api_client = opts.api_client,
+        api_client_factory = opts.api_client_factory,
+        device_id = opts.device_id,
         reader_ui = opts.reader_ui,
         ui_manager = opts.ui_manager,
         scheduler = opts.scheduler,
@@ -436,6 +440,7 @@ function NativeEpubBridge.new(opts)
             or NativeEpubBridge.EPUB_CACHE_MIN_FREE_MARGIN_BYTES,
         _active_session = nil,
         _progress_timer_cb = nil,
+        _owned_clients = {},
     }, NativeEpubBridge)
 end
 
@@ -448,14 +453,253 @@ end
 
 function NativeEpubBridge._resetDefaultForTest()
     if default_instance then
-        default_instance:_cancelProgressTimer()
-        default_instance._active_session = nil
+        default_instance:onExit()
     end
     default_instance = nil
 end
 
+function NativeEpubBridge:onExit()
+    self:_cancelProgressTimer()
+    local active = self._active_session
+    self._active_session = nil
+    if type(active) == "table" then
+        self:_closeSessionApiClient(active)
+    end
+    if type(self._owned_clients) == "table" then
+        local clients = {}
+        for client in pairs(self._owned_clients) do
+            clients[#clients + 1] = client
+        end
+        self._owned_clients = {}
+        for i = 1, #clients do
+            local client = clients[i]
+            if type(client) == "table" and type(client.close) == "function" then
+                pcall(client.close, client)
+            end
+        end
+    end
+end
+
 function NativeEpubBridge:getActiveSession()
     return self._active_session
+end
+
+function NativeEpubBridge:_isClientClosed(client)
+    if type(client) ~= "table" then
+        return true
+    end
+    if client._closed == true then
+        return true
+    end
+    if type(client.pool) == "table" and client.pool._closed == true then
+        return true
+    end
+    return false
+end
+
+function NativeEpubBridge:_resolveDeviceId(session, fallback_client)
+    if type(session) == "table" and type(session.device_id) == "string" and session.device_id ~= "" then
+        return session.device_id
+    end
+    if type(fallback_client) == "table" and type(fallback_client.device_id) == "string"
+        and fallback_client.device_id ~= "" then
+        return fallback_client.device_id
+    end
+    if type(self.device_id) == "string" and self.device_id ~= "" then
+        return self.device_id
+    end
+    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
+        if ok and type(sid) == "string" and sid ~= "" then
+            return sid
+        end
+    end
+    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        return DEVICE_ID
+    end
+    return nil
+end
+
+function NativeEpubBridge:_createDedicatedApiClient(session, fallback_client)
+    local storage = (type(session) == "table" and session.storage) or self.storage
+    local storage_opts = (type(session) == "table" and session.storage_opts) or self.storage_opts
+
+    local auth = {}
+    if storage and type(storage.loadConfig) == "function" then
+        local ok_cfg, cfg = pcall(storage.loadConfig, storage_opts)
+        if ok_cfg and type(cfg) == "table" and type(cfg.auth) == "table" then
+            auth = cfg.auth
+        end
+    end
+
+    local server_url = (type(auth.server_url) == "string" and auth.server_url ~= "")
+        and auth.server_url
+        or (type(fallback_client) == "table" and fallback_client.server_url)
+        or ""
+    local api_key = (type(auth.api_key) == "string" and auth.api_key ~= "")
+        and auth.api_key
+        or (type(fallback_client) == "table" and fallback_client.api_key)
+        or nil
+    local insecure_tls = auth.insecure_tls == true
+        or (auth.insecure_tls == nil and type(fallback_client) == "table" and fallback_client.insecure_tls == true)
+    local custom_cafile = type(fallback_client) == "table" and fallback_client.custom_cafile or nil
+    local diag_logger = (type(session) == "table" and session.diag)
+        or (type(fallback_client) == "table" and fallback_client.diag_logger)
+        or nil
+
+    local client_opts = {
+        server_url = server_url,
+        api_key = api_key,
+        insecure_tls = insecure_tls,
+        custom_cafile = custom_cafile,
+        device_id = self:_resolveDeviceId(session, fallback_client),
+        storage = storage,
+        storage_opts = storage_opts,
+        diag_logger = diag_logger,
+    }
+
+    local factory = (type(session) == "table" and session.api_client_factory) or self.api_client_factory
+    local inst = nil
+    if type(factory) == "function" then
+        local ok_f, created = pcall(factory, client_opts)
+        if ok_f and type(created) == "table" then
+            inst = created
+        end
+    else
+        local ApiClient = safeRequire("api_client")
+        if type(ApiClient) == "table" and type(ApiClient.new) == "function" then
+            local ok_new, created = pcall(ApiClient.new, client_opts)
+            if ok_new and type(created) == "table" then
+                inst = created
+            end
+        end
+    end
+
+    if inst and type(session) == "table" then
+        session._owned_api_client = inst
+        self._owned_clients = self._owned_clients or {}
+        self._owned_clients[inst] = true
+    end
+    return inst
+end
+
+--- Resolve an alive ApiClient for an EPUB session.
+-- Reuses injected mock clients, but creates a dedicated ApiClient from Storage.loadConfig
+-- whenever the FileManager-owned client/pool is closed (or owned by FileManager post-handoff).
+function NativeEpubBridge:_ensureSessionApiClient(session)
+    if type(session) ~= "table" then
+        return self.api_client
+    end
+    if session._owned_api_client and not self:_isClientClosed(session._owned_api_client) then
+        return session._owned_api_client
+    end
+
+    local candidate = session.api_client or self.api_client
+    local closed = self:_isClientClosed(candidate)
+    local fm_owned_pool = type(candidate) == "table"
+        and candidate._owns_pool == true
+        and type(candidate.pool) == "table"
+
+    if candidate and not closed and not (session.handed_off == true and fm_owned_pool) then
+        return candidate
+    end
+
+    local dedicated = self:_createDedicatedApiClient(session, candidate)
+    if dedicated then
+        return dedicated
+    end
+    if candidate and not closed then
+        return candidate
+    end
+    return nil
+end
+
+function NativeEpubBridge:_closeSessionApiClient(session)
+    if type(session) ~= "table" then
+        return
+    end
+    local owned = session._owned_api_client
+    session._owned_api_client = nil
+    if owned then
+        if type(self._owned_clients) == "table" then
+            self._owned_clients[owned] = nil
+        end
+        if type(owned.close) == "function" then
+            pcall(owned.close, owned)
+        end
+    end
+end
+
+function NativeEpubBridge:_createEndOfBookListener(plugin, session)
+    local bridge = self
+    local listener_spec = {
+        name = "mangaalpha_epub_end_of_book",
+        _mangaalpha_epub_eob = true,
+        _session = session,
+        onEndOfBook = function()
+            return bridge:onEndOfBook(plugin)
+        end,
+    }
+
+    local EventListener = safeRequire("ui/widget/eventlistener")
+    if type(EventListener) == "table" and type(EventListener.new) == "function" then
+        local ok_new, inst = pcall(EventListener.new, EventListener, listener_spec)
+        if ok_new and type(inst) == "table" and type(inst.handleEvent) == "function" then
+            return inst
+        end
+    end
+
+    listener_spec.handleEvent = function(self_listener, event)
+        if type(event) ~= "table" then
+            return nil
+        end
+        local handler_name = event.handler
+        if type(handler_name) ~= "string" and type(event.name) == "string" then
+            handler_name = "on" .. event.name
+        end
+        local fn = type(handler_name) == "string" and self_listener[handler_name] or nil
+        if type(fn) == "function" then
+            if type(event.args) == "table" then
+                return fn(self_listener, unpack_fn(event.args))
+            end
+            return fn(self_listener)
+        end
+        return nil
+    end
+
+    return listener_spec
+end
+
+function NativeEpubBridge:_attachEndOfBookListener(target_ui, plugin, session)
+    if type(target_ui) ~= "table" or type(session) ~= "table" then
+        return nil
+    end
+
+    local scan_limit = math.max(#target_ui, 2)
+    for i = 1, scan_limit do
+        local child = target_ui[i]
+        if type(child) == "table"
+            and (child._mangaalpha_epub_eob == true or child.name == "mangaalpha_epub_end_of_book") then
+            if child._session ~= session then
+                child._session = session
+                child.onEndOfBook = function()
+                    return self:onEndOfBook(plugin)
+                end
+            end
+            session.eob_listener_attached = true
+            return child
+        end
+    end
+
+    local listener = self:_createEndOfBookListener(plugin, session)
+    -- Insert strictly at index 2 so our onEndOfBook runs ahead of KOReader's built-in handler.
+    if #target_ui >= 1 then
+        table.insert(target_ui, 2, listener)
+    else
+        target_ui[2] = listener
+    end
+    session.eob_listener_attached = true
+    return listener
 end
 
 function NativeEpubBridge:_getReaderUI(ctx)
@@ -525,8 +769,11 @@ function NativeEpubBridge:_scheduleDebouncedProgressFlush(session)
     return false
 end
 
-function NativeEpubBridge:_flushProgressNow(session)
+function NativeEpubBridge:_flushProgressNow(session, on_done)
     if type(session) ~= "table" then
+        if type(on_done) == "function" then
+            on_done(false, nil)
+        end
         return false, nil
     end
     local payload = NativeEpubBridge.mapEpubProgressPayload(
@@ -535,29 +782,50 @@ function NativeEpubBridge:_flushProgressNow(session)
         session.last_completed
     )
     if not payload then
+        if type(on_done) == "function" then
+            on_done(false, nil)
+        end
         return false, nil
     end
 
     local storage = session.storage or self.storage
     local storage_opts = session.storage_opts or self.storage_opts
-    local api_client = session.api_client or self.api_client
+    local api_client = self:_ensureSessionApiClient(session)
 
+    local client_ts = self.now_fn()
+    local outbox_entry = {
+        book_id = session.book_id,
+        page = payload.page,
+        completed = payload.completed == true,
+        client_ts = client_ts,
+    }
     if storage and type(storage.enqueueProgress) == "function" then
-        local outbox_entry = {
-            book_id = session.book_id,
-            page = payload.page,
-            completed = payload.completed == true,
-            client_ts = self.now_fn(),
-        }
-        storage.enqueueProgress(outbox_entry, storage_opts)
+        local ok_enq, err_enq, merged_entry = storage.enqueueProgress(outbox_entry, storage_opts)
+        if ok_enq and err_enq == nil and type(merged_entry) == "table" then
+            outbox_entry = merged_entry
+        end
     end
 
     if api_client and type(api_client.patchReadProgress) == "function" then
         api_client:patchReadProgress(session.book_id, payload, function(ok)
             if ok and storage and type(storage.removeProgressOutbox) == "function" then
-                storage.removeProgressOutbox(session.book_id, storage_opts)
+                local remove_opts = {}
+                if type(storage_opts) == "table" then
+                    for k, v in pairs(storage_opts) do
+                        remove_opts[k] = v
+                    end
+                end
+                remove_opts.expected_client_ts = outbox_entry.client_ts
+                remove_opts.expected_page = outbox_entry.page
+                remove_opts.expected_completed = outbox_entry.completed == true
+                storage.removeProgressOutbox(session.book_id, remove_opts)
+            end
+            if type(on_done) == "function" then
+                on_done(ok == true, payload)
             end
         end)
+    elseif type(on_done) == "function" then
+        on_done(false, payload)
     end
 
     return true, payload
@@ -573,7 +841,17 @@ function NativeEpubBridge:_handleEndOfBook(session)
     session.has_progress = true
 
     self:_cancelProgressTimer()
-    self:_flushProgressNow(session)
+
+    local next_is_epub = type(session.next_book) == "table"
+        and NativeEpubBridge.isTextOrDrmEpub(session.next_book)
+    local next_is_comic = type(session.next_book) == "table"
+        and not next_is_epub
+        and type(session.on_open_next_comic) == "function"
+
+    local close_after_flush = next_is_comic
+    self:_flushProgressNow(session, close_after_flush and function()
+        self:_closeSessionApiClient(session)
+    end or nil)
 
     local launcher = session.launcher or self.launcher
     if launcher and type(launcher.setReturnToBookshelf) == "function" then
@@ -581,12 +859,21 @@ function NativeEpubBridge:_handleEndOfBook(session)
     end
 
     if type(session.next_book) == "table" then
+        local transferred_owned = nil
+        if next_is_epub and session._owned_api_client and not self:_isClientClosed(session._owned_api_client) then
+            transferred_owned = session._owned_api_client
+            session._owned_api_client = nil
+        end
         local next_ctx = {
             books = session.books,
             index = session.next_index,
             series = session.series,
             series_id = session.series_id,
             api_client = session.api_client,
+            api_client_factory = session.api_client_factory,
+            _reused_owned_api_client = transferred_owned,
+            device_id = session.device_id,
+            diag = session.diag,
             storage = session.storage,
             storage_opts = session.storage_opts,
             launcher = session.launcher,
@@ -595,9 +882,9 @@ function NativeEpubBridge:_handleEndOfBook(session)
             file_exists_fn = session.file_exists_fn,
             on_open_next_comic = session.on_open_next_comic,
         }
-        if NativeEpubBridge.isTextOrDrmEpub(session.next_book) then
+        if next_is_epub then
             self:openEpub(session.next_book, next_ctx)
-        elseif type(session.on_open_next_comic) == "function" then
+        elseif next_is_comic then
             session.on_open_next_comic(session.next_book, next_ctx)
         end
         -- Return true so KOReader's default end-of-book dialog does not fire twice.
@@ -609,6 +896,11 @@ end
 
 function NativeEpubBridge:_handoffToReaderUI(session, cb)
     self:_cancelProgressTimer()
+    local prev_session = self._active_session
+    if prev_session and prev_session ~= session then
+        self:_closeSessionApiClient(prev_session)
+    end
+    session.handed_off = true
     self._active_session = session
 
     local launcher = session.launcher or self.launcher
@@ -617,10 +909,15 @@ function NativeEpubBridge:_handoffToReaderUI(session, cb)
     end
 
     local reader_ui = session.reader_ui
-    if type(reader_ui) == "table" and type(reader_ui.registerPostInitCallback) == "function" then
-        local hooked = false
+    -- NEVER call ReaderUI:registerPostInitCallback on the ReaderUI class table
+    -- (KOReader's class ReaderUI.postInitCallback is nil until instance init()).
+    -- Only support custom mock instances that explicitly carry a valid postInitCallback table.
+    if type(reader_ui) == "table"
+        and type(reader_ui.postInitCallback) == "table"
+        and type(reader_ui.registerPostInitCallback) == "function"
+        and reader_ui.__index ~= reader_ui then
         reader_ui:registerPostInitCallback(function(rui)
-            if hooked or self._active_session ~= session or type(rui) ~= "table" then
+            if self._active_session ~= session or type(rui) ~= "table" then
                 return
             end
             local rui_doc = rui.document
@@ -628,20 +925,7 @@ function NativeEpubBridge:_handoffToReaderUI(session, cb)
             if rui_file ~= nil and rui_file ~= session.epub_path then
                 return
             end
-            hooked = true
-
-            local listener = {
-                name = "mangaalpha_epub_end_of_book",
-                onEndOfBook = function()
-                    return self:_handleEndOfBook(session)
-                end,
-            }
-            -- Insert strictly at index 2 so our onEndOfBook runs ahead of KOReader's built-in handler.
-            if #rui >= 1 then
-                table.insert(rui, 2, listener)
-            else
-                rui[2] = listener
-            end
+            self:_attachEndOfBookListener(rui, { ui = rui }, session)
         end)
     end
 
@@ -713,6 +997,10 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         next_book = next_book,
         next_index = next_index,
         api_client = api_client,
+        api_client_factory = ctx.api_client_factory,
+        _owned_api_client = ctx._reused_owned_api_client,
+        device_id = ctx.device_id,
+        diag = ctx.diag,
         storage = storage,
         storage_opts = storage_opts,
         launcher = launcher,
@@ -720,6 +1008,8 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         free_bytes_fn = free_bytes_fn,
         file_exists_fn = file_exists_fn,
         on_open_next_comic = ctx.on_open_next_comic or ctx.on_open_book,
+        handed_off = false,
+        eob_listener_attached = false,
         closing = false,
         end_handled = false,
         last_percent = 0,
@@ -744,15 +1034,17 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         return false, "insufficient_disk_space"
     end
 
-    if not api_client or type(api_client.downloadEpub) ~= "function" then
+    local dl_client = self:_ensureSessionApiClient(session)
+    if not dl_client or type(dl_client.downloadEpub) ~= "function" then
         if type(cb) == "function" then
             cb(false, "api_client_missing_downloadEpub")
         end
         return false, "api_client_missing_downloadEpub"
     end
 
-    return api_client:downloadEpub(book_id, epub_path, ctx.download_opts, function(ok, dl_res, dl_meta)
+    return dl_client:downloadEpub(book_id, epub_path, ctx.download_opts, function(ok, dl_res, dl_meta)
         if not ok then
+            self:_closeSessionApiClient(session)
             if type(cb) == "function" then
                 cb(false, dl_res or "epub_download_failed", dl_meta)
             end
@@ -779,10 +1071,10 @@ function NativeEpubBridge:_matchActiveSession(plugin)
     return session, doc
 end
 
-function NativeEpubBridge:onDocSettingsLoad(plugin, doc_settings)
+function NativeEpubBridge:onReadSettings(plugin, doc_settings)
     local session = self:_matchActiveSession(plugin)
     if not session then
-        return false
+        return nil
     end
     session.doc_settings = doc_settings
     if type(doc_settings) == "table" and type(doc_settings.readSetting) == "function" then
@@ -791,16 +1083,23 @@ function NativeEpubBridge:onDocSettingsLoad(plugin, doc_settings)
             session.last_percent = pct
         end
     end
-    return true
+    return nil
+end
+
+function NativeEpubBridge:onDocSettingsLoad(plugin, doc_settings)
+    return self:onReadSettings(plugin, doc_settings)
 end
 
 function NativeEpubBridge:onReaderReady(plugin)
     local session = self:_matchActiveSession(plugin)
     if not session then
-        return false
+        return nil
     end
     session.reader_ready = true
-    return true
+    if type(plugin) == "table" and type(plugin.ui) == "table" then
+        self:_attachEndOfBookListener(plugin.ui, plugin, session)
+    end
+    return nil
 end
 
 function NativeEpubBridge:_recordProgressSample(session, pct)
@@ -822,71 +1121,77 @@ end
 function NativeEpubBridge:onPageUpdate(plugin, page)
     local session, doc = self:_matchActiveSession(plugin)
     if not session then
-        return false
+        return nil
     end
     -- Reflowable EPUBs only: skip fixed-page documents (doc.info.has_pages == true).
     if isFixedPageDocument(doc) then
-        return false
+        return nil
     end
     local pct = extractPercentFromPageUpdate(plugin, doc, page)
-    return self:_recordProgressSample(session, pct)
+    self:_recordProgressSample(session, pct)
+    return nil
 end
 
 function NativeEpubBridge:onPosUpdate(plugin, pos, percent)
     local session, doc = self:_matchActiveSession(plugin)
     if not session then
-        return false
+        return nil
     end
     if isFixedPageDocument(doc) then
-        return false
+        return nil
     end
     local pct = extractPercentFromPosUpdate(plugin, doc, pos, percent)
-    return self:_recordProgressSample(session, pct)
+    self:_recordProgressSample(session, pct)
+    return nil
+end
+
+function NativeEpubBridge:onEndOfBook(plugin)
+    local session = self:_matchActiveSession(plugin)
+    if not session then
+        return nil
+    end
+    local handled = self:_handleEndOfBook(session)
+    if handled == true then
+        return true
+    end
+    return nil
 end
 
 function NativeEpubBridge:onSuspend(plugin)
     local session = self._active_session
     if not session or session.closing == true then
-        return false
+        return nil
     end
     local doc = getPluginDocument(plugin)
     local doc_file = getDocumentFile(doc)
     if doc_file ~= nil and doc_file ~= session.epub_path then
-        return false
+        return nil
     end
     self:_cancelProgressTimer()
     if session.has_progress then
         self:_flushProgressNow(session)
     end
-    return true
+    return nil
 end
 
 function NativeEpubBridge:onResume(_plugin)
-    local session = self._active_session
-    if not session or session.closing == true then
-        return false
-    end
-    return true
+    return nil
 end
 
 function NativeEpubBridge:onCloseDocument(plugin)
     local session = self._active_session
     if not session or session.closing == true then
-        return false
+        return nil
     end
     local doc = getPluginDocument(plugin)
     local doc_file = getDocumentFile(doc)
     if doc_file ~= nil and doc_file ~= session.epub_path then
-        return false
+        return nil
     end
 
     -- First line on matching session: shield re-entrant onSuspend/onResume (prevents Android Wi-Fi dialog loop).
     session.closing = true
     self:_cancelProgressTimer()
-
-    if session.has_progress then
-        self:_flushProgressNow(session)
-    end
 
     local launcher = session.launcher or self.launcher
     if launcher and type(launcher.setReturnToBookshelf) == "function" then
@@ -896,7 +1201,16 @@ function NativeEpubBridge:onCloseDocument(plugin)
     if self._active_session == session then
         self._active_session = nil
     end
-    return true
+
+    if session.has_progress then
+        self:_flushProgressNow(session, function()
+            self:_closeSessionApiClient(session)
+        end)
+    else
+        self:_closeSessionApiClient(session)
+    end
+
+    return nil
 end
 
 return NativeEpubBridge

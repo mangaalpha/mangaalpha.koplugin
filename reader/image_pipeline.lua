@@ -1,8 +1,9 @@
 -- MangaAlpha KOReader Plugin (AGPL-3.0)
--- Magic-byte routed low-memory FFI image decode pipeline (libturbojpeg, libpng16 +
--- libleptonica, libwebp.so.7 direct, isolated 32 MiB MuPDF fallback), applied_ops
--- short-circuiting, 96x96 coarse-grid auto-crop, and 256-byte LUT levels/invert
--- with hue-preserving luminance scaling for color e-ink screens (UD-01, UD-03, UD-06).
+-- Magic-byte routed low-memory FFI image decode pipeline (libturbojpeg,
+-- SIGABRT-immune PNG validation + C fz_try-wrapped MuPDF, libwebp.so.7 direct,
+-- isolated 32 MiB MuPDF fallback), applied_ops short-circuiting, 96x96
+-- coarse-grid auto-crop, and 256-byte LUT levels/invert with hue-preserving
+-- luminance scaling for color e-ink screens (UD-01, UD-03, UD-06).
 --
 -- Copyright (C) 2026 MangaAlpha Contributors
 --
@@ -60,14 +61,8 @@ local HOST = {
     tj_checked = false,
     tj_lib = nil,
     tj_init_fn = nil,
-    png_checked = false,
-    png_lib = nil,
-    png_ver_str = nil,
-    png_read_cb = nil,
-    png_warn_cb = nil,
-    png_active_state = nil,
-    lept_checked = false,
-    lept_lib = nil,
+    ko_mupdf_checked = false,
+    ko_mupdf_mod = nil,
     webp_checked = false,
     webp_lib = nil,
     mupdf_checked = false,
@@ -1151,29 +1146,48 @@ function UTIL.cropBlitbuffer(bb, rect)
     return out, true
 end
 
-function UTIL.scaleBlitbuffer(bb, dst_w, dst_h)
+--- Non-destructive Blitbuffer scaler (returns a newly allocated Blitbuffer, NEVER frees `bb`).
+--- Uses box/area-averaging when downscaling and smooth bilinear interpolation when upscaling
+--- (e.g. quadrant zoom fill-screen upscaling), safely respecting viewport stride & bounds.
+-- @tparam BlitBuffer bb source Blitbuffer (remains owned by caller)
+-- @tparam int dst_w
+-- @tparam int dst_h
+-- @treturn BlitBuffer|nil scaled_bb
+function ImagePipeline.scaleBlitbufferCopy(bb, dst_w, dst_h)
     local info = UTIL.inspectBlitbuffer(bb)
     if not info then
-        return bb, false
+        return nil
     end
     local tw = math.max(1, math.floor(tonumber(dst_w) or info.w))
     local th = math.max(1, math.floor(tonumber(dst_h) or info.h))
-    if tw == info.w and th == info.h then
-        return bb, false
-    end
 
     -- Allow mock/test Blitbuffers to intercept scale via :scale(tw, th).
     if type(bb) == "table" and type(bb.scale) == "function" then
-        local scaled = bb:scale(tw, th)
-        if scaled and scaled ~= bb then
-            UTIL.safeFree(bb)
-            return scaled, true
+        return bb:scale(tw, th)
+    end
+
+    -- For rotated KOReader cdata BlitBuffers or exotic bpp (e.g. BB4/RGB565), delegate to native :scale().
+    local sw, sh = info.w, info.h
+    local bpp = info.bpp
+    local rot = 0
+    if info.is_cdata then
+        local ok_rot, r = pcall(function()
+            return type(bb.getRotation) == "function" and bb:getRotation() or 0
+        end)
+        if ok_rot and type(r) == "number" then
+            rot = r
+        end
+    end
+    if info.is_cdata and (rot ~= 0 or (bpp ~= 1 and bpp ~= 3 and bpp ~= 4)) then
+        local ok_sc, scaled = pcall(function()
+            return bb:scale(tw, th)
+        end)
+        if ok_sc and scaled ~= nil then
+            return scaled
         end
     end
 
-    local out = allocLikeBlitbuffer(bb, tw, th, info.bb_type, info.bpp, info.is_rgb)
-    local sw, sh = info.w, info.h
-    local bpp = info.bpp
+    local out = allocLikeBlitbuffer(bb, tw, th, info.bb_type, bpp, info.is_rgb)
 
     if info.is_cdata and ffi and (bpp == 1 or bpp == 3 or bpp == 4) then
         local src_base = ffi.cast("uint8_t *", bb.data)
@@ -1225,17 +1239,48 @@ function UTIL.scaleBlitbuffer(bb, dst_w, dst_h)
                 end
             end
         else
-            -- Nearest/box fallback when scaling up on one or both axes.
+            -- Smooth bilinear interpolation when upscaling (e.g. quadrant zoom on screen).
+            -- Strictly clamps coordinates inside [0, sw-1] x [0, sh-1] for viewport safety.
+            local max_sx = sw - 1
+            local max_sy = sh - 1
             for dy = 0, th - 1 do
-                local sy = math.min(sh - 1, math.floor(dy * sh / th))
-                local srow = src_base + sy * sstride
+                local fy = (dy + 0.5) * sh / th - 0.5
+                if fy < 0 then
+                    fy = 0
+                elseif fy > max_sy then
+                    fy = max_sy
+                end
+                local y0 = math.floor(fy)
+                local y1 = (y0 < max_sy) and (y0 + 1) or max_sy
+                local wy = fy - y0
+                local wy0 = 1.0 - wy
+                local srow0 = src_base + y0 * sstride
+                local srow1 = src_base + y1 * sstride
                 local drow = dst_base + dy * dstride
                 for dx = 0, tw - 1 do
-                    local sx = math.min(sw - 1, math.floor(dx * sw / tw))
-                    local soff = sx * bpp
-                    local doff = dx * bpp
-                    for ch = 0, bpp - 1 do
-                        drow[doff + ch] = srow[soff + ch]
+                    local fx = (dx + 0.5) * sw / tw - 0.5
+                    if fx < 0 then
+                        fx = 0
+                    elseif fx > max_sx then
+                        fx = max_sx
+                    end
+                    local x0 = math.floor(fx)
+                    local x1 = (x0 < max_sx) and (x0 + 1) or max_sx
+                    local wx = fx - x0
+                    local wx0 = 1.0 - wx
+                    if bpp == 1 then
+                        local top = srow0[x0] * wx0 + srow0[x1] * wx
+                        local bot = srow1[x0] * wx0 + srow1[x1] * wx
+                        drow[dx] = math.floor(top * wy0 + bot * wy + 0.5)
+                    else
+                        local o0 = x0 * bpp
+                        local o1 = x1 * bpp
+                        local doff = dx * bpp
+                        for ch = 0, bpp - 1 do
+                            local top = srow0[o0 + ch] * wx0 + srow0[o1 + ch] * wx
+                            local bot = srow1[o0 + ch] * wx0 + srow1[o1 + ch] * wx
+                            drow[doff + ch] = math.floor(top * wy0 + bot * wy + 0.5)
+                        end
                     end
                 end
             end
@@ -1258,9 +1303,33 @@ function UTIL.scaleBlitbuffer(bb, dst_w, dst_h)
                 end
             end
         end
-    elseif type(bb.scale) == "function" then
-        UTIL.safeFree(out)
-        out = bb:scale(tw, th)
+    else
+        local ok_sc, scaled = pcall(function()
+            return type(bb.scale) == "function" and bb:scale(tw, th) or nil
+        end)
+        if ok_sc and scaled ~= nil then
+            UTIL.safeFree(out)
+            out = scaled
+        end
+    end
+
+    return out
+end
+
+function UTIL.scaleBlitbuffer(bb, dst_w, dst_h)
+    local info = UTIL.inspectBlitbuffer(bb)
+    if not info then
+        return bb, false
+    end
+    local tw = math.max(1, math.floor(tonumber(dst_w) or info.w))
+    local th = math.max(1, math.floor(tonumber(dst_h) or info.h))
+    if tw == info.w and th == info.h then
+        return bb, false
+    end
+
+    local out = ImagePipeline.scaleBlitbufferCopy(bb, tw, th)
+    if out == nil or out == bb then
+        return bb, false
     end
 
     -- INVARIANT(§1.1): Explicitly free superseded Blitbuffer immediately.
@@ -1616,481 +1685,434 @@ function DEC.decodeJpegKoFallback(bytes, opts)
 end
 
 -- ============================================================================
--- Engine 2: libpng16 Streaming + libleptonica Area-Map PNG Decoder
+-- Engine 2: SIGABRT-Immune PNG Integrity Validator + Safe MuPDF Wrapper
+-- (NEVER invokes unprotected libpng png_read_* without C setjmp/longjmp!)
 -- ============================================================================
 
-local function validatePngFraming(bytes)
-    local len = #bytes
-    if len < 33 or bytes:sub(1, 8) ~= "\137PNG\r\n\026\n" then
+local function xor32Pure(a, b)
+    local res = 0
+    local bit_val = 1
+    while a > 0 or b > 0 do
+        local ab = a % 2
+        local bb = b % 2
+        if ab ~= bb then
+            res = res + bit_val
+        end
+        a = math.floor(a / 2)
+        b = math.floor(b / 2)
+        bit_val = bit_val * 2
+    end
+    return res
+end
+
+local PNG_CRC32_TABLE = {}
+for idx = 0, 255 do
+    local c = idx
+    for _bit = 1, 8 do
+        if (c % 2) == 1 then
+            if bit_mod then
+                c = bit_mod.bxor(bit_mod.rshift(c, 1), 0xEDB88320)
+                if c < 0 then
+                    c = c + 4294967296
+                end
+            else
+                c = xor32Pure(math.floor(c / 2), 3988292384)
+            end
+        else
+            c = math.floor(c / 2)
+        end
+    end
+    PNG_CRC32_TABLE[idx] = c
+end
+
+local function computePngCrc32(bytes, start_pos, end_pos)
+    if bit_mod then
+        local bxor = bit_mod.bxor
+        local band = bit_mod.band
+        local rshift = bit_mod.rshift
+        local crc = 0xFFFFFFFF
+        for i = start_pos, end_pos do
+            local b = bytes:byte(i)
+            crc = bxor(rshift(crc, 8), PNG_CRC32_TABLE[band(bxor(crc, b), 0xFF)])
+        end
+        crc = bxor(crc, 0xFFFFFFFF)
+        if crc < 0 then
+            crc = crc + 4294967296
+        end
+        return crc
+    end
+    local crc = 4294967295
+    for i = start_pos, end_pos do
+        local b = bytes:byte(i)
+        local t_idx = xor32Pure(crc % 256, b)
+        crc = xor32Pure(math.floor(crc / 256), PNG_CRC32_TABLE[t_idx])
+    end
+    return xor32Pure(crc, 4294967295)
+end
+
+local function isValidPngChunkType(bytes, pos)
+    local c1, c2, c3, c4 = bytes:byte(pos, pos + 3)
+    if not c4 then
         return false
     end
+    local function isAlpha(b)
+        return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    end
+    return isAlpha(c1) and isAlpha(c2) and isAlpha(c3) and isAlpha(c4)
+end
+
+local function isValidPngIhdrFormat(color_type, bit_depth)
+    if color_type == 0 then
+        return bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8 or bit_depth == 16
+    elseif color_type == 2 or color_type == 4 or color_type == 6 then
+        return bit_depth == 8 or bit_depth == 16
+    elseif color_type == 3 then
+        return bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8
+    end
+    return false
+end
+
+--- Strictly validate PNG signature, IHDR metadata, chunk bounds, IEEE CRC-32 of every chunk,
+--- presence of non-empty IDAT payload, and terminating IEND chunk BEFORE calling any C decoder.
+-- @tparam string bytes
+-- @treturn boolean valid
+-- @treturn string|nil err
+local function validatePngIntegrity(bytes)
+    if type(bytes) ~= "string" then
+        return false, "invalid PNG buffer"
+    end
+    local len = #bytes
+    if len < 33 or bytes:sub(1, 8) ~= "\137PNG\r\n\026\n" then
+        return false, "truncated or invalid PNG signature"
+    end
+
     local pos = 9
     local saw_ihdr = false
     local saw_iend = false
-    while pos + 11 <= len do
-        local chunk_len = readU32BE(bytes, pos)
-        if not chunk_len then
-            return false
+    local idat_bytes = 0
+
+    while pos <= len do
+        if pos + 11 > len then
+            return false, "truncated PNG chunk header"
         end
-        local ctype = bytes:sub(pos + 4, pos + 7)
+        local chunk_len = readU32BE(bytes, pos)
+        if not chunk_len or chunk_len > 2147483647 then
+            return false, "invalid PNG chunk length"
+        end
         local next_pos = pos + 12 + chunk_len
         if next_pos > len + 1 or next_pos <= pos then
-            return false
+            return false, "truncated PNG chunk payload"
         end
-        if ctype == "IHDR" then
+        if not isValidPngChunkType(bytes, pos + 4) then
+            return false, "invalid PNG chunk type"
+        end
+
+        local ctype = bytes:sub(pos + 4, pos + 7)
+        local stored_crc = readU32BE(bytes, pos + 8 + chunk_len)
+        local calc_crc = computePngCrc32(bytes, pos + 4, pos + 7 + chunk_len)
+        if stored_crc ~= calc_crc then
+            return false, "corrupt PNG chunk CRC (" .. ctype .. ")"
+        end
+
+        if pos == 9 then
+            if ctype ~= "IHDR" or chunk_len ~= 13 then
+                return false, "missing or malformed PNG IHDR chunk"
+            end
+            local w = readU32BE(bytes, 17)
+            local h = readU32BE(bytes, 21)
+            local bit_depth, color_type, compression, filter_m, interlace = bytes:byte(25, 29)
+            if not w or not h or w <= 0 or h <= 0 or w > 2147483647 or h > 2147483647 then
+                return false, "invalid PNG IHDR dimensions"
+            end
+            if not isValidPngIhdrFormat(color_type, bit_depth)
+                or compression ~= 0 or filter_m ~= 0 or (interlace ~= 0 and interlace ~= 1) then
+                return false, "invalid PNG IHDR fields"
+            end
             saw_ihdr = true
+        elseif ctype == "IHDR" then
+            return false, "duplicate PNG IHDR chunk"
+        elseif ctype == "IDAT" then
+            idat_bytes = idat_bytes + chunk_len
         elseif ctype == "IEND" then
+            if chunk_len ~= 0 then
+                return false, "malformed PNG IEND chunk"
+            end
             saw_iend = true
             break
         end
+
         pos = next_pos
     end
-    return saw_ihdr and saw_iend
+
+    if not saw_ihdr then
+        return false, "missing PNG IHDR chunk"
+    end
+    if idat_bytes <= 0 then
+        return false, "missing PNG IDAT payload"
+    end
+    if not saw_iend then
+        return false, "missing PNG IEND chunk"
+    end
+    return true, nil
 end
 
-local function ensureLibPng()
-    if HOST.png_checked then
-        return HOST.png_lib, HOST.png_ver_str
-    end
-    HOST.png_checked = true
-    if not ffi then
-        return nil, nil
-    end
+ImagePipeline.validatePngIntegrity = validatePngIntegrity
 
-    pcall(ffi.cdef, [[
-        typedef struct ma_png_struct_def ma_png_struct;
-        typedef struct ma_png_info_def ma_png_info;
-        typedef void (*ma_png_rw_ptr)(ma_png_struct *, uint8_t *, size_t);
-        typedef void (*ma_png_warn_ptr)(ma_png_struct *, const char *);
-        uint32_t png_access_version_number(void);
-        ma_png_struct *png_create_read_struct(const char *user_png_ver, void *error_ptr, void *error_fn, ma_png_warn_ptr warn_fn);
-        ma_png_info *png_create_info_struct(const ma_png_struct *png_ptr);
-        void png_destroy_read_struct(ma_png_struct **png_ptr_ptr, ma_png_info **info_ptr_ptr, ma_png_info **end_info_ptr_ptr);
-        void png_set_read_fn(ma_png_struct *png_ptr, void *io_ptr, ma_png_rw_ptr read_data_fn);
-        void png_read_info(ma_png_struct *png_ptr, ma_png_info *info_ptr);
-        uint32_t png_get_IHDR(const ma_png_struct *png_ptr, const ma_png_info *info_ptr,
-                              uint32_t *width, uint32_t *height, int *bit_depth, int *color_type,
-                              int *interlace_method, int *compression_method, int *filter_method);
-        void png_set_strip_16(ma_png_struct *png_ptr);
-        void png_set_palette_to_rgb(ma_png_struct *png_ptr);
-        void png_set_expand_gray_1_2_4_to_8(ma_png_struct *png_ptr);
-        void png_set_tRNS_to_alpha(ma_png_struct *png_ptr);
-        void png_set_gray_to_rgb(ma_png_struct *png_ptr);
-        void png_read_update_info(ma_png_struct *png_ptr, ma_png_info *info_ptr);
-        size_t png_get_rowbytes(const ma_png_struct *png_ptr, const ma_png_info *info_ptr);
-        void png_read_row(ma_png_struct *png_ptr, uint8_t *row, uint8_t *display_row);
-    ]])
+-- Shared direct sample extractor + premultiplied-alpha-over-white compositor + box downscaler.
+-- Eliminates any need for unprotected raw fz_scale_pixmap calls or intermediate Blitbuffers.
+function UTIL.copySamplesToBlitbuffer(
+    samples, src_stride, ncomp, src_is_bgr,
+    slice_x, slice_y, slice_w, slice_h,
+    dst_w, dst_h, want_color, has_bgr, BB
+)
+    local bb_type = want_color and BB.TYPE_BBRGB24 or BB.TYPE_BB8
+    local out_bb = BB.new(dst_w, dst_h, bb_type)
+    local dst_base = ffi.cast("uint8_t *", out_bb.data)
+    local src_r_off = src_is_bgr and 2 or 0
+    local src_b_off = src_is_bgr and 0 or 2
+    local dst_r_off = has_bgr and 2 or 0
+    local dst_b_off = has_bgr and 0 or 2
 
-    local lib = loadSharedLib(
-        { "png16", "16", "png16" },
-        { "libpng16.so.16", "libpng16.so" }
-    )
-    if not lib then
-        return nil, nil
-    end
-
-    local ok_ver, ver_num = pcall(function()
-        return tonumber(lib.png_access_version_number())
-    end)
-    if not ok_ver or not ver_num then
-        return nil, nil
-    end
-
-    local ver_str = string.format(
-        "%d.%d.%d",
-        math.floor(ver_num / 10000),
-        math.floor((ver_num % 10000) / 100),
-        ver_num % 100
-    )
-
-    -- Single reusable static callbacks (never allocate per-page FFI callbacks -> zero JIT slot leaks).
-    HOST.png_read_cb = ffi.cast("ma_png_rw_ptr", function(unused_png_ptr, out_bytes, count)
-        local st = HOST.png_active_state
-        local n = tonumber(count) or 0
-        if st and n > 0 and (st.pos + n) <= st.len then
-            ffi.copy(out_bytes, st.ptr + st.pos, n)
-            st.pos = st.pos + n
+    if dst_w == slice_w and dst_h == slice_h then
+        for dy = 0, slice_h - 1 do
+            local srow = samples + (slice_y + dy) * src_stride
+            local drow = dst_base + dy * out_bb.stride
+            for dx = 0, slice_w - 1 do
+                local sx = slice_x + dx
+                local r, g, b
+                if ncomp == 1 then
+                    r = srow[sx]
+                    g, b = r, r
+                elseif ncomp == 2 then
+                    local off = sx * 2
+                    local a = srow[off + 1]
+                    local v = (a == 255) and srow[off] or math.min(255, srow[off] + (255 - a))
+                    r, g, b = v, v, v
+                elseif ncomp == 3 then
+                    local off = sx * 3
+                    r = srow[off + src_r_off]
+                    g = srow[off + 1]
+                    b = srow[off + src_b_off]
+                else -- ncomp == 4 (premultiplied RGBA/BGRA composited over pure white)
+                    local off = sx * 4
+                    local inv_a = 255 - srow[off + 3]
+                    r = math.min(255, srow[off + src_r_off] + inv_a)
+                    g = math.min(255, srow[off + 1] + inv_a)
+                    b = math.min(255, srow[off + src_b_off] + inv_a)
+                end
+                if want_color then
+                    local doff = dx * 3
+                    drow[doff + dst_r_off] = r
+                    drow[doff + 1] = g
+                    drow[doff + dst_b_off] = b
+                else
+                    drow[dx] = math.floor((77 * r + 150 * g + 29 * b) / 256)
+                end
+            end
         end
-    end)
-    HOST.png_warn_cb = ffi.cast("ma_png_warn_ptr", function(unused_png_ptr, unused_msg)
-        -- Intentionally silent to keep e-ink logs clean.
-    end)
-
-    HOST.png_lib = lib
-    HOST.png_ver_str = ver_str
-    return lib, ver_str
-end
-
-local function ensureLeptonica()
-    if HOST.lept_checked then
-        return HOST.lept_lib
-    end
-    HOST.lept_checked = true
-    if not ffi then
-        return nil
-    end
-
-    safeRequire("ffi/leptonica_h")
-    pcall(ffi.cdef, [[
-        typedef struct Pix PIX;
-        PIX *pixCreate(int width, int height, int depth);
-        void pixDestroy(PIX **ppix);
-        uint32_t *pixGetData(PIX *pix);
-        int pixGetWpl(PIX *pix);
-        int pixGetWidth(const PIX *pix);
-        int pixGetHeight(const PIX *pix);
-        PIX *pixScaleAreaMapToSize(PIX *pixs, int wd, int hd);
-    ]])
-
-    local lib = loadSharedLib(
-        { "leptonica", "6", "leptonica", "5", "leptonica" },
-        { "libleptonica.so.6", "libleptonica.so.5", "libleptonica.so" }
-    )
-    HOST.lept_lib = lib
-    return lib
-end
-
--- Extract composite-over-white RGB or grayscale from a decoded 8-bit PNG scanline pixel.
-local function readPngScanlinePixel(row, x, channels)
-    if channels == 1 then
-        local g = row[x]
-        return g, g, g
-    elseif channels == 2 then
-        local off = x * 2
-        local g = row[off]
-        local a = row[off + 1]
-        local v = (a == 255) and g or math.floor((g * a + 255 * (255 - a) + 127) / 255)
-        return v, v, v
-    elseif channels == 3 then
-        local off = x * 3
-        return row[off], row[off + 1], row[off + 2]
-    else -- channels == 4
-        local off = x * 4
-        local a = row[off + 3]
-        if a == 255 then
-            return row[off], row[off + 1], row[off + 2]
-        elseif a == 0 then
-            return 255, 255, 255
+    else
+        -- Area-averaged downscale directly into budgeted output Blitbuffer (zero fz_scale_pixmap!).
+        local sy_lim = slice_y + slice_h
+        local sx_lim = slice_x + slice_w
+        for dy = 0, dst_h - 1 do
+            local sy0 = slice_y + math.floor(dy * slice_h / dst_h)
+            local sy1 = math.max(sy0 + 1, math.min(sy_lim, slice_y + math.floor((dy + 1) * slice_h / dst_h)))
+            local drow = dst_base + dy * out_bb.stride
+            for dx = 0, dst_w - 1 do
+                local sx0 = slice_x + math.floor(dx * slice_w / dst_w)
+                local sx1 = math.max(sx0 + 1, math.min(sx_lim, slice_x + math.floor((dx + 1) * slice_w / dst_w)))
+                local count = (sy1 - sy0) * (sx1 - sx0)
+                if want_color then
+                    local ar, ag, ab = 0, 0, 0
+                    for sy = sy0, sy1 - 1 do
+                        local srow = samples + sy * src_stride
+                        for sx = sx0, sx1 - 1 do
+                            local r, g, b
+                            if ncomp == 1 then
+                                r = srow[sx]
+                                g, b = r, r
+                            elseif ncomp == 2 then
+                                local off = sx * 2
+                                local a = srow[off + 1]
+                                local v = (a == 255) and srow[off] or math.min(255, srow[off] + (255 - a))
+                                r, g, b = v, v, v
+                            elseif ncomp == 3 then
+                                local off = sx * 3
+                                r = srow[off + src_r_off]
+                                g = srow[off + 1]
+                                b = srow[off + src_b_off]
+                            else
+                                local off = sx * 4
+                                local inv_a = 255 - srow[off + 3]
+                                r = math.min(255, srow[off + src_r_off] + inv_a)
+                                g = math.min(255, srow[off + 1] + inv_a)
+                                b = math.min(255, srow[off + src_b_off] + inv_a)
+                            end
+                            ar = ar + r
+                            ag = ag + g
+                            ab = ab + b
+                        end
+                    end
+                    local doff = dx * 3
+                    drow[doff + dst_r_off] = math.floor((ar + count * 0.5) / count)
+                    drow[doff + 1] = math.floor((ag + count * 0.5) / count)
+                    drow[doff + dst_b_off] = math.floor((ab + count * 0.5) / count)
+                else
+                    local aluma = 0
+                    for sy = sy0, sy1 - 1 do
+                        local srow = samples + sy * src_stride
+                        for sx = sx0, sx1 - 1 do
+                            local luma
+                            if ncomp == 1 then
+                                luma = srow[sx]
+                            elseif ncomp == 2 then
+                                local off = sx * 2
+                                local a = srow[off + 1]
+                                luma = (a == 255) and srow[off] or math.min(255, srow[off] + (255 - a))
+                            elseif ncomp == 3 then
+                                local off = sx * 3
+                                local r = srow[off + src_r_off]
+                                local g = srow[off + 1]
+                                local b = srow[off + src_b_off]
+                                luma = math.floor((77 * r + 150 * g + 29 * b) / 256)
+                            else
+                                local off = sx * 4
+                                local inv_a = 255 - srow[off + 3]
+                                local r = math.min(255, srow[off + src_r_off] + inv_a)
+                                local g = math.min(255, srow[off + 1] + inv_a)
+                                local b = math.min(255, srow[off + src_b_off] + inv_a)
+                                luma = math.floor((77 * r + 150 * g + 29 * b) / 256)
+                            end
+                            aluma = aluma + luma
+                        end
+                    end
+                    drow[dx] = math.floor((aluma + count * 0.5) / count)
+                end
+            end
         end
-        local inv_a = 255 - a
-        local r = math.floor((row[off] * a + 255 * inv_a + 127) / 255)
-        local g = math.floor((row[off + 1] * a + 255 * inv_a + 127) / 255)
-        local b = math.floor((row[off + 2] * a + 255 * inv_a + 127) / 255)
-        return r, g, b
     end
+
+    return out_bb
 end
 
-function DEC.decodePngLowMem(bytes, opts)
+local function ensureKoMupdf()
+    if HOST.ko_mupdf_checked then
+        return HOST.ko_mupdf_mod
+    end
+    HOST.ko_mupdf_checked = true
+    local mod = safeRequire("ffi/mupdf")
+    if type(mod) == "table" and type(mod.renderImage) == "function" then
+        HOST.ko_mupdf_mod = mod
+    end
+    return HOST.ko_mupdf_mod
+end
+
+--- Safe MuPDF decode via KOReader's built-in ffi/mupdf.renderImage (C fz_try/fz_catch wrapped).
+--- Invokes renderImage with 2 args ONLY (no width/height) so unprotected fz_scale_pixmap is NEVER called,
+--- then composites alpha over white, crops/scales into AT-03 byte budget, and explicitly frees raw_bb (§1.1).
+function DEC.decodeViaKoMupdf(bytes, opts)
     local BB = UTIL.getBlitbuffer()
-    local png, ver_str = ensureLibPng()
-    if not BB or not png or not ver_str or not ffi then
-        return nil, nil, "libpng16 unavailable"
-    end
-    if not validatePngFraming(bytes) then
-        return nil, nil, "truncated or invalid PNG framing"
+    local ko_mupdf = ensureKoMupdf()
+    if not BB or not ko_mupdf or not ffi then
+        return nil, nil, "ffi/mupdf unavailable", false
     end
 
-    local png_ptr = png.png_create_read_struct(ver_str, nil, nil, HOST.png_warn_cb)
-    if png_ptr == nil then
-        return nil, nil, "png_create_read_struct failed"
-    end
-    local info_ptr = png.png_create_info_struct(png_ptr)
-    if info_ptr == nil then
-        local pp_only = ffi.new("ma_png_struct *[1]", png_ptr)
-        png.png_destroy_read_struct(pp_only, nil, nil)
-        return nil, nil, "png_create_info_struct failed"
+    local ok_ren, raw_bb = pcall(ko_mupdf.renderImage, bytes, #bytes)
+    if not ok_ren or raw_bb == nil then
+        return nil, nil, "mupdf.renderImage failed: " .. tostring(raw_bb), true
     end
 
     local out_bb = nil
-    local lept = ensureLeptonica()
-    local pix_src = nil
-    local pix_scaled = nil
-
     local ok, res_bb, res_meta, res_err = pcall(function()
-        HOST.png_active_state = {
-            ptr = ffi.cast("const uint8_t *", bytes),
-            pos = 0,
-            len = #bytes,
-        }
-        png.png_set_read_fn(png_ptr, nil, HOST.png_read_cb)
-        png.png_read_info(png_ptr, info_ptr)
-
-        local w_ref = ffi.new("uint32_t[1]")
-        local h_ref = ffi.new("uint32_t[1]")
-        local bd_ref = ffi.new("int[1]")
-        local ct_ref = ffi.new("int[1]")
-        local il_ref = ffi.new("int[1]")
-        png.png_get_IHDR(png_ptr, info_ptr, w_ref, h_ref, bd_ref, ct_ref, il_ref, nil, nil)
-
-        local orig_w = tonumber(w_ref[0]) or 0
-        local orig_h = tonumber(h_ref[0]) or 0
-        local bit_depth = tonumber(bd_ref[0]) or 8
-        local color_type = tonumber(ct_ref[0]) or 0
-        local interlace = tonumber(il_ref[0]) or 0
-        if orig_w <= 0 or orig_h <= 0 then
-            return nil, nil, "invalid PNG dimensions"
+        local info = UTIL.inspectBlitbuffer(raw_bb)
+        if not info or info.w <= 0 or info.h <= 0 then
+            return nil, nil, "empty mupdf.renderImage output"
         end
-        if interlace ~= 0 then
-            -- Interlaced Adam7 PNG requires multi-pass full buffer; delegate to isolated 32 MiB MuPDF.
-            return nil, nil, "interlaced PNG fallback"
+        local pw, ph = info.w, info.h
+        local ncomp = info.bpp
+        if ncomp < 1 or ncomp > 4 then
+            return nil, nil, "unsupported mupdf.renderImage components"
         end
 
-        png.png_set_strip_16(png_ptr)
-        if color_type == 3 then
-            png.png_set_palette_to_rgb(png_ptr)
-        end
-        if color_type == 0 and bit_depth < 8 then
-            png.png_set_expand_gray_1_2_4_to_8(png_ptr)
-        end
-        png.png_set_tRNS_to_alpha(png_ptr)
-        if opts.want_color and (color_type == 0 or color_type == 4) then
-            png.png_set_gray_to_rgb(png_ptr)
-        end
-        png.png_read_update_info(png_ptr, info_ptr)
-
-        local rowbytes = tonumber(png.png_get_rowbytes(png_ptr, info_ptr)) or 0
-        if rowbytes <= 0 or (rowbytes % orig_w) ~= 0 then
-            return nil, nil, "unexpected PNG rowbytes"
-        end
-        local channels = math.floor(rowbytes / orig_w)
-        if channels < 1 or channels > 4 then
-            return nil, nil, "unsupported PNG channels"
+        local slice_x, slice_y, slice_w, slice_h = 0, 0, pw, ph
+        if type(opts.region) == "table" then
+            slice_x = UTIL.clampInt(opts.region.x or 0, 0, pw - 1)
+            slice_y = UTIL.clampInt(opts.region.y or 0, 0, ph - 1)
+            slice_w = UTIL.clampInt(opts.region.w or (pw - slice_x), 1, pw - slice_x)
+            slice_h = UTIL.clampInt(opts.region.h or (ph - slice_y), 1, ph - slice_y)
         end
 
         local want_color = (opts.want_color == true)
         local has_bgr = (opts.has_bgr == true)
+        local src_is_bgr = (ko_mupdf.bgr == true)
         local bpp = want_color and 3 or 1
-        local bb_type = want_color and BB.TYPE_BBRGB24 or BB.TYPE_BB8
-        local row_buf = ffi.new("uint8_t[?]", rowbytes)
+        local dst_w, dst_h, needs_lowmem = ImagePipeline.computeBudgetedTarget(
+            slice_w, slice_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+        )
+        if opts.skip_scale then
+            dst_w, dst_h = slice_w, slice_h
+        end
+        local used_lowmem = (type(opts.region) == "table") or needs_lowmem or (dst_w < slice_w) or (dst_h < slice_h)
 
-        -- Path 1: Direct row-streaming region crop (zero full-image buffer allocation).
-        if type(opts.region) == "table" then
-            local rx = UTIL.clampInt(opts.region.x or 0, 0, orig_w - 1)
-            local ry = UTIL.clampInt(opts.region.y or 0, 0, orig_h - 1)
-            local rw = UTIL.clampInt(opts.region.w or (orig_w - rx), 1, orig_w - rx)
-            local rh = UTIL.clampInt(opts.region.h or (orig_h - ry), 1, orig_h - ry)
-
-            out_bb = BB.new(rw, rh, bb_type)
-            local dst_base = ffi.cast("uint8_t *", out_bb.data)
-            local r_off = has_bgr and 2 or 0
-            local b_off = has_bgr and 0 or 2
-
-            for y = 0, ry + rh - 1 do
-                png.png_read_row(png_ptr, row_buf, nil)
-                if y >= ry then
-                    local drow = dst_base + (y - ry) * out_bb.stride
-                    for dx = 0, rw - 1 do
-                        local r, g, b = readPngScanlinePixel(row_buf, rx + dx, channels)
-                        if want_color then
-                            local doff = dx * 3
-                            drow[doff + r_off] = r
-                            drow[doff + 1] = g
-                            drow[doff + b_off] = b
-                        else
-                            drow[dx] = math.floor((77 * r + 150 * g + 29 * b) / 256)
-                        end
-                    end
-                end
-            end
-
-            local final_bb = out_bb
-            out_bb = nil
-            return final_bb, {
-                orig_w = orig_w,
-                orig_h = orig_h,
-                used_lowmem = true,
-                decoder = "libpng16",
+        -- Zero-copy fast path when raw_bb already matches exact opaque output geometry & pixel order.
+        if slice_x == 0 and slice_y == 0 and slice_w == pw and slice_h == ph
+            and dst_w == pw and dst_h == ph
+            and ((not want_color and ncomp == 1 and not info.has_alpha)
+                or (want_color and ncomp == 3 and info.is_rgb and src_is_bgr == has_bgr)) then
+            local direct_bb = raw_bb
+            raw_bb = nil
+            return direct_bb, {
+                orig_w = pw,
+                orig_h = ph,
+                used_lowmem = used_lowmem,
+                decoder = "mupdf-safe",
             }, nil
         end
 
-        local dst_w, dst_h, needs_lowmem = ImagePipeline.computeBudgetedTarget(
-            orig_w, orig_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+        local samples = ffi.cast("const uint8_t *", raw_bb.data)
+        out_bb = UTIL.copySamplesToBlitbuffer(
+            samples, info.stride, ncomp, src_is_bgr,
+            slice_x, slice_y, slice_w, slice_h,
+            dst_w, dst_h, want_color, has_bgr, BB
         )
-        if opts.skip_scale then
-            dst_w, dst_h = orig_w, orig_h
-        end
-
-        local need_scale = (not opts.skip_scale) and (dst_w < orig_w or dst_h < orig_h)
-        local pix_depth = want_color and 32 or 8
-        local pix_bytes = orig_w * orig_h * (pix_depth / 8)
-
-        -- Path 2: Moderate-size PNG + downscaling via Leptonica area-map scaling (within 64 MiB cap).
-        if need_scale and lept and bit_mod and pix_bytes <= ImagePipeline.LOWMEM_WORK_MAX_BYTES then
-            pix_src = lept.pixCreate(orig_w, orig_h, pix_depth)
-            if pix_src ~= nil then
-                local wpl = tonumber(lept.pixGetWpl(pix_src))
-                local pdata = lept.pixGetData(pix_src)
-                local is_le = ffi.abi("le")
-                local bxor = bit_mod.bxor
-                local bor = bit_mod.bor
-                local lshift = bit_mod.lshift
-                local rshift = bit_mod.rshift
-                local band = bit_mod.band
-
-                for y = 0, orig_h - 1 do
-                    png.png_read_row(png_ptr, row_buf, nil)
-                    local line = pdata + y * wpl
-                    if pix_depth == 8 then
-                        local lbytes = ffi.cast("uint8_t *", line)
-                        for x = 0, orig_w - 1 do
-                            local r, g, b = readPngScanlinePixel(row_buf, x, channels)
-                            local luma = math.floor((77 * r + 150 * g + 29 * b) / 256)
-                            lbytes[is_le and bxor(x, 3) or x] = luma
-                        end
-                    else
-                        for x = 0, orig_w - 1 do
-                            local r, g, b = readPngScanlinePixel(row_buf, x, channels)
-                            line[x] = bor(lshift(r, 24), lshift(g, 16), lshift(b, 8), 0xFF)
-                        end
-                    end
-                end
-
-                pix_scaled = lept.pixScaleAreaMapToSize(pix_src, dst_w, dst_h)
-                if pix_scaled ~= nil then
-                    local sw = tonumber(lept.pixGetWidth(pix_scaled))
-                    local sh = tonumber(lept.pixGetHeight(pix_scaled))
-                    local swpl = tonumber(lept.pixGetWpl(pix_scaled))
-                    local sdata = lept.pixGetData(pix_scaled)
-                    out_bb = BB.new(sw, sh, bb_type)
-                    local dst_base = ffi.cast("uint8_t *", out_bb.data)
-                    local r_off = has_bgr and 2 or 0
-                    local b_off = has_bgr and 0 or 2
-
-                    for y = 0, sh - 1 do
-                        local sline = sdata + y * swpl
-                        local drow = dst_base + y * out_bb.stride
-                        if pix_depth == 8 then
-                            local sbytes = ffi.cast("uint8_t *", sline)
-                            for x = 0, sw - 1 do
-                                drow[x] = sbytes[is_le and bxor(x, 3) or x]
-                            end
-                        else
-                            for x = 0, sw - 1 do
-                                local word = sline[x]
-                                local doff = x * 3
-                                drow[doff + r_off] = band(rshift(word, 24), 0xFF)
-                                drow[doff + 1] = band(rshift(word, 16), 0xFF)
-                                drow[doff + b_off] = band(rshift(word, 8), 0xFF)
-                            end
-                        end
-                    end
-
-                    local final_bb = out_bb
-                    out_bb = nil
-                    return final_bb, {
-                        orig_w = orig_w,
-                        orig_h = orig_h,
-                        used_lowmem = true,
-                        decoder = "libpng16+libleptonica",
-                    }, nil
-                end
-            end
-        end
-
-        -- Path 3: O(1)-scanline streaming decode directly into target dst_w x dst_h Blitbuffer.
-        out_bb = BB.new(dst_w, dst_h, bb_type)
-        local dst_base = ffi.cast("uint8_t *", out_bb.data)
-        local r_off = has_bgr and 2 or 0
-        local b_off = has_bgr and 0 or 2
-
-        if not need_scale then
-            for y = 0, orig_h - 1 do
-                png.png_read_row(png_ptr, row_buf, nil)
-                local drow = dst_base + y * out_bb.stride
-                for x = 0, orig_w - 1 do
-                    local r, g, b = readPngScanlinePixel(row_buf, x, channels)
-                    if want_color then
-                        local doff = x * 3
-                        drow[doff + r_off] = r
-                        drow[doff + 1] = g
-                        drow[doff + b_off] = b
-                    else
-                        drow[x] = math.floor((77 * r + 150 * g + 29 * b) / 256)
-                    end
-                end
-            end
-        else
-            -- Streaming box-accumulator downscale: peak scratch memory = 1 row + 3*dst_w ints.
-            local acc0 = ffi.new("uint32_t[?]", dst_w)
-            local acc1 = want_color and ffi.new("uint32_t[?]", dst_w) or nil
-            local acc2 = want_color and ffi.new("uint32_t[?]", dst_w) or nil
-            local cnt = ffi.new("uint32_t[?]", dst_w)
-            local cur_dy = 0
-            local next_sy_end = math.max(1, math.floor((cur_dy + 1) * orig_h / dst_h))
-
-            for y = 0, orig_h - 1 do
-                png.png_read_row(png_ptr, row_buf, nil)
-                for dx = 0, dst_w - 1 do
-                    local sx0 = math.floor(dx * orig_w / dst_w)
-                    local sx1 = math.max(sx0 + 1, math.min(orig_w, math.floor((dx + 1) * orig_w / dst_w)))
-                    for sx = sx0, sx1 - 1 do
-                        local r, g, b = readPngScanlinePixel(row_buf, sx, channels)
-                        if want_color then
-                            acc0[dx] = acc0[dx] + r
-                            acc1[dx] = acc1[dx] + g
-                            acc2[dx] = acc2[dx] + b
-                        else
-                            acc0[dx] = acc0[dx] + math.floor((77 * r + 150 * g + 29 * b) / 256)
-                        end
-                        cnt[dx] = cnt[dx] + 1
-                    end
-                end
-
-                if (y + 1) >= next_sy_end and cur_dy < dst_h then
-                    local drow = dst_base + cur_dy * out_bb.stride
-                    for dx = 0, dst_w - 1 do
-                        local c = cnt[dx]
-                        if c == 0 then c = 1 end
-                        if want_color then
-                            local doff = dx * 3
-                            drow[doff + r_off] = math.floor((acc0[dx] + c * 0.5) / c)
-                            drow[doff + 1] = math.floor((acc1[dx] + c * 0.5) / c)
-                            drow[doff + b_off] = math.floor((acc2[dx] + c * 0.5) / c)
-                            acc1[dx] = 0
-                            acc2[dx] = 0
-                        else
-                            drow[dx] = math.floor((acc0[dx] + c * 0.5) / c)
-                        end
-                        acc0[dx] = 0
-                        cnt[dx] = 0
-                    end
-                    cur_dy = cur_dy + 1
-                    next_sy_end = math.max(y + 2, math.floor((cur_dy + 1) * orig_h / dst_h))
-                end
-            end
-        end
-
         local final_bb = out_bb
         out_bb = nil
         return final_bb, {
-            orig_w = orig_w,
-            orig_h = orig_h,
-            used_lowmem = needs_lowmem or need_scale,
-            decoder = "libpng16",
+            orig_w = pw,
+            orig_h = ph,
+            used_lowmem = used_lowmem,
+            decoder = "mupdf-safe",
         }, nil
     end)
 
-    -- INVARIANT(§1.1): Guaranteed cleanup of libpng16 structs, Leptonica PIX handles, and partial BB.
-    HOST.png_active_state = nil
-    local pp = ffi.new("ma_png_struct *[1]", png_ptr)
-    local ip = ffi.new("ma_png_info *[1]", info_ptr)
-    png.png_destroy_read_struct(pp, ip, nil)
-    if pix_scaled ~= nil and lept then
-        local ps = ffi.new("PIX *[1]", pix_scaled)
-        lept.pixDestroy(ps)
-    end
-    if pix_src ~= nil and lept then
-        local p0 = ffi.new("PIX *[1]", pix_src)
-        lept.pixDestroy(p0)
+    -- INVARIANT(§1.1): Explicitly release intermediate raw_bb and any uncommitted out_bb on all paths.
+    if raw_bb ~= nil then
+        UTIL.safeFree(raw_bb)
     end
     if out_bb ~= nil then
         UTIL.safeFree(out_bb)
     end
 
     if not ok then
-        return nil, nil, tostring(res_bb)
+        return nil, nil, tostring(res_bb), true
     end
-    return res_bb, res_meta, res_err
+    return res_bb, res_meta, res_err, true
+end
+
+function DEC.decodePngSafe(bytes, opts)
+    local valid, verr = validatePngIntegrity(bytes)
+    if not valid then
+        return nil, nil, verr or "invalid PNG"
+    end
+
+    local bb, meta, err, attempted = DEC.decodeViaKoMupdf(bytes, opts)
+    if bb then
+        return bb, meta, nil
+    end
+    if attempted then
+        return nil, nil, err or "PNG decode failed"
+    end
+    return DEC.decodeMupdfIsolated(bytes, opts)
 end
 
 -- ============================================================================
@@ -2448,7 +2470,11 @@ function DEC.decodeMupdfIsolated(bytes, opts)
     local BB = UTIL.getBlitbuffer()
     local M, ver = ensureIsolatedMupdf()
     if not BB or not M or not ver or not ffi then
-        return nil, nil, "isolated MuPDF unavailable"
+        local fb_bb, fb_meta, fb_err = DEC.decodeViaKoMupdf(bytes, opts)
+        if fb_bb then
+            return fb_bb, fb_meta, nil
+        end
+        return nil, nil, fb_err or "isolated MuPDF unavailable"
     end
 
     local MUPDF_CTX_STORE_BYTES = 32 * 1024 * 1024
@@ -2463,6 +2489,7 @@ function DEC.decodeMupdfIsolated(bytes, opts)
     local out_bb = nil
 
     local ok, res_bb, res_meta, res_err = pcall(function()
+        -- Only invoke C fz_try/fz_catch-wrapped mupdf_* entrypoints; NEVER invoke unprotected fz_scale_pixmap.
         buf = M.mupdf_new_buffer_from_shared_data(ctx, ffi.cast("const unsigned char *", bytes), #bytes)
         if buf == nil then
             return nil, nil, "mupdf_new_buffer_from_shared_data failed"
@@ -2519,20 +2546,10 @@ function DEC.decodeMupdfIsolated(bytes, opts)
         local dst_w, dst_h, needs_lowmem = ImagePipeline.computeBudgetedTarget(
             slice_w, slice_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
         )
-        local used_lowmem = (subarea ~= nil) or needs_lowmem
-
-        if not opts.skip_scale and slice_x == 0 and slice_y == 0 and slice_w == pw and slice_h == ph
-            and (dst_w < pw or dst_h < ph) then
-            local scaled = M.fz_scale_pixmap(ctx, pix, 0, 0, dst_w, dst_h, nil)
-            if scaled ~= nil then
-                M.fz_drop_pixmap(ctx, pix)
-                pix = scaled
-                pw = tonumber(M.fz_pixmap_width(ctx, pix)) or dst_w
-                ph = tonumber(M.fz_pixmap_height(ctx, pix)) or dst_h
-                slice_w, slice_h = pw, ph
-                used_lowmem = true
-            end
+        if opts.skip_scale then
+            dst_w, dst_h = slice_w, slice_h
         end
+        local used_lowmem = (subarea ~= nil) or needs_lowmem or (dst_w < slice_w) or (dst_h < slice_h)
 
         local ncomp = tonumber(M.fz_pixmap_components(ctx, pix)) or 0
         local samples = M.fz_pixmap_samples(ctx, pix)
@@ -2540,46 +2557,12 @@ function DEC.decodeMupdfIsolated(bytes, opts)
             return nil, nil, "unsupported MuPDF pixmap components"
         end
 
-        local bb_type = want_color and BB.TYPE_BBRGB24 or BB.TYPE_BB8
-        out_bb = BB.new(slice_w, slice_h, bb_type)
-        local dst_base = ffi.cast("uint8_t *", out_bb.data)
-        local r_off = has_bgr and 2 or 0
-        local b_off = has_bgr and 0 or 2
-
-        for dy = 0, slice_h - 1 do
-            local srow = samples + (slice_y + dy) * pw * ncomp
-            local drow = dst_base + dy * out_bb.stride
-            for dx = 0, slice_w - 1 do
-                local sx = slice_x + dx
-                local r, g, b
-                if ncomp == 1 then
-                    r = srow[sx]
-                    g, b = r, r
-                elseif ncomp == 2 then
-                    local off = sx * 2
-                    local a = srow[off + 1]
-                    local v = (a == 255) and srow[off] or math.min(255, srow[off] + (255 - a))
-                    r, g, b = v, v, v
-                elseif ncomp == 3 then
-                    local off = sx * 3
-                    r, g, b = srow[off], srow[off + 1], srow[off + 2]
-                else -- ncomp == 4 (MuPDF pixmaps are premultiplied RGBA)
-                    local off = sx * 4
-                    local inv_a = 255 - srow[off + 3]
-                    r = math.min(255, srow[off] + inv_a)
-                    g = math.min(255, srow[off + 1] + inv_a)
-                    b = math.min(255, srow[off + 2] + inv_a)
-                end
-                if want_color then
-                    local doff = dx * 3
-                    drow[doff + r_off] = r
-                    drow[doff + 1] = g
-                    drow[doff + b_off] = b
-                else
-                    drow[dx] = math.floor((77 * r + 150 * g + 29 * b) / 256)
-                end
-            end
-        end
+        -- Direct copy / box-downscale into target Blitbuffer (zero raw fz_scale_pixmap OOM abort risk!).
+        out_bb = UTIL.copySamplesToBlitbuffer(
+            samples, pw * ncomp, ncomp, false,
+            slice_x, slice_y, slice_w, slice_h,
+            dst_w, dst_h, want_color, has_bgr, BB
+        )
 
         local final_bb = out_bb
         out_bb = nil
@@ -2646,10 +2629,7 @@ local function dispatchDecode(bytes, fmt, dec_opts, custom_decoders)
             bb, meta, err = DEC.decodeMupdfIsolated(bytes, dec_opts)
         end
     elseif fmt == "png" then
-        bb, meta, err = DEC.decodePngLowMem(bytes, dec_opts)
-        if not bb then
-            bb, meta, err = DEC.decodeMupdfIsolated(bytes, dec_opts)
-        end
+        bb, meta, err = DEC.decodePngSafe(bytes, dec_opts)
     elseif fmt == "webp" then
         bb, meta, err = DEC.decodeWebpDirect(bytes, dec_opts)
         if not bb then
@@ -2919,7 +2899,7 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
 end
 
 --- Direct /raw HD partial region decode (forwards region straight to tj3SetCroppingRegion /
---- libwebp use_cropping / libpng16 row-streaming without ever decoding full-size RGBA).
+--- libwebp use_cropping / safe C fz_try-wrapped MuPDF region slicing without leaking buffers).
 -- @tparam string bytes
 -- @tparam table region { x, y, w, h }
 -- @tparam table|nil opts

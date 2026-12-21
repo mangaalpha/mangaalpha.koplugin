@@ -206,11 +206,167 @@ local function extractUrlSensitiveParts(url)
     }
 end
 
+local function isPrivateIPv6(addr)
+    if type(addr) ~= "string" or addr == "" then
+        return false
+    end
+    local base = addr:match("^([^%%]+)") or addr
+    if not base:find(":", 1, true) then
+        return false
+    end
+    if base:find(":::", 1, true) then
+        return false
+    end
+    local dbl_s, dbl_e = base:find("::", 1, true)
+    if dbl_s and base:find("::", dbl_e + 1, true) then
+        return false
+    end
+
+    local function countGroups(part)
+        if part == "" then
+            return 0, nil
+        end
+        local count = 0
+        local first_group = nil
+        local pos = 1
+        local len = #part
+        while pos <= len do
+            local next_colon = part:find(":", pos, true)
+            local seg = next_colon and part:sub(pos, next_colon - 1) or part:sub(pos)
+            if seg == "" then
+                return nil, nil
+            end
+            if not next_colon and seg:find(".", 1, true) then
+                local a, b, c, d = seg:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+                a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+                if not (a and b and c and d
+                    and a >= 0 and a <= 255 and b >= 0 and b <= 255
+                    and c >= 0 and c <= 255 and d >= 0 and d <= 255) then
+                    return nil, nil
+                end
+                count = count + 2
+            else
+                if not seg:match("^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$") then
+                    return nil, nil
+                end
+                if first_group == nil then
+                    first_group = seg
+                end
+                count = count + 1
+            end
+            if not next_colon then
+                break
+            end
+            pos = next_colon + 1
+            if pos > len then
+                return nil, nil
+            end
+        end
+        return count, first_group
+    end
+
+    local first_group
+    if dbl_s then
+        local left = base:sub(1, dbl_s - 1)
+        local right = base:sub(dbl_e + 1)
+        local lc, lf = countGroups(left)
+        if lc == nil then
+            return false
+        end
+        local rc = countGroups(right)
+        if rc == nil or (lc + rc) >= 8 then
+            return false
+        end
+        first_group = lf
+    else
+        local c, f = countGroups(base)
+        if c ~= 8 then
+            return false
+        end
+        first_group = f
+    end
+
+    if type(first_group) ~= "string" then
+        return false
+    end
+    local fg = first_group:lower()
+    -- Unique local IPv6 (fc00::/7, covering fc00::/8 & fd00::/8) and link-local (fe80::/10).
+    if fg:match("^f[cd][0-9a-f][0-9a-f]$") or fg:match("^fe[89ab][0-9a-f]$") then
+        return true
+    end
+    return false
+end
+
 local function redactPrivateIPsAndHosts(text)
+    -- Scrub bracketed private IPv6 endpoints ([fc00::/7], [fd00::/8], [fe80::/10], optional zone & port)
+    -- BEFORE IPv4 scrubbing so IPv4-embedded IPv6 literals are redacted atomically.
+    local out = text:gsub("%[([0-9A-Fa-f:%.]+[^%]%s]*)%](:?)(%d*)", function(raw_inner, colon, port_digits)
+        local base, zone = raw_inner:match("^([^%%]+)(%%[A-Za-z0-9_%-%.]+)$")
+        if zone == nil and raw_inner:find("%", 1, true) then
+            return "[" .. raw_inner .. "]" .. colon .. port_digits
+        end
+        if isPrivateIPv6(base or raw_inner) then
+            if colon == ":" and port_digits ~= "" then
+                return "[REDACTED_HOST]"
+            end
+            return "[REDACTED_HOST]" .. colon .. port_digits
+        end
+        return "[" .. raw_inner .. "]" .. colon .. port_digits
+    end)
+
+    -- Scrub unbracketed private IPv6 with zone ID (e.g. fe80::1%wlan0, fe80::1%25eth0).
+    out = out:gsub("()([Ff][CcDdEe][0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f:%.]+%%[A-Za-z0-9_%-%.]+)()",
+        function(s_pos, token, e_pos)
+            local prev_ch = s_pos > 1 and out:sub(s_pos - 1, s_pos - 1) or ""
+            local next_ch = e_pos <= #out and out:sub(e_pos, e_pos) or ""
+            if prev_ch:match("[%w:%-_]") or next_ch:match("[%w_%-]") then
+                return token
+            end
+            local core = token
+            local suffix = ""
+            while #core > 0 and core:sub(-1):match("[%.%:]") do
+                suffix = core:sub(-1) .. suffix
+                core = core:sub(1, -2)
+            end
+            local base = core:match("^([^%%]+)")
+            if isPrivateIPv6(base) then
+                return "[REDACTED_HOST]" .. suffix
+            end
+            return token
+        end
+    )
+
+    -- Scrub unbracketed private IPv6 (fc00::/7, fd00::/8, fe80::/10).
+    out = out:gsub("()([Ff][CcDdEe][0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f:%.]+)()", function(s_pos, token, e_pos)
+        local prev_ch = s_pos > 1 and out:sub(s_pos - 1, s_pos - 1) or ""
+        local next_ch = e_pos <= #out and out:sub(e_pos, e_pos) or ""
+        if prev_ch:match("[%w:%-_]") or next_ch:match("[%w_%-]") then
+            return token
+        end
+        local core = token
+        local suffix = ""
+        while #core > 0 do
+            local last_ch = core:sub(-1)
+            if last_ch == "." then
+                suffix = "." .. suffix
+                core = core:sub(1, -2)
+            elseif last_ch == ":" and core:sub(-2) ~= "::" then
+                suffix = ":" .. suffix
+                core = core:sub(1, -2)
+            else
+                break
+            end
+        end
+        if isPrivateIPv6(core) then
+            return "[REDACTED_HOST]" .. suffix
+        end
+        return token
+    end)
+
     -- Scrub RFC1918 / CGNAT / link-local IPv4 endpoints without clobbering versions like v10.0.1.2.
-    local out = text:gsub("()(%d+%.%d+%.%d+%.%d+)(:?)(%d*)()", function(s_pos, ip, colon, port_digits, e_pos)
-        local prev_ch = s_pos > 1 and text:sub(s_pos - 1, s_pos - 1) or ""
-        local next_ch = e_pos <= #text and text:sub(e_pos, e_pos) or ""
+    out = out:gsub("()(%d+%.%d+%.%d+%.%d+)(:?)(%d*)()", function(s_pos, ip, colon, port_digits, e_pos)
+        local prev_ch = s_pos > 1 and out:sub(s_pos - 1, s_pos - 1) or ""
+        local next_ch = e_pos <= #out and out:sub(e_pos, e_pos) or ""
         local suffix = colon .. port_digits
         if prev_ch:match("[%w%.]") or next_ch:match("[%d%.]") then
             return ip .. suffix
@@ -450,6 +606,8 @@ function DiagLogger.new(opts)
         _crash_log_path = opts.crash_log_path,
         _secrets = opts.secrets,
         _secrets_provider = opts.secrets_provider,
+        _secrets_cache = nil,
+        _secrets_cache_loaded = false,
         _api_client = opts.api_client,
         _api_client_provider = opts.api_client_provider,
         _device_id = opts.device_id,
@@ -487,6 +645,12 @@ end
 
 function DiagLogger:setSecretsProvider(provider_fn)
     self._secrets_provider = provider_fn
+    self:invalidateSecretsCache()
+end
+
+function DiagLogger:invalidateSecretsCache()
+    self._secrets_cache = nil
+    self._secrets_cache_loaded = false
 end
 
 function DiagLogger:setDeviceIdProvider(provider_fn)
@@ -507,10 +671,24 @@ function DiagLogger:_resolveSecrets(override_secrets)
     end
     copyFrom(self._secrets)
     if type(self._secrets_provider) == "function" then
-        local ok, provided = pcall(self._secrets_provider)
-        if ok then
-            copyFrom(provided)
+        if not self._secrets_cache_loaded then
+            local ok, provided = pcall(self._secrets_provider)
+            if ok then
+                if type(provided) == "table" then
+                    local cached = {}
+                    for k, v in pairs(provided) do
+                        if type(v) == "string" and v ~= "" then
+                            cached[k] = v
+                        end
+                    end
+                    self._secrets_cache = cached
+                else
+                    self._secrets_cache = nil
+                end
+                self._secrets_cache_loaded = true
+            end
         end
+        copyFrom(self._secrets_cache)
     end
     copyFrom(override_secrets)
     return merged

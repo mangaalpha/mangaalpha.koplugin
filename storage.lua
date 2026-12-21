@@ -675,6 +675,30 @@ function Storage.ensureDeviceNode(cfg, device_id, hardware_profile)
     return node
 end
 
+function Storage.touchCoverCache(path, opts)
+    if type(path) ~= "string" or path == "" then
+        return false, "invalid_path"
+    end
+    if not lfs or type(lfs.touch) ~= "function" then
+        return false, "lfs_unavailable"
+    end
+    local attr = lfs.attributes(path)
+    if not attr or attr.mode ~= "file" then
+        return false, "not_found"
+    end
+    local now_ts = (type(opts) == "table" and tonumber(opts.now)) or nil
+    local ok, err
+    if now_ts ~= nil then
+        ok, err = lfs.touch(path, now_ts, now_ts)
+    else
+        ok, err = lfs.touch(path)
+    end
+    if not ok then
+        return false, err or "touch_failed"
+    end
+    return true, nil
+end
+
 function Storage.pruneCoverCache(opts)
     local zones = Storage.getZones(opts)
     local max_bytes = (opts and opts.max_bytes) or Storage.COVER_DISK_CACHE_MAX_BYTES
@@ -794,6 +818,14 @@ function Storage.loadProgressOutbox(opts)
     return data, nil
 end
 
+local function positiveIntPage(val)
+    local n = tonumber(val)
+    if n and n == n and n ~= math.huge and n ~= -math.huge and n >= 1 then
+        return math.floor(n)
+    end
+    return nil
+end
+
 function Storage.enqueueProgress(entry, opts)
     if type(entry) ~= "table" or entry.book_id == nil or tostring(entry.book_id) == "" then
         return false, "invalid_progress_entry"
@@ -813,13 +845,14 @@ function Storage.enqueueProgress(entry, opts)
         end
     end
 
-    local prev_page = prev and tonumber(prev.page) or 0
-    local incoming_page = entry.page ~= nil and (tonumber(entry.page) or 0) or prev_page
+    local prev_page = prev and positiveIntPage(prev.page) or nil
+    local incoming_page = entry.page ~= nil and positiveIntPage(entry.page) or nil
     local force = entry.force == true
 
+    local resolved_page
     if prev and prev.completed == true then
         if force then
-            merged.page = incoming_page
+            resolved_page = incoming_page
             if entry.completed ~= nil then
                 merged.completed = entry.completed == true
             else
@@ -827,16 +860,26 @@ function Storage.enqueueProgress(entry, opts)
             end
         else
             merged.completed = true
-            merged.page = math.max(prev_page, incoming_page)
+            if prev_page and incoming_page then
+                resolved_page = math.max(prev_page, incoming_page)
+            else
+                resolved_page = incoming_page or prev_page
+            end
         end
     else
         merged.completed = entry.completed == true
         if prev and not force then
-            merged.page = math.max(prev_page, incoming_page)
+            if prev_page and incoming_page then
+                resolved_page = math.max(prev_page, incoming_page)
+            else
+                resolved_page = incoming_page or prev_page
+            end
         else
-            merged.page = incoming_page
+            resolved_page = incoming_page
         end
     end
+    -- Keep nil when neither entry nor prev holds a valid positive page (never write 0).
+    merged.page = resolved_page
 
     local now_ts = entry.client_ts
     if now_ts == nil then
@@ -863,8 +906,24 @@ function Storage.removeProgressOutbox(book_id, opts)
     end
     local key = tostring(book_id)
     local outbox = Storage.loadProgressOutbox(opts)
-    if outbox[key] == nil then
+    local current = outbox[key]
+    if current == nil then
         return true, nil
+    end
+    if type(opts) == "table" and type(current) == "table" then
+        local exp_ts = tonumber(opts.expected_client_ts)
+        local cur_ts = tonumber(current.client_ts)
+        if exp_ts ~= nil and cur_ts ~= nil and cur_ts > exp_ts then
+            return true, "stale_skipped"
+        end
+        local exp_page = tonumber(opts.expected_page)
+        local cur_page = tonumber(current.page)
+        if exp_page ~= nil and cur_page ~= nil and cur_page > exp_page then
+            return true, "stale_skipped"
+        end
+        if opts.expected_completed == false and current.completed == true then
+            return true, "stale_skipped"
+        end
     end
     outbox[key] = nil
     return Storage.atomicWriteLuaTable(Storage.getProgressOutboxPath(opts), outbox, opts)

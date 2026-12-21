@@ -159,6 +159,12 @@ function FallbackWidget:_init()
     if not self.ges_events then
         self.ges_events = {}
     end
+    if not self._zones then
+        self._zones = {}
+    end
+    if not self._ordered_touch_zones then
+        self._ordered_touch_zones = {}
+    end
 end
 
 function FallbackWidget:getSize()
@@ -169,14 +175,19 @@ function FallbackWidget:paintTo(_bb, _x, _y)
 end
 
 function FallbackWidget:handleEvent(ev)
-    if type(ev) ~= "table" or type(ev.name) ~= "string" then
+    if type(ev) ~= "table" then
         return false
     end
-    local handler = self["on" .. ev.name]
+    local handler_name = type(ev.handler) == "string" and ev.handler
+        or (type(ev.name) == "string" and ("on" .. ev.name) or nil)
+    if not handler_name then
+        return false
+    end
+    local handler = self[handler_name]
     if type(handler) == "function" then
         local args = ev.args
         if type(args) == "table" then
-            return handler(self, unpack(args))
+            return handler(self, unpack(args, 1, args.n or #args))
         end
         return handler(self)
     end
@@ -499,6 +510,18 @@ function Theme.paintText(bb, x, y, w, h, text, pt, opts)
     end
 end
 
+-- INVARIANT(§1.6): KOReader InputContainer:onGesture dispatches Event:new(eventname, gsseq.args, ev),
+-- passing (gsseq.args, ev) with gsseq.args == nil to onTapSelect/onHoldSelect handlers.
+function Theme.extractGesture(arg_or_ges, maybe_ges)
+    if type(maybe_ges) == "table" then
+        return maybe_ges
+    end
+    if type(arg_or_ges) == "table" then
+        return arg_or_ges
+    end
+    return nil
+end
+
 function Theme.bindTapHoldGestures(widget)
     local KoGestureRange = safeRequire("ui/gesturerange")
     if type(KoGestureRange) ~= "table" or type(KoGestureRange.new) ~= "function" then
@@ -762,7 +785,7 @@ function MonoButton:init()
     if self.enabled == nil then
         self.enabled = true
     end
-    self.selected = self.selected == true
+    self.selected = (self.selected == true) or (self.inverted == true)
     self.text_scale = Theme.clampTextScale(self.text_scale)
     self.radius = Theme.RADIUS
     self.padding_h = self.padding_h or math.floor(14 * self.text_scale + 0.5)
@@ -851,7 +874,7 @@ function MonoButton:onUnfocus()
     return true
 end
 
-function MonoButton:onTap()
+function MonoButton:onTap(_ges)
     if self.enabled == false then
         return false
     end
@@ -861,9 +884,12 @@ function MonoButton:onTap()
     return true
 end
 
-MonoButton.onTapSelect = MonoButton.onTap
+-- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+function MonoButton:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
 
-function MonoButton:onHold()
+function MonoButton:onHold(_ges)
     if self.enabled == false then
         return false
     end
@@ -874,7 +900,9 @@ function MonoButton:onHold()
     return false
 end
 
-MonoButton.onHoldSelect = MonoButton.onHold
+function MonoButton:onHoldSelect(arg, ges)
+    return self:onHold(Theme.extractGesture(arg, ges))
+end
 
 function MonoButton:paintTo(bb, x, y)
     local sz = self:getSize()
@@ -936,7 +964,24 @@ function MonoToggleRow:init()
     if self.enabled == nil then
         self.enabled = true
     end
-    self.value = self.value == true
+    if type(self.title) ~= "string" or self.title == "" then
+        if type(self.label) == "string" and self.label ~= "" then
+            self.title = self.label
+        elseif type(self.text) == "string" and self.text ~= "" then
+            self.title = self.text
+        else
+            self.title = ""
+        end
+    end
+    if rawget(self, "value") == nil and self.checked ~= nil then
+        self.value = self.checked == true
+    else
+        self.value = self.value == true
+    end
+    self.checked = self.value
+    if type(self.callback) ~= "function" and type(self.on_toggle) == "function" then
+        self.callback = self.on_toggle
+    end
     self.text_scale = Theme.clampTextScale(self.text_scale)
     self.radius = Theme.RADIUS
     self.is_focusable = self.enabled
@@ -960,7 +1005,12 @@ function MonoToggleRow:_recomputeSize()
     end
     local w = math.max(120, math.floor(self.width or 480))
     self._size = Theme.newGeom(0, 0, w, math.max(36, math.floor(h)))
-    self.dimen = self._size:copy()
+    if not self.dimen then
+        self.dimen = self._size:copy()
+    else
+        self.dimen.w = self._size.w
+        self.dimen.h = self._size.h
+    end
 end
 
 function MonoToggleRow:getSize()
@@ -980,6 +1030,7 @@ end
 
 function MonoToggleRow:setValue(val, silent)
     self.value = val == true
+    self.checked = self.value
     if not silent and type(self.callback) == "function" then
         self.callback(self.value, self)
     end
@@ -1007,18 +1058,21 @@ function MonoToggleRow:onUnfocus()
     return true
 end
 
-function MonoToggleRow:onTap()
+function MonoToggleRow:onTap(_ges)
     if self.enabled == false then
         return false
     end
     self.value = not self.value
+    self.checked = self.value
     if type(self.callback) == "function" then
         self.callback(self.value, self)
     end
     return true
 end
 
-MonoToggleRow.onTapSelect = MonoToggleRow.onTap
+function MonoToggleRow:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
 
 function MonoToggleRow:paintTo(bb, x, y)
     local sz = self:getSize()
@@ -1171,7 +1225,12 @@ function MonoStepper:_recomputeSize()
     local h = self.height or (btn_sz.h + 2 * pad_v)
     local w = math.max(180, math.floor(self.width or 480))
     self._size = Theme.newGeom(0, 0, w, math.max(40, math.floor(h)))
-    self.dimen = self._size:copy()
+    if not self.dimen then
+        self.dimen = self._size:copy()
+    else
+        self.dimen.w = self._size.w
+        self.dimen.h = self._size.h
+    end
 end
 
 function MonoStepper:getSize()
@@ -1237,22 +1296,25 @@ function MonoStepper:onUnfocus()
     return true
 end
 
-function MonoStepper:onTap(ges)
+function MonoStepper:onTap(ges, maybe_ges)
     if self.enabled == false then
         return false
     end
-    if type(ges) == "table" and type(ges.pos) == "table" then
-        if Theme.rectContainsPoint(self.dec_button.dimen, ges.pos) then
-            return self.dec_button:onTap()
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) == "table" and type(ev.pos) == "table" then
+        if Theme.rectContainsPoint(self.dec_button.dimen, ev.pos) then
+            return self.dec_button:onTap(ev)
         end
-        if Theme.rectContainsPoint(self.inc_button.dimen, ges.pos) then
-            return self.inc_button:onTap()
+        if Theme.rectContainsPoint(self.inc_button.dimen, ev.pos) then
+            return self.inc_button:onTap(ev)
         end
     end
     return false
 end
 
-MonoStepper.onTapSelect = MonoStepper.onTap
+function MonoStepper:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
 
 function MonoStepper:paintTo(bb, x, y)
     local sz = self:getSize()
@@ -1303,11 +1365,41 @@ end
 Theme.MonoStepper = MonoStepper
 
 -- 5. MonoHeader (pure white background + 1px solid black bottom line)
+local function normalizeHeaderWidgets(primary_list, alt_list, single_widget, alias_field)
+    local out = {}
+    local src = nil
+    if type(primary_list) == "table" and #primary_list > 0 then
+        src = primary_list
+    elseif type(alt_list) == "table" and #alt_list > 0 then
+        src = alt_list
+    elseif type(single_widget) == "table" and type(single_widget.paintTo) == "function" then
+        out[1] = single_widget
+        return out
+    elseif type(alias_field) == "table" then
+        if type(alias_field.paintTo) == "function" then
+            out[1] = alias_field
+            return out
+        end
+        src = alias_field
+    end
+    if type(src) == "table" then
+        for i = 1, #src do
+            if type(src[i]) == "table" then
+                out[#out + 1] = src[i]
+            end
+        end
+    end
+    return out
+end
+
 local MonoHeader = Theme.BaseWidget:extend{
     title = "",
     subtitle = nil,
     left_button = nil,
+    left_widgets = nil,
+    left_buttons = nil,
     right_buttons = nil,
+    right_widgets = nil,
     width = 600,
     height = nil,
     text_scale = 1.0,
@@ -1321,8 +1413,12 @@ function MonoHeader:init()
     self.radius = Theme.RADIUS
     self.bg = Theme.WHITE
     self.border_bottom = Theme.BORDER_THIN
-    self.right_buttons = type(self.right_buttons) == "table" and self.right_buttons or {}
+    self.left_widgets = normalizeHeaderWidgets(self.left_widgets, self.left_buttons, self.left_button, self.left)
+    self.left_button = self.left_widgets[1]
+    self.right_widgets = normalizeHeaderWidgets(self.right_widgets, self.right_buttons, self.right_button, self.right)
+    self.right_buttons = self.right_widgets
     self:_recomputeSize()
+    Theme.bindTapHoldGestures(self)
 end
 
 function MonoHeader:_recomputeSize()
@@ -1332,11 +1428,14 @@ function MonoHeader:_recomputeSize()
     if type(self.subtitle) == "string" and self.subtitle ~= "" then
         min_h = min_h + math.ceil(sub_pt * 1.3) + 2
     end
-    if self.left_button and type(self.left_button.getSize) == "function" then
-        min_h = math.max(min_h, self.left_button:getSize().h + 12)
+    for i = 1, #self.left_widgets do
+        local btn = self.left_widgets[i]
+        if btn and type(btn.getSize) == "function" then
+            min_h = math.max(min_h, btn:getSize().h + 12)
+        end
     end
-    for i = 1, #self.right_buttons do
-        local btn = self.right_buttons[i]
+    for i = 1, #self.right_widgets do
+        local btn = self.right_widgets[i]
         if btn and type(btn.getSize) == "function" then
             min_h = math.max(min_h, btn:getSize().h + 12)
         end
@@ -1344,7 +1443,12 @@ function MonoHeader:_recomputeSize()
     local w = math.max(120, math.floor(self.width or 600))
     local h = math.floor(self.height or min_h)
     self._size = Theme.newGeom(0, 0, w, math.max(36, h))
-    self.dimen = self._size:copy()
+    if not self.dimen then
+        self.dimen = self._size:copy()
+    else
+        self.dimen.w = self._size.w
+        self.dimen.h = self._size.h
+    end
 end
 
 function MonoHeader:getSize()
@@ -1356,32 +1460,161 @@ end
 
 function MonoHeader:getFocusRow()
     local row = {}
-    if self.left_button and self.left_button.is_focusable then
-        row[#row + 1] = self.left_button
+    for i = 1, #self.left_widgets do
+        local btn = self.left_widgets[i]
+        if btn and btn.is_focusable and btn.enabled ~= false then
+            row[#row + 1] = btn
+        end
     end
-    for i = 1, #self.right_buttons do
-        local btn = self.right_buttons[i]
-        if btn and btn.is_focusable then
+    for i = 1, #self.right_widgets do
+        local btn = self.right_widgets[i]
+        if btn and btn.is_focusable and btn.enabled ~= false then
             row[#row + 1] = btn
         end
     end
     return row
 end
 
-function MonoHeader:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function MonoHeader:getFocusLayout()
+    local row = self:getFocusRow()
+    if #row > 0 then
+        return { row }
+    end
+    return {}
+end
+
+function MonoHeader:onTap(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
-    if self.left_button and Theme.rectContainsPoint(self.left_button.dimen, ges.pos) then
-        return self.left_button:onTap(ges)
+    for i = 1, #self.left_widgets do
+        local btn = self.left_widgets[i]
+        if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+            if type(btn.onTap) == "function" then
+                return btn:onTap(ev)
+            end
+        end
     end
-    for i = 1, #self.right_buttons do
-        local btn = self.right_buttons[i]
-        if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-            return btn:onTap(ges)
+    for i = 1, #self.right_widgets do
+        local btn = self.right_widgets[i]
+        if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+            if type(btn.onTap) == "function" then
+                return btn:onTap(ev)
+            end
         end
     end
     return false
+end
+
+function MonoHeader:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
+
+function MonoHeader:onHold(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+    for i = 1, #self.left_widgets do
+        local btn = self.left_widgets[i]
+        if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+            if type(btn.onHold) == "function" then
+                return btn:onHold(ev)
+            end
+        end
+    end
+    for i = 1, #self.right_widgets do
+        local btn = self.right_widgets[i]
+        if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+            if type(btn.onHold) == "function" then
+                return btn:onHold(ev)
+            end
+        end
+    end
+    return false
+end
+
+function MonoHeader:onHoldSelect(arg, ges)
+    return self:onHold(Theme.extractGesture(arg, ges))
+end
+
+local function computeHeaderWidgetWidths(left_list, right_list, avail_w, gap)
+    local left_w = {}
+    local right_w = {}
+    local total_w = 0
+    local count = 0
+
+    for i = 1, #left_list do
+        local btn = left_list[i]
+        local nw = btn._header_natural_w
+        if not nw and type(btn.getSize) == "function" then
+            nw = btn:getSize().w
+            btn._header_natural_w = nw
+        end
+        nw = math.max(24, math.floor(nw or 40))
+        left_w[i] = nw
+        total_w = total_w + nw
+        count = count + 1
+    end
+    for i = 1, #right_list do
+        local btn = right_list[i]
+        local nw = btn._header_natural_w
+        if not nw and type(btn.getSize) == "function" then
+            nw = btn:getSize().w
+            btn._header_natural_w = nw
+        end
+        nw = math.max(24, math.floor(nw or 40))
+        right_w[i] = nw
+        total_w = total_w + nw
+        count = count + 1
+    end
+
+    local sep_gaps = math.max(0, #left_list - 1) + math.max(0, #right_list - 1)
+    if #left_list > 0 and #right_list > 0 then
+        sep_gaps = sep_gaps + 1
+    end
+    local eff_gap = gap
+    if (total_w + sep_gaps * eff_gap) > avail_w and count > 0 then
+        eff_gap = math.min(eff_gap, 4)
+        local budget = math.max(count * 24, avail_w - sep_gaps * eff_gap)
+        if total_w > budget then
+            local scale = budget / total_w
+            local used = 0
+            for i = 1, #left_w do
+                left_w[i] = math.max(24, math.floor(left_w[i] * scale))
+                used = used + left_w[i]
+            end
+            for i = 1, #right_w do
+                right_w[i] = math.max(24, math.floor(right_w[i] * scale))
+                used = used + right_w[i]
+            end
+            -- Trim any rounding excess from the widest button so left and right never overlap.
+            while used > budget do
+                local max_side, max_idx, max_val = nil, nil, 24
+                for i = 1, #left_w do
+                    if left_w[i] > max_val then
+                        max_side, max_idx, max_val = "left", i, left_w[i]
+                    end
+                end
+                for i = 1, #right_w do
+                    if right_w[i] > max_val then
+                        max_side, max_idx, max_val = "right", i, right_w[i]
+                    end
+                end
+                if not max_side then
+                    break
+                end
+                if max_side == "left" then
+                    left_w[max_idx] = left_w[max_idx] - 1
+                else
+                    right_w[max_idx] = right_w[max_idx] - 1
+                end
+                used = used - 1
+            end
+        end
+    end
+    return left_w, right_w, eff_gap
 end
 
 function MonoHeader:paintTo(bb, x, y)
@@ -1394,53 +1627,83 @@ function MonoHeader:paintTo(bb, x, y)
     Theme.paintRect(bb, rx, ry + sz.h - Theme.BORDER_THIN, sz.w, Theme.BORDER_THIN, Theme.BLACK)
 
     local pad_x = math.floor(12 * self.text_scale + 0.5)
-    local gap = 8
+    local avail_w = math.max(24, sz.w - 2 * pad_x)
+    local left_widths, right_widths, gap = computeHeaderWidgetWidths(
+        self.left_widgets,
+        self.right_widgets,
+        avail_w,
+        8
+    )
+
     local left_edge = rx + pad_x
-    if self.left_button and type(self.left_button.paintTo) == "function" then
-        local lsz = self.left_button:getSize()
-        local ly = ry + math.floor((sz.h - 1 - lsz.h) / 2)
-        self.left_button:paintTo(bb, left_edge, ly)
-        left_edge = left_edge + lsz.w + gap
+    for i = 1, #self.left_widgets do
+        local btn = self.left_widgets[i]
+        if btn and type(btn.paintTo) == "function" then
+            local target_w = left_widths[i]
+            local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = target_w, h = sz.h - 12 }
+            if bsz.w ~= target_w and type(btn._recomputeSize) == "function" then
+                btn.width = target_w
+                btn:_recomputeSize()
+                bsz = btn:getSize()
+            end
+            local ly = ry + math.floor((sz.h - 1 - bsz.h) / 2)
+            btn:paintTo(bb, left_edge, ly)
+            if not btn.dimen or btn.dimen.x ~= left_edge or btn.dimen.y ~= ly then
+                btn.dimen = Theme.newGeom(left_edge, ly, bsz.w, bsz.h)
+            end
+            left_edge = left_edge + bsz.w + gap
+        end
     end
 
     local right_edge = rx + sz.w - pad_x
-    for i = #self.right_buttons, 1, -1 do
-        local btn = self.right_buttons[i]
+    for i = #self.right_widgets, 1, -1 do
+        local btn = self.right_widgets[i]
         if btn and type(btn.paintTo) == "function" then
-            local bsz = btn:getSize()
+            local target_w = right_widths[i]
+            local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = target_w, h = sz.h - 12 }
+            if bsz.w ~= target_w and type(btn._recomputeSize) == "function" then
+                btn.width = target_w
+                btn:_recomputeSize()
+                bsz = btn:getSize()
+            end
             right_edge = right_edge - bsz.w
             local by = ry + math.floor((sz.h - 1 - bsz.h) / 2)
             btn:paintTo(bb, right_edge, by)
+            if not btn.dimen or btn.dimen.x ~= right_edge or btn.dimen.y ~= by then
+                btn.dimen = Theme.newGeom(right_edge, by, bsz.w, bsz.h)
+            end
             right_edge = right_edge - gap
         end
     end
 
-    local title_w = math.max(1, right_edge - left_edge)
-    local title_pt = Theme.scaleFont(18, self.text_scale)
-    if type(self.subtitle) == "string" and self.subtitle ~= "" then
-        local title_h = math.ceil(title_pt * 1.4)
-        local sub_pt = Theme.scaleFont(13, self.text_scale)
-        local sub_h = math.ceil(sub_pt * 1.3)
-        local top_y = ry + math.max(2, math.floor((sz.h - 1 - (title_h + sub_h)) / 2))
-        Theme.paintText(bb, left_edge, top_y, title_w, title_h, self.title, title_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
-            bold = true,
-            align = "left",
-        })
-        Theme.paintText(bb, left_edge, top_y + title_h, title_w, sub_h, self.subtitle, sub_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
-            bold = false,
-            align = "left",
-        })
-    else
-        Theme.paintText(bb, left_edge, ry, title_w, sz.h - 1, self.title, title_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
-            bold = true,
-            align = "left",
-        })
+    local title_w = right_edge - left_edge
+    if title_w > 4 and type(self.title) == "string" and self.title ~= "" then
+        local title_pt = Theme.scaleFont(18, self.text_scale)
+        if type(self.subtitle) == "string" and self.subtitle ~= "" then
+            local title_h = math.ceil(title_pt * 1.4)
+            local sub_pt = Theme.scaleFont(13, self.text_scale)
+            local sub_h = math.ceil(sub_pt * 1.3)
+            local top_y = ry + math.max(2, math.floor((sz.h - 1 - (title_h + sub_h)) / 2))
+            Theme.paintText(bb, left_edge, top_y, title_w, title_h, self.title, title_pt, {
+                fg = Theme.BLACK,
+                bg = Theme.WHITE,
+                bold = true,
+                align = "left",
+            })
+            Theme.paintText(bb, left_edge, top_y + title_h, title_w, sub_h, self.subtitle, sub_pt, {
+                fg = Theme.BLACK,
+                bg = Theme.WHITE,
+                bold = false,
+                align = "left",
+            })
+        else
+            Theme.paintText(bb, left_edge, ry, title_w, sz.h - 1, self.title, title_pt, {
+                fg = Theme.BLACK,
+                bg = Theme.WHITE,
+                bold = true,
+                align = "left",
+            })
+        end
     end
 end
 

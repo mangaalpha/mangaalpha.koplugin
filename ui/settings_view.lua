@@ -54,9 +54,19 @@ if type(FocusManagerBase) ~= "table" or type(FocusManagerBase.extend) ~= "functi
         return subclass
     end
 
+    function FocusManagerBase:_init()
+        self._ordered_touch_zones = self._ordered_touch_zones or {}
+        self._zones = self._zones or {}
+        self.ges_events = self.ges_events or {}
+        self.key_events = self.key_events or {}
+    end
+
     function FocusManagerBase:new(o)
         o = type(o) == "table" and o or {}
         setmetatable(o, self)
+        if type(o._init) == "function" then
+            o:_init()
+        end
         if type(o.init) == "function" then
             o:init()
         end
@@ -669,6 +679,9 @@ local VALID_DENSITIES = {
 }
 
 function SettingsView:init()
+    self._ordered_touch_zones = self._ordered_touch_zones or {}
+    self._zones = self._zones or {}
+    self.ges_events = self.ges_events or {}
     if type(FocusManagerBase.init) == "function" then
         FocusManagerBase.init(self)
     end
@@ -1528,6 +1541,8 @@ function SettingsView:setDevicePref(key, value)
 
     if type(self.on_prefs_changed) == "function" then
         self.on_prefs_changed(key, norm_val, Util.copyTable(self.device_prefs))
+    elseif type(self.on_display_changed) == "function" then
+        self.on_display_changed(Util.copyTable(self.device_prefs))
     end
     return true, nil
 end

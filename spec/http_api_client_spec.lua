@@ -1122,6 +1122,84 @@ describe("ApiClient pure-Lua JSON fallback & full MangaAlpha REST contract", fun
         assert.are.same({ page = 30, completed = false }, patched["b_ahead"])
     end)
 
+    it("preserves newer local outbox writes via CAS during flush and flushes completed-only EPUB without page", function()
+        local lfs = require("lfs")
+        local Storage = require("storage")
+        local tmp_dir = makeTempFilePath("_outbox_cas")
+        assert(lfs.mkdir(tmp_dir))
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+
+        -- Seed outbox with completed-only EPUB (page = nil) + book that advances while PATCH is in-flight.
+        assert.is_true(Storage.enqueueProgress({
+            book_id = "epub_done_only",
+            completed = true,
+            client_ts = 1766300000,
+        }, storage_opts))
+        assert.is_true(Storage.enqueueProgress({
+            book_id = "book_race",
+            page = 10,
+            completed = false,
+            client_ts = 1766300000,
+        }, storage_opts))
+
+        local patched = {}
+        local client = makeMockClient(function(req)
+            if req.method == "GET" and req.url:find("/books/epub_done_only", 1, true) then
+                return { ok = true, status = 200, body = "{\"id\":\"epub_done_only\"}" }
+            elseif req.method == "PATCH" and req.url:find("/books/epub_done_only/read-progress", 1, true) then
+                patched["epub_done_only"] = ApiClient._builtinJson.decode(req.body)
+                return { ok = true, status = 204, body = "" }
+            elseif req.method == "GET" and req.url:find("/books/book_race", 1, true) then
+                return { ok = true, status = 200, body = "{\"id\":\"book_race\"}" }
+            elseif req.method == "PATCH" and req.url:find("/books/book_race/read-progress", 1, true) then
+                patched["book_race"] = ApiClient._builtinJson.decode(req.body)
+                -- Simulate user turning to page 25 while page-10 PATCH is in-flight!
+                assert.is_true(Storage.enqueueProgress({
+                    book_id = "book_race",
+                    page = 25,
+                    completed = false,
+                    client_ts = 1766300010,
+                }, storage_opts))
+                return { ok = true, status = 204, body = "" }
+            end
+            return { ok = false, status = 404, body = "" }
+        end)
+
+        local flush_ok, summary
+        client:flushProgressOutbox(Storage, storage_opts, function(ok, res)
+            flush_ok, summary = ok, res
+        end)
+
+        local remaining = Storage.loadProgressOutbox(storage_opts)
+
+        -- Cleanup temp directory recursively before assertions.
+        local function rmTree(p)
+            local attr = lfs.symlinkattributes(p)
+            if not attr then return end
+            if attr.mode == "directory" then
+                for entry in lfs.dir(p) do
+                    if entry ~= "." and entry ~= ".." then
+                        rmTree(p .. "/" .. entry)
+                    end
+                end
+                lfs.rmdir(p)
+            else
+                os.remove(p)
+            end
+        end
+        rmTree(tmp_dir)
+
+        assert.is_true(flush_ok)
+        assert.are.equal(2, summary.flushed)
+        assert.are.equal(0, summary.discarded)
+        assert.are.same({ completed = true }, patched["epub_done_only"])
+        assert.are.same({ page = 10, completed = false }, patched["book_race"])
+        assert.is_nil(remaining["epub_done_only"])
+        assert.is_table(remaining["book_race"])
+        assert.are.equal(25, remaining["book_race"].page)
+        assert.are.equal(1766300010, remaining["book_race"].client_ts)
+    end)
+
     it("still revokes temporary session on logout even when api-keys minting fails or logout returns 500", function()
         local client_fail, reqs_fail = makeMockClient(function(req)
             if req.url:find("/auth/login", 1, true) then

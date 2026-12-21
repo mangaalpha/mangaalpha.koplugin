@@ -1175,5 +1175,139 @@ describe("Wave K-2 SetupLoginView & EinkShell", function()
             assert.are.same({}, ui_mgr_b.quit_codes)
             assert.is_false(Launcher.isDirectLaunch())
         end)
+
+        it("handles blank taps safely, closes onShowingReader, closes FM before quit, and pulls cloud settings once", function()
+            assert.is_true(Storage.saveAuth({
+                server_url = "http://192.168.1.10:8080",
+                api_key = "fk115_demo_01",
+                insecure_tls = false,
+            }, storage_opts))
+
+            local ui_mgr = makeMockUIManager()
+            local net_mgr = makeMockNetworkMgr(true)
+            local freed_bbs = {}
+            local pool = HttpWorker.Pool.new({
+                transport = function(req, cbs)
+                    if req.url:match("/api/v1/libraries$") then
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = "[]" })
+                    elseif req.url:match("/admin/api/bookshelf/series") then
+                        cbs.on_done({
+                            ok = true,
+                            status = 200,
+                            headers = {},
+                            body = '{"content":[{"id":"ser-r1","name":"测试漫画"}],"totalPages":1,"totalElements":1}',
+                        })
+                    elseif req.url:match("/thumbnail") then
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = "\255\216\255\217JPG" })
+                    else
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = "{}" })
+                    end
+                end,
+            })
+            local api_client = ApiClient.new({ pool = pool })
+
+            local cloud_pulls = 0
+            local mock_reader_settings = {
+                new = function(_opts)
+                    return {
+                        pullFromCloud = function(_self, cb)
+                            cloud_pulls = cloud_pulls + 1
+                            if type(cb) == "function" then
+                                cb(true, {})
+                            end
+                        end,
+                    }
+                end,
+            }
+
+            -- Emulate KOReader InputContainer:onGesture(ev) walking self._ordered_touch_zones & ges_events
+            local function simulateBlankGesture(widget)
+                assert.is_table(widget._ordered_touch_zones)
+                assert.is_table(widget.ges_events)
+                for _, tzone in ipairs(widget._ordered_touch_zones) do
+                    if tzone.gs_range then
+                        tzone.gs_range:match({ ges = "tap", pos = { x = 999, y = 999 } })
+                    end
+                end
+            end
+
+            local shell = EinkShell:new{
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = ui_mgr,
+                network_mgr = net_mgr,
+                device = makeMockDevice(true),
+                reader_settings_class = mock_reader_settings,
+                decode_cover_fn = function(_p, item)
+                    return makeFakeBlitbuffer(item.id, freed_bbs)
+                end,
+            }
+
+            -- 1. Blank-area touch zone table is initialized (no ipairs(nil) crash)
+            assert.has_no.errors(function()
+                simulateBlankGesture(shell)
+            end)
+
+            -- 2. Online entry triggers ReaderSettings:pullFromCloud() once per session
+            assert.are.equal(1, cloud_pulls)
+            shell:onNetworkConnected()
+            assert.are.equal(1, cloud_pulls)
+
+            -- 3. onShowingReader releases covers and closes shell via UIManager
+            assert.is_true(shell:onShowingReader())
+            assert.are.same({ "ser-r1" }, freed_bbs)
+            assert.are.equal(shell, ui_mgr.closed[#ui_mgr.closed])
+            assert.is_true(shell._closed)
+
+            -- 4. SetupLoginView initializes _ordered_touch_zones and survives blank tap
+            local setup = SetupLoginView:new{
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = ui_mgr,
+                network_mgr = net_mgr,
+                device = makeMockDevice(true),
+            }
+            assert.has_no.errors(function()
+                simulateBlankGesture(setup)
+            end)
+
+            -- 5. Direct-launch exitBookshelf closes FileManager.instance cleanly before UIManager:quit(0)
+            local order = {}
+            local ui_mgr_quit = makeMockUIManager()
+            local orig_quit = ui_mgr_quit.quit
+            function ui_mgr_quit:quit(code)
+                order[#order + 1] = "quit:" .. tostring(code)
+                return orig_quit(self, code)
+            end
+            local mock_fm = {
+                onClose = function()
+                    order[#order + 1] = "fm_close"
+                end,
+            }
+            Launcher.state.direct_launch = true
+            local shell_q = EinkShell:new{
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = ui_mgr_quit,
+                network_mgr = makeMockNetworkMgr(false),
+                device = makeMockDevice(true),
+                direct_launch = true,
+                file_manager_instance = mock_fm,
+                reader_settings_class = mock_reader_settings,
+            }
+            -- Offline shell must NOT call pullFromCloud()
+            assert.are.equal(1, cloud_pulls)
+            assert.are.equal("quit_host", shell_q:exitBookshelf())
+            assert.are.same({ "fm_close", "quit:0" }, order)
+        end)
     end)
 end)

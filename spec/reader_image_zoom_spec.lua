@@ -799,6 +799,93 @@ describe("reader/image_pipeline.lua", function()
             assert.is_truthy(tostring(err):find("simulated scale failure", 1, true))
             assert.are.equal(1, leaked_candidate.free_count)
         end)
+
+        it("safely rejects truncated and corrupted-CRC/IDAT PNGs with nil, nil, err without SIGABRT", function()
+            local ok_bit, bit = pcall(require, "bit")
+            local crc_table = {}
+            for i = 0, 255 do
+                local c = i
+                for _b = 1, 8 do
+                    if c % 2 == 1 then
+                        c = ok_bit and bit.bxor(bit.rshift(c, 1), 0xEDB88320) or math.floor(c / 2)
+                        if c < 0 then c = c + 4294967296 end
+                    else
+                        c = math.floor(c / 2)
+                    end
+                end
+                crc_table[i] = c
+            end
+            local function makePngChunk(ctype, data)
+                local payload = ctype .. data
+                local crc = 0xFFFFFFFF
+                if ok_bit then
+                    for i = 1, #payload do
+                        crc = bit.bxor(bit.rshift(crc, 8), crc_table[bit.band(bit.bxor(crc, payload:byte(i)), 0xFF)])
+                    end
+                    crc = bit.bxor(crc, 0xFFFFFFFF)
+                    if crc < 0 then crc = crc + 4294967296 end
+                end
+                return u32be(#data) .. payload .. u32be(crc)
+            end
+
+            local ihdr_data = u32be(16) .. u32be(16) .. "\8\2\0\0\0"
+            local valid_ihdr = makePngChunk("IHDR", ihdr_data)
+            local bad_zlib_idat = makePngChunk("IDAT", "\120\156\255\255\255\255\255\255\255\255")
+            local valid_iend = makePngChunk("IEND", "")
+            local bad_zlib_png = "\137PNG\r\n\026\n" .. valid_ihdr .. bad_zlib_idat .. valid_iend
+
+            -- 1) Truncated PNG (cut off mid-IDAT before IEND)
+            local trunc_png = bad_zlib_png:sub(1, 42)
+            local bb1, m1, e1 = ImagePipeline.decodeAndTransform(trunc_png, { want_color = false })
+            assert.is_nil(bb1)
+            assert.is_nil(m1)
+            assert.is_string(e1)
+            assert.is_true(#e1 > 0)
+
+            -- 2) Corrupted IHDR CRC PNG
+            local bad_ihdr_crc = "\137PNG\r\n\026\n" .. u32be(13) .. "IHDR" .. ihdr_data .. "\0\0\0\0"
+                .. bad_zlib_idat .. valid_iend
+            local bb2, m2, e2 = ImagePipeline.decodeAndTransform(bad_ihdr_crc, { want_color = false })
+            assert.is_nil(bb2)
+            assert.is_nil(m2)
+            assert.is_string(e2)
+            assert.is_truthy(e2:find("CRC", 1, true))
+
+            -- 3) Corrupted IDAT payload / CRC mismatch PNG
+            local corrupted_idat_chunk = bad_zlib_idat:sub(1, 10) .. "\0\0\0\0" .. bad_zlib_idat:sub(15)
+            local bad_idat_crc = "\137PNG\r\n\026\n" .. valid_ihdr .. corrupted_idat_chunk .. valid_iend
+            local bb3, m3, e3 = ImagePipeline.decodeAndTransform(bad_idat_crc, { want_color = false })
+            assert.is_nil(bb3)
+            assert.is_nil(m3)
+            assert.is_string(e3)
+            assert.is_truthy(e3:find("CRC", 1, true))
+
+            -- 4) Valid CRC over corrupted zlib stream inside IDAT (must never SIGABRT!)
+            local bb4, m4, e4 = ImagePipeline.decodeAndTransform(bad_zlib_png, { want_color = false })
+            assert.is_nil(bb4)
+            assert.is_nil(m4)
+            assert.is_string(e4)
+            assert.is_true(#e4 > 0)
+
+            -- 5) Missing IDAT chunk (IHDR + IEND only)
+            local no_idat_png = "\137PNG\r\n\026\n" .. valid_ihdr .. valid_iend
+            local ok_v, verr = ImagePipeline.validatePngIntegrity(no_idat_png)
+            assert.is_false(ok_v)
+            assert.is_truthy(tostring(verr):find("IDAT", 1, true))
+        end)
+
+        it("supports non-destructive scaleBlitbufferCopy without freeing source buffer", function()
+            local tracker = makeBufferTracker()
+            local src = tracker.newBuffer(100, 150, 1, 128)
+            local scaled = ImagePipeline.scaleBlitbufferCopy(src, 200, 300)
+            assert.is_not_nil(scaled)
+            assert.are.equal(200, scaled:getWidth())
+            assert.are.equal(300, scaled:getHeight())
+            assert.are.equal(0, src.free_count)
+            scaled:free()
+            assert.are.equal(1, scaled.free_count)
+            src:free()
+        end)
     end)
 end)
 
@@ -1256,7 +1343,7 @@ if ok_live_ffi and live_ffi and (ok_live_bb or has_live_libs) then
             rc:free()
         end)
 
-        it("decodes real PNG via libpng16 + libleptonica with white alpha compositing and region crop", function()
+        it("decodes real PNG safely via integrity check + MuPDF with white alpha compositing, region crop & corrupt rejection", function()
             if not live_ko_root or live_ko_root == "" then
                 return
             end
@@ -1274,7 +1361,7 @@ if ok_live_ffi and live_ffi and (ok_live_bb or has_live_libs) then
             })
             assert.is_nil(err)
             assert.are.equal("png", meta.format)
-            assert.is_true(meta.decoder == "libpng16+libleptonica" or meta.decoder == "libpng16")
+            assert.is_true(meta.decoder == "mupdf-safe" or meta.decoder == "mupdf-32m-isolated")
             assert.are.equal(150, bb:getWidth())
             assert.are.equal(150, bb:getHeight())
             -- Transparent corner of koreader.png must composite to white (255), never black!
@@ -1282,7 +1369,7 @@ if ok_live_ffi and live_ffi and (ok_live_bb or has_live_libs) then
             assert.are.equal(255, p[0])
             bb:free()
 
-            -- Streaming PNG region crop
+            -- Safe MuPDF PNG region crop
             local crop_bb, crop_meta, crop_err = ImagePipeline.decodeRegionCrop(png_bytes, {
                 x = 100,
                 y = 100,
@@ -1290,10 +1377,22 @@ if ok_live_ffi and live_ffi and (ok_live_bb or has_live_libs) then
                 h = 120,
             }, { want_color = true })
             assert.is_nil(crop_err)
-            assert.are.equal("libpng16", crop_meta.decoder)
+            assert.is_true(crop_meta.decoder == "mupdf-safe" or crop_meta.decoder == "mupdf-32m-isolated")
             assert.are.equal(120, crop_bb:getWidth())
             assert.are.equal(120, crop_bb:getHeight())
             crop_bb:free()
+
+            -- Truncated and corrupted-CRC real PNG bytes must cleanly return nil, nil, err without SIGABRT
+            local tbb, tmeta, terr = ImagePipeline.decodeAndTransform(png_bytes:sub(1, 64), { want_color = false })
+            assert.is_nil(tbb)
+            assert.is_nil(tmeta)
+            assert.is_string(terr)
+
+            local bad_crc_bytes = png_bytes:sub(1, 30) .. "\0\0\0\0" .. png_bytes:sub(35)
+            local cbb, cmeta, cerr = ImagePipeline.decodeAndTransform(bad_crc_bytes, { want_color = false })
+            assert.is_nil(cbb)
+            assert.is_nil(cmeta)
+            assert.is_string(cerr)
         end)
 
         it("falls back to isolated temporary 32 MiB MuPDF fz_context and drops pixmap/context cleanly", function()

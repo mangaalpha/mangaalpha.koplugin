@@ -165,8 +165,9 @@ end
 -- @treturn QuadrantZoom
 function QuadrantZoom.new(opts)
     local o = type(opts) == "table" and opts or {}
+    local rtl_flag = (o.rtl == true) or (o.rtl == nil and o.is_rtl == true)
     local self = setmetatable({
-        rtl = (o.rtl == true),
+        rtl = rtl_flag,
         overlap_ratio = tonumber(o.overlap_ratio) or QuadrantZoom.QUAD_ZOOM_OVERLAP_RATIO,
         image_pipeline = o.image_pipeline or ImagePipeline,
         parent_bb = nil, -- Borrowed reference ONLY; never freed by QuadrantZoom (INVARIANT §1.1).
@@ -245,6 +246,8 @@ function QuadrantZoom:openQuadrant(parent_bb, start_index, opts)
     local o = type(opts) == "table" and opts or {}
     if o.rtl ~= nil then
         self.rtl = (o.rtl == true)
+    elseif o.is_rtl ~= nil then
+        self.rtl = (o.is_rtl == true)
     end
     if o.overlap_ratio ~= nil then
         self.overlap_ratio = tonumber(o.overlap_ratio) or QuadrantZoom.QUAD_ZOOM_OVERLAP_RATIO

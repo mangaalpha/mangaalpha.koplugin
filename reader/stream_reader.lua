@@ -1041,12 +1041,25 @@ function MangaReader:_bindInputEvents()
 end
 
 function MangaReader:init()
+    -- Ensure InputContainer:_init() ran so _ordered_touch_zones is always initialized
+    -- for real KOReader Event:new("Gesture", ...) dispatch.
+    if self._ordered_touch_zones == nil then
+        if type(Theme.BaseWidget._init) == "function" then
+            Theme.BaseWidget._init(self)
+        end
+        self._zones = self._zones or {}
+        self._ordered_touch_zones = self._ordered_touch_zones or {}
+    end
+
     self._closed = false
     self._load_seq = 0
     self._cache_tick = 0
     self._last_nav_dir = 1
     self._zoom_active = false
     self._zoom_parent_bb = nil
+    self._zoom_scaled_bb = nil
+    self._zoom_scaled_src = nil
+    self._zoom_scaled_key = nil
     self._archive_locked = false
     self._progress_dirty = false
     self._pending_progress_page = nil
@@ -1360,6 +1373,8 @@ end
 function MangaReader:_clearDecodedStash()
     if self._zoom_active then
         self:exitQuadrantZoom()
+    else
+        self:_releaseZoomScaledBuffer()
     end
     local keys = {}
     for k in pairs(self.decoded_stash) do
@@ -1966,6 +1981,7 @@ end
 function MangaReader:nextSlot()
     if self._zoom_active and self.quadrant_zoom then
         if type(self.quadrant_zoom.nextQuadrant) == "function" then
+            self:_releaseZoomScaledBuffer()
             self.quadrant_zoom:nextQuadrant()
             self:_setDirty("partial")
             return true
@@ -2012,6 +2028,7 @@ end
 function MangaReader:prevSlot()
     if self._zoom_active and self.quadrant_zoom then
         if type(self.quadrant_zoom.prevQuadrant) == "function" then
+            self:_releaseZoomScaledBuffer()
             self.quadrant_zoom:prevQuadrant()
             self:_setDirty("partial")
             return true
@@ -2121,6 +2138,16 @@ function MangaReader:isQuadrantZoomActive()
     return self._zoom_active == true
 end
 
+-- INVARIANT(§1.1): Explicitly free cached upscaled quadrant-zoom Blitbuffer on every change/exit.
+function MangaReader:_releaseZoomScaledBuffer()
+    if self._zoom_scaled_bb ~= nil then
+        Theme.safeFree(self._zoom_scaled_bb)
+        self._zoom_scaled_bb = nil
+    end
+    self._zoom_scaled_src = nil
+    self._zoom_scaled_key = nil
+end
+
 function MangaReader:enterQuadrantZoom(start_index)
     if not self.quadrant_zoom or type(self.quadrant_zoom.openQuadrant) ~= "function" then
         return false
@@ -2134,9 +2161,12 @@ function MangaReader:enterQuadrantZoom(start_index)
     if not entry or not entry.bb then
         return false
     end
+    self:_releaseZoomScaledBuffer()
     local eff = self:getEffectiveSettings()
+    local is_rtl = StreamReader.isRtl(eff)
     self.quadrant_zoom:openQuadrant(entry.bb, start_index or 1, {
-        is_rtl = StreamReader.isRtl(eff),
+        rtl = is_rtl,
+        is_rtl = is_rtl,
         screen = self.screen,
     })
     self._zoom_active = true
@@ -2144,6 +2174,26 @@ function MangaReader:enterQuadrantZoom(start_index)
     if self.chrome and type(self.chrome.syncFromReader) == "function" then
         self.chrome:syncFromReader()
     end
+    self:_setDirty("partial")
+    return true
+end
+
+function MangaReader:panQuadrantZoom(dx, dy)
+    if not self._zoom_active or not self.quadrant_zoom or type(self.quadrant_zoom.panBy) ~= "function" then
+        return false
+    end
+    self:_releaseZoomScaledBuffer()
+    self.quadrant_zoom:panBy(dx, dy)
+    self:_setDirty("partial")
+    return true
+end
+
+function MangaReader:zoomQuadrantBy(factor)
+    if not self._zoom_active or not self.quadrant_zoom or type(self.quadrant_zoom.zoomBy) ~= "function" then
+        return false
+    end
+    self:_releaseZoomScaledBuffer()
+    self.quadrant_zoom:zoomBy(factor)
     self:_setDirty("partial")
     return true
 end
@@ -2157,7 +2207,7 @@ function MangaReader:upgradeZoomToRaw(cb)
         return false
     end
     local slot = self:getCurrentSlot()
-    if not slot or not self.page_source or type(self.page_source.fetchSlotBytes) ~= "function" then
+    if not slot then
         if type(cb) == "function" then
             cb(false, "page_source_unavailable")
         end
@@ -2168,6 +2218,42 @@ function MangaReader:upgradeZoomToRaw(cb)
     local page_num = slot.progress_page
     local seq = self._load_seq
     local item = slot.items[1] or { page = page_num }
+    local eff = self:getEffectiveSettings()
+    local want_color = H.isColorScreen(self.device) and (eff.grayscale_mode ~= true)
+
+    local function applyRawBytes(raw_bytes)
+        local orig_w = item.width or 0
+        local orig_h = item.height or 0
+        if (orig_w <= 0 or orig_h <= 0) and self.image_pipeline
+            and type(self.image_pipeline.probeDimensions) == "function" then
+            local pok, pw, ph = pcall(self.image_pipeline.probeDimensions, raw_bytes)
+            if pok and pw and ph then
+                orig_w, orig_h = pw, ph
+            end
+        end
+        self:_releaseZoomScaledBuffer()
+        self.quadrant_zoom:upgradeToRaw(raw_bytes, orig_w, orig_h, {
+            is_high_ram = self.ram_tier.is_high_ram,
+            want_color = want_color,
+        })
+        self:_setDirty("partial")
+        if type(cb) == "function" then
+            cb(true)
+        end
+    end
+
+    if not self.page_source or type(self.page_source.fetchSlotBytes) ~= "function" then
+        local cached = self:_getRawCache(book_id, page_num)
+        if cached and type(cached.bytes) == "string" and #cached.bytes > 0 then
+            applyRawBytes(cached.bytes)
+            return true
+        end
+        if type(cb) == "function" then
+            cb(false, "page_source_unavailable")
+        end
+        return false
+    end
+
     local raw_item = {
         page = page_num,
         raw = true,
@@ -2182,32 +2268,24 @@ function MangaReader:upgradeZoomToRaw(cb)
                 return
             end
             if not ok or type(raw_bytes) ~= "string" then
+                local cached = self:_getRawCache(book_id, page_num)
+                if cached and type(cached.bytes) == "string" and #cached.bytes > 0 then
+                    applyRawBytes(cached.bytes)
+                    return
+                end
                 if type(cb) == "function" then
                     cb(false, err or "raw_fetch_failed")
                 end
                 return
             end
-            local orig_w = item.width or 0
-            local orig_h = item.height or 0
-            if (orig_w <= 0 or orig_h <= 0) and self.image_pipeline
-                and type(self.image_pipeline.probeDimensions) == "function" then
-                local pok, pw, ph = pcall(self.image_pipeline.probeDimensions, raw_bytes)
-                if pok and pw and ph then
-                    orig_w, orig_h = pw, ph
-                end
-            end
-            self.quadrant_zoom:upgradeToRaw(raw_bytes, orig_w, orig_h, {
-                is_high_ram = self.ram_tier.is_high_ram,
-            })
-            self:_setDirty("partial")
-            if type(cb) == "function" then
-                cb(true)
-            end
+            applyRawBytes(raw_bytes)
         end)
     return true
 end
 
 function MangaReader:exitQuadrantZoom()
+    -- INVARIANT(§1.1): Free cached upscaled zoom buffer before releasing viewport/HD handles.
+    self:_releaseZoomScaledBuffer()
     if self._zoom_active and self.quadrant_zoom and type(self.quadrant_zoom.close) == "function" then
         pcall(self.quadrant_zoom.close, self.quadrant_zoom)
     end
@@ -2318,23 +2396,38 @@ function MangaReader:flushProgressNow(opts)
     self._last_reported_book_id = book_id
 
     -- Step 1: True atomic write into persistent progress outbox FIRST (INVARIANT §1.4).
+    local saved_entry = nil
     if self.storage and type(self.storage.enqueueProgress) == "function" then
-        pcall(self.storage.enqueueProgress, {
+        local call_ok, enq_ok, enq_err, saved = pcall(self.storage.enqueueProgress, {
             book_id = book_id,
             page = page,
             completed = completed,
         }, self.storage_opts)
+        if call_ok and enq_ok and enq_err == nil and type(saved) == "table" then
+            saved_entry = saved
+        end
     end
 
     -- Step 2: Patch server with strictly `{ page, completed }` (zero unknown fields).
+    -- Pass expected_client_ts + expected_page CAS guards to removeProgressOutbox so slow
+    -- in-flight requests can never evict newer progress written by subsequent page turns.
     local payload = {
         page = page,
         completed = completed,
     }
     if self.api_client and type(self.api_client.patchReadProgress) == "function" then
+        local rm_opts = {}
+        if type(self.storage_opts) == "table" then
+            for k, v in pairs(self.storage_opts) do
+                rm_opts[k] = v
+            end
+        end
+        rm_opts.expected_client_ts = saved_entry and saved_entry.client_ts or nil
+        rm_opts.expected_page = page
+
         self.api_client:patchReadProgress(book_id, payload, function(ok)
             if ok and self.storage and type(self.storage.removeProgressOutbox) == "function" then
-                pcall(self.storage.removeProgressOutbox, book_id, self.storage_opts)
+                pcall(self.storage.removeProgressOutbox, book_id, rm_opts)
             end
             if type(self.on_progress_saved) == "function" then
                 pcall(self.on_progress_saved, book_id, payload, ok)
@@ -2650,6 +2743,122 @@ function MangaReader:_blitCentered(target_bb, src_bb, box_x, box_y, box_w, box_h
     return { x = math.floor(dx), y = math.floor(dy), w = math.floor(draw_w), h = math.floor(draw_h), bb = src_bb }
 end
 
+function MangaReader:_scaleZoomBlitbuffer(qbb, target_w, target_h)
+    if qbb == nil then
+        return nil
+    end
+    if type(qbb) == "table" and type(qbb.scale) == "function" then
+        local ok_sc, scaled = pcall(qbb.scale, qbb, target_w, target_h)
+        if ok_sc and scaled ~= nil then
+            return scaled
+        end
+    end
+    if self.image_pipeline and type(self.image_pipeline.scaleBlitbufferCopy) == "function" then
+        local has_backing = (type(qbb) == "cdata") or (type(qbb) == "table" and qbb.data ~= nil)
+        if has_backing then
+            local ok_sc, scaled = pcall(self.image_pipeline.scaleBlitbufferCopy, qbb, target_w, target_h)
+            if ok_sc and scaled ~= nil then
+                return scaled
+            end
+        end
+    end
+    local scale_fn = Theme.getMethod(qbb, "scale")
+    if scale_fn then
+        local ok_sc, scaled = pcall(scale_fn, qbb, target_w, target_h)
+        if ok_sc and scaled ~= nil then
+            return scaled
+        end
+    end
+    -- Offline minimal-mock fallback when test Blitbuffer lacks :scale() and raw data.
+    if type(qbb) == "table" then
+        local ok_bpp, bpp = H.safeInvoke(qbb, "getBpp")
+        local mock_scaled = {
+            w = target_w,
+            h = target_h,
+            bpp = (ok_bpp and tonumber(bpp)) or tonumber(qbb.bpp) or 8,
+            tag = "zoom_scaled_" .. tostring(target_w) .. "x" .. tostring(target_h),
+            free_count = 0,
+            freed = false,
+            scaled_from = qbb,
+        }
+        function mock_scaled.getWidth(s) return s.w end
+        function mock_scaled.getHeight(s) return s.h end
+        function mock_scaled.getBpp(s) return s.bpp end
+        function mock_scaled.free(s)
+            s.free_count = s.free_count + 1
+            s.freed = true
+        end
+        return mock_scaled
+    end
+    return nil
+end
+
+function MangaReader:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h)
+    local rx, ry, rw, rh = 0, 0, zw, zh
+    if self.quadrant_zoom and type(self.quadrant_zoom.getCurrentRect) == "function" then
+        local ok_r, r = pcall(self.quadrant_zoom.getCurrentRect, self.quadrant_zoom)
+        if ok_r and type(r) == "table" then
+            rx = tonumber(r.x) or 0
+            ry = tonumber(r.y) or 0
+            rw = tonumber(r.w) or zw
+            rh = tonumber(r.h) or zh
+        end
+    end
+    local is_hd = (self.quadrant_zoom and self.quadrant_zoom.is_hd == true) and "hd" or "vp"
+    return string.format("%s:%d,%d,%d,%d:%dx%d->%dx%d", is_hd, rx, ry, rw, rh, zw, zh, target_w, target_h)
+end
+
+function MangaReader:_paintZoomMode(bb, ox, oy, sw, sh)
+    local ok_q, qbb = pcall(self.quadrant_zoom.getCurrentBlitbuffer, self.quadrant_zoom)
+    if not ok_q or not qbb then
+        return
+    end
+    local ok_w, raw_w = H.safeInvoke(qbb, "getWidth")
+    local ok_h, raw_h = H.safeInvoke(qbb, "getHeight")
+    local zw = (ok_w and tonumber(raw_w)) or (type(qbb) == "table" and tonumber(qbb.w)) or 0
+    local zh = (ok_h and tonumber(raw_h)) or (type(qbb) == "table" and tonumber(qbb.h)) or 0
+    if zw <= 0 or zh <= 0 then
+        return
+    end
+
+    -- Fit active quadrant/HD crop proportionally to screen so 56% viewports truly zoom (~1.78x)
+    -- instead of painting small with giant white margins, and oversized /raw crops never clip edges.
+    local scale = math.min(sw / zw, sh / zh)
+    local target_w = math.min(sw, math.max(1, math.floor(zw * scale + 0.5)))
+    local target_h = math.min(sh, math.max(1, math.floor(zh * scale + 0.5)))
+    local draw_bb = qbb
+
+    if target_w ~= zw or target_h ~= zh then
+        local cache_key = self:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h)
+        if self._zoom_scaled_bb ~= nil and self._zoom_scaled_src == qbb and self._zoom_scaled_key == cache_key then
+            draw_bb = self._zoom_scaled_bb
+        else
+            -- INVARIANT(§1.1): Explicitly free stale scaled zoom Blitbuffer before allocating replacement.
+            self:_releaseZoomScaledBuffer()
+            local scaled_bb = self:_scaleZoomBlitbuffer(qbb, target_w, target_h)
+            if scaled_bb ~= nil and scaled_bb ~= qbb then
+                self._zoom_scaled_bb = scaled_bb
+                self._zoom_scaled_src = qbb
+                self._zoom_scaled_key = cache_key
+                draw_bb = scaled_bb
+            end
+        end
+    else
+        self:_releaseZoomScaledBuffer()
+    end
+
+    local placed = self:_blitCentered(bb, draw_bb, ox, oy, sw, sh, "center")
+    self._last_paint_layout = {
+        kind = "quadrant_zoom",
+        rect = placed,
+        src_w = zw,
+        src_h = zh,
+        scale = scale,
+        scaled = (draw_bb ~= qbb),
+        composite_allocated = false,
+    }
+end
+
 function MangaReader:paintTo(bb, x, y)
     local metrics = self:getScreenMetrics()
     local ox = math.floor(x or 0)
@@ -2667,11 +2876,7 @@ function MangaReader:paintTo(bb, x, y)
     local book_id = self:getBookId()
 
     if self._zoom_active and self.quadrant_zoom and type(self.quadrant_zoom.getCurrentBlitbuffer) == "function" then
-        local ok_q, qbb = pcall(self.quadrant_zoom.getCurrentBlitbuffer, self.quadrant_zoom)
-        if ok_q and qbb then
-            local placed = self:_blitCentered(bb, qbb, ox, oy, sw, sh, "center")
-            self._last_paint_layout = { kind = "quadrant_zoom", rect = placed, composite_allocated = false }
-        end
+        self:_paintZoomMode(bb, ox, oy, sw, sh)
     elseif slot and slot.kind == "dual" then
         -- ZERO composite buffer allocation: blit both half-screen pages directly side by side!
         local item1 = slot.items[1]

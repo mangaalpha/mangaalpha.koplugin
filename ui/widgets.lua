@@ -60,7 +60,20 @@ function Widgets.computeGridLayout(metrics, grid_density, opts)
     local text_scale = Theme.clampTextScale(options.text_scale)
 
     local content_w = math.max(1, math.floor(tonumber(options.content_w) or m.w))
-    local content_h = math.max(1, math.floor(tonumber(options.content_h) or m.h))
+    local raw_content_h = tonumber(options.content_h) or tonumber(options.avail_h) or tonumber(options.available_h)
+    if not raw_content_h then
+        local chrome_h = (tonumber(options.header_h) or 0)
+            + (tonumber(options.pager_h) or 0)
+            + (tonumber(options.tab_h) or 0)
+            + (tonumber(options.footer_h) or 0)
+            + (tonumber(options.banner_h) or 0)
+        if chrome_h > 0 then
+            raw_content_h = math.max(120, m.h - chrome_h)
+        else
+            raw_content_h = m.h
+        end
+    end
+    local content_h = math.max(1, math.floor(raw_content_h))
     local dpi = m.dpi
     local width_in = m.width_in or (m.w / dpi)
     local is_landscape = m.is_landscape == true
@@ -407,16 +420,19 @@ function GridCard:onUnfocus()
     return true
 end
 
-function GridCard:onTap()
+function GridCard:onTap(_ges)
     if type(self.on_select) == "function" then
         self.on_select(self.item, self.index, self)
     end
     return true
 end
 
-GridCard.onTapSelect = GridCard.onTap
+-- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+function GridCard:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
 
-function GridCard:onHold()
+function GridCard:onHold(_ges)
     if type(self.on_hold) == "function" then
         self.on_hold(self.item, self.index, self)
         return true
@@ -424,7 +440,9 @@ function GridCard:onHold()
     return false
 end
 
-GridCard.onHoldSelect = GridCard.onHold
+function GridCard:onHoldSelect(arg, ges)
+    return self:onHold(Theme.extractGesture(arg, ges))
+end
 
 function GridCard:paintTo(bb, x, y)
     local rx = math.floor(x or 0)
@@ -735,31 +753,38 @@ function StaticGrid:findCardAt(point)
     return nil
 end
 
-function StaticGrid:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function StaticGrid:onTap(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
-    local card = self:findCardAt(ges.pos)
+    local card = self:findCardAt(ev.pos)
     if card then
-        return card:onTap()
+        return card:onTap(ev)
     end
     return false
 end
 
-StaticGrid.onTapSelect = StaticGrid.onTap
+-- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+function StaticGrid:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
 
-function StaticGrid:onHold(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function StaticGrid:onHold(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
-    local card = self:findCardAt(ges.pos)
+    local card = self:findCardAt(ev.pos)
     if card then
-        return card:onHold()
+        return card:onHold(ev)
     end
     return false
 end
 
-StaticGrid.onHoldSelect = StaticGrid.onHold
+function StaticGrid:onHoldSelect(arg, ges)
+    return self:onHold(Theme.extractGesture(arg, ges))
+end
 
 function StaticGrid:paintTo(bb, x, y)
     local rx = math.floor(x or 0)
@@ -857,7 +882,12 @@ function EinkPagerBar:_recomputeSize()
     local pad_v = math.floor(8 * self.text_scale + 0.5)
     local h = math.floor(self.height or (btn_h + 2 * pad_v + Theme.BORDER_THIN))
     self._size = Theme.newGeom(0, 0, self.width, math.max(40, h))
-    self.dimen = self._size:copy()
+    if not self.dimen then
+        self.dimen = self._size:copy()
+    else
+        self.dimen.w = self._size.w
+        self.dimen.h = self._size.h
+    end
 end
 
 function EinkPagerBar:getSize()
@@ -894,21 +924,25 @@ function EinkPagerBar:getFocusRow()
     return row
 end
 
-function EinkPagerBar:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function EinkPagerBar:onTap(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
     local buttons = { self.prev_button, self.page_button, self.next_button }
     for i = 1, #buttons do
         local btn = buttons[i]
-        if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-            return btn:onTap()
+        if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+            return btn:onTap(ev)
         end
     end
     return false
 end
 
-EinkPagerBar.onTapSelect = EinkPagerBar.onTap
+-- INVARIANT(§1.6): KOReader onTapSelect receives (_arg, ges) two-arg signature.
+function EinkPagerBar:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
 
 function EinkPagerBar:paintTo(bb, x, y)
     local sz = self:getSize()

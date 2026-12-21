@@ -24,7 +24,9 @@ package.preload["gettext"] = package.preload["gettext"] or function()
 end
 
 local lfs = require("lfs")
+local Theme = require("ui.theme")
 local Storage = require("storage")
+local QuadrantZoom = require("reader.quadrant_zoom")
 local StreamReader = require("reader.stream_reader")
 local ReaderChrome = require("reader.reader_chrome")
 
@@ -1664,5 +1666,367 @@ describe("ReaderChrome bars, menus, tap guide & 3-Tab zero-scroll settings drawe
             assertZeroEmptyFocusRows(color_sheet:getFocusLayout())
         end
         chrome_color:onCloseWidget()
+    end)
+
+    it("upscales quadrant zoom viewports proportionally to fill screen and frees cached scaled buffers on every switch/exit", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({ reading_mode = "default_rtl" })
+        local scaled_allocs = {}
+        local pipe = makeMockImagePipeline()
+
+        -- Give mock decoded Blitbuffers real viewport() and scale() tracking.
+        local orig_decode = pipe.decodeAndTransform
+        function pipe.decodeAndTransform(bytes, dec_opts)
+            local bb, meta, err = orig_decode(bytes, dec_opts)
+            local function attachZoomMethods(buf)
+                function buf:viewport(vx, vy, vw, vh)
+                    local vp = makeMockBlitbuffer(vw, vh, "vp_" .. vx .. "_" .. vy)
+                    vp.allocated = 0
+                    attachZoomMethods(vp)
+                    return vp
+                end
+                function buf:scale(nw, nh)
+                    local sc = makeMockBlitbuffer(nw, nh, "scaled_" .. nw .. "x" .. nh)
+                    scaled_allocs[#scaled_allocs + 1] = sc
+                    return sc
+                end
+            end
+            attachZoomMethods(bb)
+            return bb, meta, err
+        end
+        function pipe.decodeRegionCrop(_bytes, region)
+            local hd = makeMockBlitbuffer(900, 1200, "hd_crop")
+            function hd:scale(nw, nh)
+                local sc = makeMockBlitbuffer(nw, nh, "scaled_hd_" .. nw .. "x" .. nh)
+                scaled_allocs[#scaled_allocs + 1] = sc
+                return sc
+            end
+            return hd, { region = region, orig_w = 1800, orig_h = 2400 }, nil
+        end
+
+        local src = makeMockPageSource({
+            b1 = {
+                book_id = "b1",
+                total_pages = 2,
+                pages = {
+                    { number = 1, width = 1404, height = 1872 },
+                    { number = 2, width = 1404, height = 1872 },
+                },
+            },
+        })
+
+        local qz = QuadrantZoom.new({ image_pipeline = pipe })
+        local reader = StreamReader.new({
+            book = { id = "b1", title = "Vol 1" },
+            page_source = src,
+            image_pipeline = pipe,
+            quadrant_zoom = qz,
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1404, h = 1872, dpi = 300 },
+            device = makeMockDevice(false),
+        })
+
+        reader:open()
+        assert.is_true(reader:enterQuadrantZoom(1))
+        -- RTL manga order passes rtl = true -> quadrant 1 is top_right (x > 0)
+        local r1 = qz:getCurrentRect()
+        assert.is_true(r1.x > 0)
+        local raw_vp = qz:getCurrentBlitbuffer()
+        local raw_vp_w, raw_vp_h = raw_vp:getWidth(), raw_vp:getHeight()
+        assert.is_true(raw_vp_w < 1404 and raw_vp_h < 1872)
+
+        -- Paint quadrant 1: drawn image MUST be proportionally upscaled strictly larger than 1:1 viewport!
+        local screen_bb1 = makeMockBlitbuffer(1404, 1872, "screen1")
+        reader:paintTo(screen_bb1, 0, 0)
+        assert.are.equal(1, #screen_bb1.blits)
+        assert.is_true(screen_bb1.blits[1].w > raw_vp_w)
+        assert.is_true(screen_bb1.blits[1].h > raw_vp_h)
+        assert.are.equal(1404, screen_bb1.blits[1].w)
+        assert.is_true(screen_bb1.blits[1].h >= 1870)
+        assert.is_true(reader._last_paint_layout.scaled)
+        assert.are.equal(1, #scaled_allocs)
+        local sc1 = scaled_allocs[1]
+        assert.are.equal(0, sc1.free_count)
+
+        -- Second repaint on SAME quadrant reuses cached _zoom_scaled_bb (zero redundant scale)
+        local screen_bb1b = makeMockBlitbuffer(1404, 1872, "screen1b")
+        reader:paintTo(screen_bb1b, 0, 0)
+        assert.are.equal(1, #scaled_allocs)
+        assert.are.equal(0, sc1.free_count)
+
+        -- Switching quadrant 1 -> 2 MUST explicitly free sc1!
+        reader:nextSlot()
+        assert.are.equal(1, sc1.free_count)
+        local screen_bb2 = makeMockBlitbuffer(1404, 1872, "screen2")
+        reader:paintTo(screen_bb2, 0, 0)
+        assert.are.equal(2, #scaled_allocs)
+        local sc2 = scaled_allocs[2]
+        assert.are.equal(1404, screen_bb2.blits[1].w)
+
+        -- Switching back 2 -> 1 MUST explicitly free sc2!
+        reader:prevSlot()
+        assert.are.equal(1, sc2.free_count)
+        reader:paintTo(makeMockBlitbuffer(1404, 1872, "screen3"), 0, 0)
+        assert.are.equal(3, #scaled_allocs)
+        local sc3 = scaled_allocs[3]
+
+        -- Upgrading to /raw MUST free sc3; painting smaller HD crop still fills screen!
+        local upgraded = false
+        reader:upgradeZoomToRaw(function(ok)
+            upgraded = ok
+        end)
+        assert.is_true(upgraded)
+        assert.are.equal(1, sc3.free_count)
+        local screen_hd = makeMockBlitbuffer(1404, 1872, "screen_hd")
+        reader:paintTo(screen_hd, 0, 0)
+        assert.are.equal(4, #scaled_allocs)
+        local sc_hd = scaled_allocs[4]
+        assert.is_true(screen_hd.blits[1].w > 900 and screen_hd.blits[1].h > 1200)
+
+        -- Exiting quadrant zoom MUST explicitly free sc_hd and clear cache
+        reader:exitQuadrantZoom()
+        assert.are.equal(1, sc_hd.free_count)
+        assert.is_nil(reader._zoom_scaled_bb)
+
+        -- Re-enter zoom, paint, then tear down widget -> 100% freed!
+        assert.is_true(reader:enterQuadrantZoom(1))
+        reader:paintTo(makeMockBlitbuffer(1404, 1872, "screen_teardown"), 0, 0)
+        assert.are.equal(5, #scaled_allocs)
+        local sc5 = scaled_allocs[5]
+        reader:onCloseWidget()
+        assert.are.equal(1, sc5.free_count)
+        for i = 1, #scaled_allocs do
+            assert.are.equal(1, scaled_allocs[i].free_count)
+        end
+    end)
+
+    it("supports dual-arg (args, ges) and direct (ges) gestures with absolute coords on all Chrome blocks and MangaReader", function()
+        local bb = makeMockBlitbuffer(1000, 1400, "screen")
+        local ox, oy = 40, 320
+
+        -- 1. ButtonRowBlock: dual-arg onTapSelect(nil, ges), direct onTap(ges), and onHoldSelect(nil, ges)
+        local b1_taps, b2_taps, b2_holds = 0, 0, 0
+        local row_blk = ReaderChrome.ButtonRowBlock:new{
+            width = 500,
+            buttons = {
+                Theme.MonoButton:new{ text = "A", callback = function() b1_taps = b1_taps + 1 end },
+                Theme.MonoButton:new{
+                    text = "B",
+                    callback = function() b2_taps = b2_taps + 1 end,
+                    hold_callback = function() b2_holds = b2_holds + 1 end,
+                },
+            },
+        }
+        assert.is_table(row_blk._ordered_touch_zones)
+        row_blk:paintTo(bb, ox, oy)
+        assert.are.equal(ox, row_blk.dimen.x)
+        assert.are.equal(oy, row_blk.dimen.y)
+        local b1_d = row_blk.buttons[1].dimen
+        local b2_d = row_blk.buttons[2].dimen
+        assert.is_true(b1_d.x >= ox and b1_d.y >= oy)
+        assert.is_true(row_blk:onTapSelect(nil, { pos = { x = b1_d.x + 4, y = b1_d.y + 4 } }))
+        assert.is_true(row_blk:onTap({ pos = { x = b2_d.x + 4, y = b2_d.y + 4 } }))
+        assert.is_true(row_blk:onHoldSelect(nil, { pos = { x = b2_d.x + 4, y = b2_d.y + 4 } }))
+        assert.are.equal(1, b1_taps)
+        assert.are.equal(1, b2_taps)
+        assert.are.equal(1, b2_holds)
+
+        -- 2. SettingOptionBlock: value tap + reset tap via (args, ges) and (ges)
+        local opt_chosen, opt_reset = 0, 0
+        local opt_blk = ReaderChrome.SettingOptionBlock:new{
+            title = "Mode",
+            value_label = "RTL",
+            show_reset = true,
+            width = 500,
+            on_choose = function() opt_chosen = opt_chosen + 1 end,
+            on_reset = function() opt_reset = opt_reset + 1 end,
+        }
+        assert.is_table(opt_blk._ordered_touch_zones)
+        opt_blk:paintTo(bb, ox, oy + 80)
+        local opt_val_d = opt_blk.value_button.dimen
+        local opt_rst_d = opt_blk.reset_button.dimen
+        assert.is_true(opt_blk:onTapSelect(nil, { pos = { x = opt_val_d.x + 4, y = opt_val_d.y + 4 } }))
+        assert.is_true(opt_blk:onTap({ pos = { x = opt_rst_d.x + 4, y = opt_rst_d.y + 4 } }))
+        assert.are.equal(1, opt_chosen)
+        assert.are.equal(1, opt_reset)
+
+        -- 3. SettingToggleBlock: toggle tap + reset tap via (args, ges)
+        local tog_vals, tog_reset = {}, 0
+        local tog_blk = ReaderChrome.SettingToggleBlock:new{
+            title = "AutoCrop",
+            value = false,
+            show_reset = true,
+            width = 500,
+            on_toggle = function(v) tog_vals[#tog_vals + 1] = v end,
+            on_reset = function() tog_reset = tog_reset + 1 end,
+        }
+        assert.is_table(tog_blk._ordered_touch_zones)
+        tog_blk:paintTo(bb, ox, oy + 160)
+        local td = tog_blk.toggle.dimen
+        local trd = tog_blk.reset_button.dimen
+        assert.is_true(tog_blk:onTapSelect(nil, { pos = { x = td.x + 4, y = td.y + 4 } }))
+        assert.is_true(tog_blk:onTapSelect(nil, { pos = { x = trd.x + 4, y = trd.y + 4 } }))
+        assert.are.same({ true }, tog_vals)
+        assert.are.equal(1, tog_reset)
+
+        -- 4. SettingStepperBlock: increment + decrement + reset via (args, ges)
+        local step_vals, step_reset = {}, 0
+        local step_blk = ReaderChrome.SettingStepperBlock:new{
+            title = "Black",
+            value = 10,
+            min = 0,
+            max = 95,
+            step = 2,
+            show_reset = true,
+            width = 500,
+            on_change = function(v) step_vals[#step_vals + 1] = v end,
+            on_reset = function() step_reset = step_reset + 1 end,
+        }
+        assert.is_table(step_blk._ordered_touch_zones)
+        step_blk:paintTo(bb, ox, oy + 240)
+        local inc_d = step_blk.stepper.inc_button.dimen
+        local dec_d = step_blk.stepper.dec_button.dimen
+        local srd = step_blk.reset_button.dimen
+        assert.is_true(step_blk:onTapSelect(nil, { pos = { x = inc_d.x + 4, y = inc_d.y + 4 } }))
+        assert.is_true(step_blk:onTap({ pos = { x = dec_d.x + 4, y = dec_d.y + 4 } }))
+        assert.is_true(step_blk:onTapSelect(nil, { pos = { x = srd.x + 4, y = srd.y + 4 } }))
+        assert.are.same({ 12, 10 }, step_vals)
+        assert.are.equal(1, step_reset)
+
+        -- 5. Chrome top/jump/action bars + MangaReader _ordered_touch_zones & dual-arg gesture dispatch
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({ reading_mode = "default_rtl" })
+        local src = makeMockPageSource({
+            b1 = {
+                book_id = "b1",
+                total_pages = 3,
+                pages = {
+                    { number = 1, width = 1000, height = 1400 },
+                    { number = 2, width = 1000, height = 1400 },
+                    { number = 3, width = 1000, height = 1400 },
+                },
+            },
+        })
+        local reader = StreamReader.new({
+            book = { id = "b1", title = "Vol 1" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1000, h = 1400, dpi = 300 },
+        })
+        assert.is_table(reader._ordered_touch_zones)
+        reader:open()
+        reader.chrome:showBars()
+        reader:paintTo(bb, 0, 0)
+
+        -- Dual-arg onTapSelect(nil, ges) on Chrome bottom jump bar "+1" advances page 1 -> 2
+        local j_btns = reader.chrome:getJumpBarButtons()
+        local plus_btn = nil
+        for i = 1, #j_btns do
+            if j_btns[i].id == "step_next" then
+                plus_btn = j_btns[i]
+                break
+            end
+        end
+        assert.is_not_nil(plus_btn)
+        assert.is_true(reader.chrome:onTapSelect(nil, { pos = { x = plus_btn.dimen.x + 4, y = plus_btn.dimen.y + 4 } }))
+        assert.are.equal(2, reader:getCurrentSlot().progress_page)
+
+        -- Dual-arg onHoldSelect(nil, ges) on Chrome action bar broadcasts ShowFlDialog
+        local act_btn = reader.chrome:getActionBarButtons()[1]
+        assert.is_true(reader.chrome:onHoldSelect(nil, { pos = { x = act_btn.dimen.x + 4, y = act_btn.dimen.y + 4 } }))
+        assert.are.equal(1, #ui.broadcasts)
+
+        reader:onCloseWidget()
+    end)
+
+    it("passes expected_client_ts and expected_page CAS options to Storage.removeProgressOutbox on async PATCH", function()
+        local tmp_dir = makeTempDir("ma_progress_cas")
+        local ok_test, err_test = pcall(function()
+            local s_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings" }
+            Storage.ensureZones(s_opts)
+
+            local ts_counter = 1000
+            local remove_calls = {}
+            local spy_storage = {}
+            function spy_storage.enqueueProgress(entry, opts)
+                ts_counter = ts_counter + 10
+                local merged_opts = {}
+                for k, v in pairs(opts or {}) do
+                    merged_opts[k] = v
+                end
+                merged_opts.now_fn = function()
+                    return ts_counter
+                end
+                return Storage.enqueueProgress(entry, merged_opts)
+            end
+            function spy_storage.removeProgressOutbox(book_id, opts)
+                remove_calls[#remove_calls + 1] = { book_id = book_id, opts = opts }
+                return Storage.removeProgressOutbox(book_id, opts)
+            end
+
+            -- Deferred API client: holds callbacks so page 2 resolves AFTER page 3 is flushed.
+            local pending_cbs = {}
+            local deferred_api = {}
+            function deferred_api:patchReadProgress(book_id, payload, cb)
+                pending_cbs[#pending_cbs + 1] = { book_id = book_id, payload = payload, cb = cb }
+            end
+
+            local ui = makeFakeUIManager()
+            local src = makeMockPageSource({
+                b1 = {
+                    book_id = "b1",
+                    total_pages = 5,
+                    pages = {
+                        { number = 1, width = 1000, height = 1400 },
+                        { number = 2, width = 1000, height = 1400 },
+                        { number = 3, width = 1000, height = 1400 },
+                        { number = 4, width = 1000, height = 1400 },
+                        { number = 5, width = 1000, height = 1400 },
+                    },
+                },
+            })
+            local reader = StreamReader.new({
+                book = { id = "b1", title = "Vol 1" },
+                page_source = src,
+                image_pipeline = makeMockImagePipeline(),
+                reader_settings = makeMockReaderSettings(),
+                storage = spy_storage,
+                storage_opts = s_opts,
+                api_client = deferred_api,
+                ui_manager = ui,
+                screen = { w = 1000, h = 1400, dpi = 300 },
+            })
+
+            reader:open()
+            reader:nextSlot() -- page 2
+            reader:flushProgressNow() -- enqueues ts=1010, page=2
+            reader:nextSlot() -- page 3
+            reader:flushProgressNow() -- enqueues ts=1020, page=3
+
+            assert.are.equal(2, #pending_cbs)
+            -- Resolve slow page 2 callback first, then page 3 callback
+            pending_cbs[1].cb(true)
+            pending_cbs[2].cb(true)
+
+            assert.are.equal(2, #remove_calls)
+            assert.are.equal("b1", remove_calls[1].book_id)
+            assert.are.equal(1010, remove_calls[1].opts.expected_client_ts)
+            assert.are.equal(2, remove_calls[1].opts.expected_page)
+            assert.are.equal(tmp_dir, remove_calls[1].opts.data_dir)
+
+            assert.are.equal(1020, remove_calls[2].opts.expected_client_ts)
+            assert.are.equal(3, remove_calls[2].opts.expected_page)
+
+            -- Must NEVER mutate reader.storage_opts in place
+            assert.is_nil(s_opts.expected_client_ts)
+            assert.is_nil(s_opts.expected_page)
+
+            reader:onCloseWidget()
+        end)
+        removeDirRecursive(tmp_dir)
+        assert.is_true(ok_test, tostring(err_test))
     end)
 end)

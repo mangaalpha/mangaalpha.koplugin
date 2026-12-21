@@ -65,10 +65,19 @@ local function resolveBaseClass()
         tbl.__index = tbl
         return setmetatable(tbl, { __index = self })
     end
+    function Base:_init()
+        self._ordered_touch_zones = self._ordered_touch_zones or {}
+        self._zones = self._zones or {}
+        self.ges_events = self.ges_events or {}
+        self.key_events = self.key_events or {}
+    end
     function Base:new(o)
         o = o or {}
         setmetatable(o, self)
         self.__index = self
+        if type(o._init) == "function" then
+            o:_init()
+        end
         if type(o.init) == "function" then
             o:init()
         end
@@ -814,10 +823,19 @@ EinkShell.SORT_OPTIONS = {
     { key = "bgmRank,asc", label = "Bangumi 排名" },
 }
 
+-- INVARIANT(§1.6): Custom :new MUST invoke InputContainer/FocusManager:_init()
+-- so _ordered_touch_zones and ges_events are initialized before any blank-area tap.
 function EinkShell:new(o)
     o = o or {}
     setmetatable(o, self)
     self.__index = self
+    if type(o._init) == "function" then
+        o:_init()
+    end
+    o._ordered_touch_zones = o._ordered_touch_zones or {}
+    o._zones = o._zones or {}
+    o.ges_events = o.ges_events or {}
+    o.key_events = o.key_events or {}
     if not o._initialized then
         o:init()
     end
@@ -975,6 +993,7 @@ function EinkShell:init()
     self.device_id = self:_resolveDeviceId()
     self._closed = false
     self._exited = false
+    self._cloud_settings_pulled = false
     self._request_gen = 0
     self._active_list_task_id = nil
     self._inflight_cover_tasks = {}
@@ -1157,6 +1176,64 @@ function EinkShell:_onAuthenticated(new_auth)
     self:_enterShelfMode()
 end
 
+function EinkShell:_maybePullCloudSettings(is_initial_enter)
+    if self._cloud_settings_pulled or self._closed or self.is_offline then
+        return false
+    end
+    if not self:_hasValidAuth() or not self.api_client then
+        return false
+    end
+    local ReaderSettings = self.reader_settings_class or H.safeRequire("reader/reader_settings")
+    if type(ReaderSettings) ~= "table" or type(ReaderSettings.new) ~= "function" then
+        return false
+    end
+    self._cloud_settings_pulled = true
+    local sync_in_progress = true
+    local ok = pcall(function()
+        local rs = ReaderSettings.new({
+            api_client = self.api_client,
+            storage = self._storage,
+            storage_opts = self.storage_opts,
+            device_id = self.device_id,
+            device = self:_getDevice(),
+            screen = self:_getScreen(),
+            ui_manager = self:_getUIManager(),
+        })
+        if type(rs) == "table" and type(rs.pullFromCloud) == "function" then
+            rs:pullFromCloud(function(pull_ok)
+                if not pull_ok or self._closed then
+                    return
+                end
+                local prev_density = self.grid_density
+                local prev_scale = self.text_scale
+                local prev_refresh = self.shelf_full_refresh_every
+                local prev_page_size = self.grid_layout and self.grid_layout.page_size or nil
+                self:_loadConfigAndPrefs()
+                if self.mode == "shelf" and (
+                    self.grid_density ~= prev_density
+                    or self.text_scale ~= prev_scale
+                    or self.shelf_full_refresh_every ~= prev_refresh
+                ) then
+                    self:_computeGridLayout()
+                    self:_freeAllCovers()
+                    self.grid = nil
+                    self.pager_bar = nil
+                    self:_rebuildShelfUI()
+                    if not (is_initial_enter and sync_in_progress)
+                        and prev_page_size ~= (self.grid_layout and self.grid_layout.page_size) then
+                        self.ui_page = 1
+                        self:loadCurrentTab()
+                    else
+                        self:_setDirty("ui")
+                    end
+                end
+            end)
+        end
+    end)
+    sync_in_progress = false
+    return ok
+end
+
 function EinkShell:_enterShelfMode()
     self.mode = "shelf"
     self.setup_view = nil
@@ -1168,6 +1245,7 @@ function EinkShell:_enterShelfMode()
         self:_loadOfflineShelf()
     else
         self:loadLibraries()
+        self:_maybePullCloudSettings(true)
         self:loadCurrentTab()
     end
 end
@@ -1207,16 +1285,28 @@ function EinkShell:_consumeRefreshMode(default_mode)
     return mode
 end
 
-function EinkShell:_computeGridLayout()
+function EinkShell:_computeGridLayout(explicit_chrome_h)
     local metrics = self._theme.getScreenMetrics(self:_getScreen())
     self.screen_metrics = metrics
-    local banner_h = self.is_offline and 44 or 0
+    local ts = self.text_scale
+    local dpi_scale = math.max(1.0, (tonumber(metrics.dpi) or 160) / 160)
+    local screen_w = metrics.width or metrics.w or 1072
+    local screen_h = metrics.height or metrics.h or 1448
+    local header_h = math.ceil(58 * dpi_scale * ts)
+    local pager_h = math.ceil(58 * dpi_scale * ts)
+    local tab_h = math.ceil(48 * dpi_scale * ts)
+    local banner_h = self.is_offline and math.ceil(48 * dpi_scale * ts) or 0
+    local chrome_h = tonumber(explicit_chrome_h) or (header_h + pager_h + tab_h + banner_h)
+    local content_h = math.max(160, screen_h - chrome_h)
     local layout = self._widgets.computeGridLayout(metrics, self.grid_density, {
-        header_h = 56,
-        pager_h = 48,
-        tab_h = 52,
+        content_w = screen_w,
+        content_h = content_h,
+        available_h = content_h,
+        header_h = header_h,
+        pager_h = pager_h,
+        tab_h = tab_h,
         banner_h = banner_h,
-        text_scale = self.text_scale,
+        text_scale = ts,
     })
     -- Ensure page_size is strictly cols * rows >= 1.
     local cols = math.max(1, tonumber(layout.cols) or 3)
@@ -1367,6 +1457,7 @@ function EinkShell:_buildTopBar(screen_w)
         left_widgets = left_widgets,
         left = left_widgets,
         right_widgets = right_widgets,
+        right_buttons = right_widgets,
         right = right_widgets,
         width = screen_w,
         text_scale = ts,
@@ -1481,9 +1572,37 @@ function EinkShell:_rebuildShelfUI()
 
     local header, top_focus = self:_buildTopBar(screen_w)
     local offline_banner = self:_buildOfflineBanner(screen_w)
-    local grid = self:_ensureGrid()
+    local status_widget = nil
+    if type(self.status_message) == "string" and self.status_message ~= "" then
+        status_widget = H.buildTextLine(self.status_message, self._theme.scaleFont(15, self.text_scale), screen_w - 24)
+    end
     local pager = self:_buildPagerBar(screen_w)
     local tab_bar, tab_focus = self:_buildTabBar(screen_w)
+
+    local function measureWidgetH(w)
+        if type(w) == "table" and type(w.getSize) == "function" then
+            local ok_s, sz = pcall(w.getSize, w)
+            if ok_s and type(sz) == "table" and type(sz.h) == "number" then
+                return math.max(0, math.floor(sz.h))
+            end
+        end
+        return 0
+    end
+    local actual_chrome_h = measureWidgetH(header)
+        + measureWidgetH(offline_banner)
+        + measureWidgetH(status_widget)
+        + measureWidgetH(pager)
+        + measureWidgetH(tab_bar)
+    local max_grid_h = math.max(120, screen_h - actual_chrome_h)
+    if actual_chrome_h > 0 and self.grid_layout and type(self.grid_layout.content_h) == "number"
+        and self.grid_layout.content_h > max_grid_h then
+        self:_computeGridLayout(actual_chrome_h)
+        if self.grid and type(self.grid.setItems) == "function" then
+            self.grid:setItems(self.items, self.grid_layout)
+        end
+    end
+
+    local grid = self:_ensureGrid()
 
     self._header_widget = header
     self._top_focus_row = top_focus
@@ -1494,8 +1613,8 @@ function EinkShell:_rebuildShelfUI()
     if offline_banner then
         stages[#stages + 1] = offline_banner
     end
-    if type(self.status_message) == "string" and self.status_message ~= "" then
-        stages[#stages + 1] = H.buildTextLine(self.status_message, self._theme.scaleFont(15, self.text_scale), screen_w - 24)
+    if status_widget then
+        stages[#stages + 1] = status_widget
     end
     stages[#stages + 1] = grid
     stages[#stages + 1] = pager
@@ -1743,6 +1862,7 @@ function EinkShell:reconnectAndRefresh(cb)
         self:_computeGridLayout()
         self:_rebuildShelfUI()
         self:loadLibraries()
+        self:_maybePullCloudSettings(true)
         self:loadCurrentTab()
         if type(cb) == "function" then
             cb(true)
@@ -1769,6 +1889,7 @@ function EinkShell:onNetworkConnected()
         self:_computeGridLayout()
         self:_rebuildShelfUI()
         self:loadLibraries()
+        self:_maybePullCloudSettings(true)
         self:loadCurrentTab()
     end
 end
@@ -2441,8 +2562,10 @@ end
 function EinkShell:openSearchDialog()
     return self._modal.showTextInputDialog({
         title = _("搜索书库"),
+        input = self.search_query,
         value = self.search_query,
         text = self.search_query,
+        input_hint = _("输入标题关键词（留空则清除搜索）"),
         hint = _("输入标题关键词（留空则清除搜索）"),
         on_confirm = function(val)
             self:applySearch(val)
@@ -2451,14 +2574,21 @@ function EinkShell:openSearchDialog()
 end
 
 function EinkShell:openJumpPageDialog()
+    local jumped = false
+    local function handleJump(target_page)
+        if jumped then
+            return
+        end
+        jumped = true
+        self:jumpToPage(target_page)
+    end
     return self._modal.showJumpPageDialog({
         title = _("跳转到指定页"),
         page = self.ui_page,
         current_page = self.ui_page,
         total_pages = self.total_pages,
-        on_jump = function(target_page)
-            self:jumpToPage(target_page)
-        end,
+        on_confirm = handleJump,
+        on_jump = handleJump,
     })
 end
 
@@ -2644,11 +2774,21 @@ function EinkShell:openSettings()
             widgets = self._raw_widgets,
             modal_sheet = self._raw_modal_sheet,
             ui_manager = self.ui_manager,
-            on_auth_changed = function(new_auth)
-                self:_handleSettingsAuthChanged(new_auth)
+            on_auth_changed = function(reason_or_auth, maybe_auth)
+                local auth_tbl = type(maybe_auth) == "table" and maybe_auth or reason_or_auth
+                self:_handleSettingsAuthChanged(auth_tbl)
             end,
             on_display_changed = function(prefs)
                 self:_handleSettingsDisplayChanged(prefs)
+            end,
+            on_prefs_changed = function(key, _val, prefs)
+                if key == "grid_density"
+                    or key == "text_scale"
+                    or key == "auto_full_refresh_pages"
+                    or key == "shelf_full_refresh_every"
+                then
+                    self:_handleSettingsDisplayChanged(prefs)
+                end
             end,
             on_cache_cleared = function()
                 self:_handleSettingsCacheCleared()
@@ -2746,6 +2886,24 @@ end
 -- Exit Routing & Widget Teardown
 -- ============================================================================
 
+-- INVARIANT(§1.1): Release all cover Blitbuffers and close shell when KOReader ReaderUI opens (e.g. EPUB handoff).
+function EinkShell:onShowingReader()
+    if self._closed then
+        return true
+    end
+    self._closed = true
+    self:cancelInFlightRequests()
+    self:_freeAllCovers()
+    if self.setup_view and type(self.setup_view.onCloseWidget) == "function" then
+        pcall(self.setup_view.onCloseWidget, self.setup_view)
+    end
+    local ui_mgr = self:_getUIManager()
+    if ui_mgr and type(ui_mgr.close) == "function" then
+        ui_mgr:close(self)
+    end
+    return true
+end
+
 function EinkShell:exitBookshelf(exit_opts)
     if self._exited then
         return self._last_exit_action or "return_fm"
@@ -2770,8 +2928,23 @@ function EinkShell:exitBookshelf(exit_opts)
     end
     self._last_exit_action = action
 
-    if action == "quit_host" and ui_mgr and type(ui_mgr.quit) == "function" then
-        ui_mgr:quit(0)
+    if action == "quit_host" then
+        local fm_inst = self.file_manager_instance
+        if fm_inst == nil then
+            local fm_mod = package.loaded["apps/filemanager/filemanager"]
+                or H.safeRequire("apps/filemanager/filemanager")
+            if type(fm_mod) == "table" and type(fm_mod.instance) == "table" then
+                fm_inst = fm_mod.instance
+            end
+        end
+        if type(fm_inst) == "table" and type(fm_inst.onClose) == "function" then
+            pcall(fm_inst.onClose, fm_inst)
+        elseif type(G_reader_settings) == "table" and type(G_reader_settings.flush) == "function" then
+            pcall(G_reader_settings.flush, G_reader_settings)
+        end
+        if ui_mgr and type(ui_mgr.quit) == "function" then
+            ui_mgr:quit(0)
+        end
     end
     return action
 end

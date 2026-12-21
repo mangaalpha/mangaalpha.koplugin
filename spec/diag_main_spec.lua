@@ -200,6 +200,63 @@ describe("DiagLogger", function()
             assert.is_truthy(redacted:find("/home/test/.local/share/app", 1, true))
             assert.is_truthy(redacted:find("reader.local.lua", 1, true))
         end)
+
+        it("redacts private IPv6 (fc00::/7, fd00::/8, fe80::/10) while keeping public IPv6 and MAC addresses", function()
+            local diag = DiagLogger.new()
+            local raw = table.concat({
+                "ula1=http://[fc00::1]:8443/api ula2=http://[fd12:3456:789a::1]:8080/x",
+                "ll1=http://[fe80::1%25eth0]:9000/h bare_fc=fc01:ab::1 bare_fd=FD00::42",
+                "bare_ll=fe80::1ff:fe23:4567:890a%wlan0 boundary_hi=febf::1",
+                "embedded=fd00::192.168.1.100 punct=fd00::99: timeout",
+                "keep public 2001:db8::1 [2606:4700::1111]:443 2001:fd00::1 fec0::1 fe7f::1 fb00::1 ::1 mac=fd:12:34:56:78:9a",
+            }, "\n")
+
+            local redacted = diag:redact(raw)
+            for _idx, leaked in ipairs({
+                "fc00::1", "fd12:3456:789a::1", "fe80::1%25eth0", "fc01:ab::1",
+                "FD00::42", "fe80::1ff:fe23:4567:890a", "febf::1", "fd00::192.168.1.100", "fd00::99",
+            }) do
+                assert.is_nil(redacted:find(leaked, 1, true), "private IPv6 leaked: " .. leaked)
+            end
+
+            assert.is_truthy(redacted:find("ula1=http://[REDACTED_HOST]/api", 1, true))
+            assert.is_truthy(redacted:find("ula2=http://[REDACTED_HOST]/x", 1, true))
+            assert.is_truthy(redacted:find("ll1=http://[REDACTED_HOST]/h", 1, true))
+            assert.is_truthy(redacted:find("punct=[REDACTED_HOST]: timeout", 1, true))
+            assert.is_truthy(redacted:find("2001:db8::1", 1, true))
+            assert.is_truthy(redacted:find("[2606:4700::1111]:443", 1, true))
+            assert.is_truthy(redacted:find("2001:fd00::1", 1, true))
+            assert.is_truthy(redacted:find("fec0::1", 1, true))
+            assert.is_truthy(redacted:find("fe7f::1", 1, true))
+            assert.is_truthy(redacted:find("fb00::1", 1, true))
+            assert.is_truthy(redacted:find("::1", 1, true))
+            assert.is_truthy(redacted:find("mac=fd:12:34:56:78:9a", 1, true))
+            assert.are.equal(redacted, diag:redact(redacted))
+        end)
+
+        it("caches secrets_provider results and reloads only after invalidateSecretsCache()", function()
+            local provider_calls = 0
+            local current_key = "secret-alpha-01"
+            local diag = DiagLogger.new({
+                secrets_provider = function()
+                    provider_calls = provider_calls + 1
+                    return { api_key = current_key }
+                end,
+            })
+
+            assert.are.equal("token [REDACTED]", diag:redact("token secret-alpha-01"))
+            assert.are.equal("again [REDACTED]", diag:redact("again secret-alpha-01"))
+            assert.are.equal(1, provider_calls)
+
+            current_key = "secret-beta-02"
+            -- Still cached until explicitly invalidated.
+            assert.are.equal("still secret-beta-02", diag:redact("still secret-beta-02"))
+            assert.are.equal(1, provider_calls)
+
+            diag:invalidateSecretsCache()
+            assert.are.equal("now [REDACTED]", diag:redact("now secret-beta-02"))
+            assert.are.equal(2, provider_calls)
+        end)
     end)
 
     describe("hardware snapshot collection (INVARIANT §1.6)", function()
@@ -601,6 +658,8 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
             shown_widgets = {},
             usb_scans = {},
             http_close_all_count = 0,
+            api_client_close_count = 0,
+            bridge_on_exit_count = 0,
             outbox_flushes = 0,
             api_network_notified = 0,
             network_connected = false,
@@ -722,6 +781,9 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
                                 cb(true)
                             end
                         end,
+                        close = function()
+                            env.api_client_close_count = env.api_client_close_count + 1
+                        end,
                     }
                 end,
             }
@@ -743,23 +805,44 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
         if overrides.native_epub_bridge ~= false then
             package.preload["reader/native_epub_bridge"] = function()
                 return overrides.native_epub_bridge or {
+                    onReadSettings = function(_self, plugin, ds)
+                        env.epub_events[#env.epub_events + 1] = { "onReadSettings", plugin, ds }
+                        return true
+                    end,
                     onDocSettingsLoad = function(_self, plugin, ds)
                         env.epub_events[#env.epub_events + 1] = { "onDocSettingsLoad", plugin, ds }
+                        return true
                     end,
                     onReaderReady = function(_self, plugin, ds)
                         env.epub_events[#env.epub_events + 1] = { "onReaderReady", plugin, ds }
+                        return true
                     end,
                     onPageUpdate = function(_self, plugin, page)
                         env.epub_events[#env.epub_events + 1] = { "onPageUpdate", plugin, page }
+                        return true
                     end,
                     onPosUpdate = function(_self, plugin, pos, page)
                         env.epub_events[#env.epub_events + 1] = { "onPosUpdate", plugin, pos, page }
+                        return true
+                    end,
+                    onEndOfBook = function(_self, plugin)
+                        env.epub_events[#env.epub_events + 1] = { "onEndOfBook", plugin }
+                        return true
                     end,
                     onCloseDocument = function(_self, plugin)
                         env.epub_events[#env.epub_events + 1] = { "onCloseDocument", plugin }
+                        return true
                     end,
                     onSuspend = function(_self, plugin)
                         env.epub_events[#env.epub_events + 1] = { "onSuspend", plugin }
+                        return true
+                    end,
+                    onResume = function(_self, plugin)
+                        env.epub_events[#env.epub_events + 1] = { "onResume", plugin }
+                        return true
+                    end,
+                    onExit = function()
+                        env.bridge_on_exit_count = env.bridge_on_exit_count + 1
                     end,
                 }
             end
@@ -959,7 +1042,7 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
         assert.is_false(env.run_when_online_called)
     end)
 
-    it("handles onResume, onNetworkConnected, onCloseWidget, and onExit -> HttpWorker.closeAll()", function()
+    it("handles onResume, onNetworkConnected, onCloseWidget (own client only), and onExit -> HttpWorker.closeAll()", function()
         installMocks()
         local MangaAlpha = require("main")
         local plugin = MangaAlpha:new{
@@ -967,15 +1050,15 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
             ui = {},
         }
 
-        -- Offline resume: re-scans USB auth, does NOT flush outbox.
+        -- Offline resume: re-scans USB auth, does NOT flush outbox, returns nil.
         env.network_connected = false
-        plugin:onResume()
+        assert.is_nil(plugin:onResume())
         assert.are.equal(2, #env.usb_scans)
         assert.are.equal(0, env.outbox_flushes)
 
         -- Online resume: re-scans USB auth AND flushes outbox silently.
         env.network_connected = true
-        plugin:onResume()
+        assert.is_nil(plugin:onResume())
         assert.are.equal(3, #env.usb_scans)
         assert.are.equal(1, env.outbox_flushes)
 
@@ -984,14 +1067,49 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
         assert.are.equal(1, env.api_network_notified)
         assert.are.equal(2, env.outbox_flushes)
 
-        -- onExit is aliased to onCloseWidget and both invoke HttpWorker.closeAll().
-        assert.are.equal(MangaAlpha.onCloseWidget, MangaAlpha.onExit)
+        -- onCloseWidget MUST close ONLY self._api_client and NEVER invoke global HttpWorker.closeAll().
+        assert.are_not.equal(MangaAlpha.onCloseWidget, MangaAlpha.onExit)
+        assert.is_not_nil(plugin._api_client)
         plugin:onCloseWidget()
+        assert.is_nil(plugin._api_client)
+        assert.are.equal(1, env.api_client_close_count)
+        assert.are.equal(0, env.http_close_all_count)
+
+        -- onExit cleans up own client, notifies EPUB bridge, and calls global HttpWorker.closeAll().
         plugin:onExit()
-        assert.are.equal(2, env.http_close_all_count)
+        assert.are.equal(1, env.bridge_on_exit_count)
+        assert.are.equal(1, env.http_close_all_count)
     end)
 
-    it("forwards all 6 ReaderUI EPUB lifecycle hooks only when self.ui.document is present", function()
+    it("invalidates DiagLogger secrets cache immediately after successful USB credential import", function()
+        local invalidate_calls = 0
+        installMocks({
+            usb_auth = {
+                scanAndImport = function()
+                    return {
+                        imported = true,
+                        auth = { server_url = "https://imported.example.com", api_key = "fk115_imported" },
+                    }
+                end,
+            },
+        })
+        local MangaAlpha = require("main")
+        local custom_diag = DiagLogger.new()
+        local orig_inv = custom_diag.invalidateSecretsCache
+        custom_diag.invalidateSecretsCache = function(self_d)
+            invalidate_calls = invalidate_calls + 1
+            return orig_inv(self_d)
+        end
+
+        MangaAlpha:new{
+            path = "/plugins/mangaalpha.koplugin",
+            diag = custom_diag,
+            ui = {},
+        }
+        assert.are.equal(1, invalidate_calls)
+    end)
+
+    it("forwards ReaderUI EPUB lifecycle hooks without swallowing observation events and passes through onEndOfBook", function()
         installMocks()
         local MangaAlpha = require("main")
 
@@ -1000,38 +1118,48 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
             path = "/plugins/mangaalpha.koplugin",
             ui = {},
         }
-        fm_plugin:onDocSettingsLoad({ doc = 1 })
-        fm_plugin:onReaderReady({ doc = 1 })
-        fm_plugin:onPageUpdate(5)
-        fm_plugin:onPosUpdate(0.42, 5)
-        fm_plugin:onCloseDocument()
-        fm_plugin:onSuspend()
+        assert.is_nil(fm_plugin:onReadSettings({ doc = 1 }))
+        assert.is_nil(fm_plugin:onDocSettingsLoad({ doc = 1 }))
+        assert.is_nil(fm_plugin:onReaderReady({ doc = 1 }))
+        assert.is_nil(fm_plugin:onPageUpdate(5))
+        assert.is_nil(fm_plugin:onPosUpdate(0.42, 5))
+        assert.is_nil(fm_plugin:onEndOfBook())
+        assert.is_nil(fm_plugin:onCloseDocument())
+        assert.is_nil(fm_plugin:onSuspend())
         assert.are.equal(0, #env.epub_events)
 
-        -- ReaderUI instance forwards all 6 hooks in order with arguments intact.
+        -- ReaderUI instance forwards all hooks: observation hooks MUST return nil even if bridge returns true;
+        -- ONLY onEndOfBook passes through true!
         local reader_plugin = MangaAlpha:new{
             path = "/plugins/mangaalpha.koplugin",
             ui = { document = { file = "/cache/online.epub" } },
         }
-        reader_plugin:onDocSettingsLoad({ id = "ds1" })
-        reader_plugin:onReaderReady({ id = "ds1" })
-        reader_plugin:onPageUpdate(12)
-        reader_plugin:onPosUpdate(0.75, 12)
-        reader_plugin:onCloseDocument()
-        reader_plugin:onSuspend()
+        assert.is_nil(reader_plugin:onReadSettings({ id = "rs1" }))
+        assert.is_nil(reader_plugin:onDocSettingsLoad({ id = "ds1" }))
+        assert.is_nil(reader_plugin:onReaderReady({ id = "ds1" }))
+        assert.is_nil(reader_plugin:onPageUpdate(12))
+        assert.is_nil(reader_plugin:onPosUpdate(0.75, 12))
+        assert.is_true(reader_plugin:onEndOfBook())
+        assert.is_nil(reader_plugin:onCloseDocument())
+        assert.is_nil(reader_plugin:onSuspend())
+        assert.is_nil(reader_plugin:onResume())
 
-        assert.are.equal(6, #env.epub_events)
-        assert.are.equal("onDocSettingsLoad", env.epub_events[1][1])
-        assert.are.equal(reader_plugin, env.epub_events[1][2])
-        assert.are.same({ id = "ds1" }, env.epub_events[1][3])
-        assert.are.equal("onReaderReady", env.epub_events[2][1])
-        assert.are.equal("onPageUpdate", env.epub_events[3][1])
-        assert.are.equal(12, env.epub_events[3][3])
-        assert.are.equal("onPosUpdate", env.epub_events[4][1])
-        assert.are.equal(0.75, env.epub_events[4][3])
-        assert.are.equal(12, env.epub_events[4][4])
-        assert.are.equal("onCloseDocument", env.epub_events[5][1])
-        assert.are.equal("onSuspend", env.epub_events[6][1])
+        assert.are.equal(9, #env.epub_events)
+        assert.are.equal("onReadSettings", env.epub_events[1][1])
+        assert.are.same({ id = "rs1" }, env.epub_events[1][3])
+        assert.are.equal("onDocSettingsLoad", env.epub_events[2][1])
+        assert.are.equal(reader_plugin, env.epub_events[2][2])
+        assert.are.same({ id = "ds1" }, env.epub_events[2][3])
+        assert.are.equal("onReaderReady", env.epub_events[3][1])
+        assert.are.equal("onPageUpdate", env.epub_events[4][1])
+        assert.are.equal(12, env.epub_events[4][3])
+        assert.are.equal("onPosUpdate", env.epub_events[5][1])
+        assert.are.equal(0.75, env.epub_events[5][3])
+        assert.are.equal(12, env.epub_events[5][4])
+        assert.are.equal("onEndOfBook", env.epub_events[6][1])
+        assert.are.equal("onCloseDocument", env.epub_events[7][1])
+        assert.are.equal("onSuspend", env.epub_events[8][1])
+        assert.are.equal("onResume", env.epub_events[9][1])
     end)
 
     it("survives UsbAuth errors during init via diag:xpcall without breaking startup", function()

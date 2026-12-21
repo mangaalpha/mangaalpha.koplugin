@@ -308,10 +308,15 @@ function MangaAlpha:_scanUsbAuth(tag)
     local ok, res = diag:xpcall(tag or "usb_auth.scan", function()
         return usb_auth.scanAndImport(scan_opts)
     end)
-    if ok and type(res) == "table" and res.imported and type(res.auth) == "table" then
-        local client = self.api_client or self._api_client
-        if client and type(client.applyAuthConfig) == "function" then
-            pcall(client.applyAuthConfig, client, res.auth)
+    if ok and type(res) == "table" and res.imported then
+        if type(diag.invalidateSecretsCache) == "function" then
+            diag:invalidateSecretsCache()
+        end
+        if type(res.auth) == "table" then
+            local client = self.api_client or self._api_client
+            if client and type(client.applyAuthConfig) == "function" then
+                pcall(client.applyAuthConfig, client, res.auth)
+            end
         end
     end
     return ok, res
@@ -521,7 +526,7 @@ function MangaAlpha:openBookshelf(launch_opts)
     return nil
 end
 
-function MangaAlpha:onResume()
+function MangaAlpha:onResume(...)
     -- Re-scan USB/MTP pairing file after device wake-up / MTP disconnect.
     self:_scanUsbAuth("usb_auth.resume")
 
@@ -536,6 +541,9 @@ function MangaAlpha:onResume()
     if is_connected then
         self:_flushProgressOutbox("resume")
     end
+
+    self:_forwardEpubEvent("onResume", ...)
+    return nil
 end
 
 function MangaAlpha:onNetworkConnected()
@@ -559,8 +567,30 @@ function MangaAlpha:onNetworkConnected()
     self:_flushProgressOutbox("network_connected")
 end
 
--- INVARIANT(§1.2): Reclaim all subprocess workers and paired preventStandby refcounts on widget close & app exit.
+-- Close ONLY the ApiClient instance created by this plugin instance.
+-- NEVER call global HttpWorker.closeAll() here: tearing down FileManager on ReaderUI launch
+-- would otherwise kill active pools owned by an ongoing online EPUB session.
 function MangaAlpha:onCloseWidget()
+    local client = self._api_client
+    self._api_client = nil
+    if client and type(client.close) == "function" then
+        local diag = self:_getDiag()
+        diag:xpcall("api_client.close", function()
+            client:close()
+        end)
+    end
+end
+
+-- INVARIANT(§1.2): Reclaim all subprocess workers and paired preventStandby refcounts on app exit.
+function MangaAlpha:onExit()
+    self:onCloseWidget()
+    local bridge = self:_getNativeEpubBridge()
+    if bridge and type(bridge.onExit) == "function" then
+        local diag = self:_getDiag()
+        diag:xpcall("epub_bridge.on_exit", function()
+            bridge:onExit()
+        end)
+    end
     local http_worker = self:_getHttpWorker()
     if http_worker and type(http_worker.closeAll) == "function" then
         local diag = self:_getDiag()
@@ -570,10 +600,10 @@ function MangaAlpha:onCloseWidget()
     end
 end
 
-MangaAlpha.onExit = MangaAlpha.onCloseWidget
-
 -- Forwards ReaderUI document lifecycle events to reader/native_epub_bridge (Wave K-3):
 --   bridge:<event_name>(plugin, ...)
+-- Observation hooks MUST always return nil so downstream KOReader modules/plugins (e.g. statistics)
+-- continue receiving events; ONLY onEndOfBook returns result (true when chaining next volume).
 function MangaAlpha:_forwardEpubEvent(event_name, ...)
     if not (self.ui and self.ui.document) then
         return nil
@@ -592,10 +622,14 @@ function MangaAlpha:_forwardEpubEvent(event_name, ...)
     local ok, result = diag:xpcall("epub_bridge." .. event_name, function()
         return handler(bridge, self, unpack_fn(args, 1, argc))
     end)
-    if ok then
+    if event_name == "onEndOfBook" and ok then
         return result
     end
     return nil
+end
+
+function MangaAlpha:onReadSettings(...)
+    return self:_forwardEpubEvent("onReadSettings", ...)
 end
 
 function MangaAlpha:onDocSettingsLoad(...)
@@ -612,6 +646,10 @@ end
 
 function MangaAlpha:onPosUpdate(...)
     return self:_forwardEpubEvent("onPosUpdate", ...)
+end
+
+function MangaAlpha:onEndOfBook(...)
+    return self:_forwardEpubEvent("onEndOfBook", ...)
 end
 
 function MangaAlpha:onCloseDocument(...)

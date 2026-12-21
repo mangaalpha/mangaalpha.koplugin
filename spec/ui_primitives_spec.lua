@@ -927,3 +927,244 @@ describe("ui.modal_sheet paginateBlocks, MonoDialog, factories, and MonoBottomSh
         assert.is_true(closed)
     end)
 end)
+
+describe("KOReader two-arg InputContainer:onGesture(nil, ev) dispatch regressions", function()
+    -- Mirrors KOReader InputContainer:onGesture -> self:handleEvent(Event:new(eventname, gsseq.args, ev))
+    local function dispatchKoGesture(widget, eventname, pos)
+        local ev = {
+            ges = eventname == "HoldSelect" and "hold" or "tap",
+            pos = { x = pos.x, y = pos.y, w = 0, h = 0 },
+        }
+        return widget:handleEvent({
+            handler = "on" .. eventname,
+            args = { [1] = nil, [2] = ev, n = 2 },
+        })
+    end
+
+    local function centerOf(dimen)
+        return {
+            x = dimen.x + math.floor(dimen.w / 2),
+            y = dimen.y + math.floor(dimen.h / 2),
+        }
+    end
+
+    it("extracts gesture from both KOReader (nil, ev) and single-arg (ev) invocations", function()
+        local ev = { pos = { x = 12, y = 34 } }
+        assert.are.equal(ev, Theme.extractGesture(nil, ev))
+        assert.are.equal(ev, Theme.extractGesture("ignored_arg", ev))
+        assert.are.equal(ev, Theme.extractGesture(ev))
+        assert.is_nil(Theme.extractGesture(nil, nil))
+    end)
+
+    it("renders and routes (nil, ev) taps/holds on MonoHeader for both left_widgets/right_widgets and left_button/right_buttons", function()
+        local hits = {}
+        local l1 = Theme.MonoChip:new{ text = "最近添加", callback = function() hits[#hits + 1] = "l1" end }
+        local l2 = Theme.MonoChip:new{ text = "继续阅读", callback = function() hits[#hits + 1] = "l2" end }
+        local r1 = Theme.MonoButton:new{
+            text = "搜索",
+            callback = function() hits[#hits + 1] = "r1" end,
+            hold_callback = function() hits[#hits + 1] = "r1_hold" end,
+        }
+        local r2 = Theme.MonoButton:new{ text = "设置", callback = function() hits[#hits + 1] = "r2" end }
+        local r3 = Theme.MonoButton:new{ text = "退出", callback = function() hits[#hits + 1] = "r3" end }
+
+        -- Style A: left_widgets / right_widgets (EinkShell / SetupLoginView contract)
+        local hdr_a = Theme.MonoHeader:new{
+            title = "",
+            left_widgets = { l1, l2 },
+            right_widgets = { r1, r2, r3 },
+            width = 600,
+        }
+        local bb = makeMockBlitbuffer(600, 800)
+        hdr_a:paintTo(bb, 10, 20)
+        assert.are.equal(10, hdr_a.dimen.x)
+        assert.are.equal(20, hdr_a.dimen.y)
+        -- All 5 buttons painted within header bounds with zero overlap
+        local all_btns = { l1, l2, r1, r2, r3 }
+        for i = 1, #all_btns do
+            local d = all_btns[i].dimen
+            assert.is_true(d.x >= 10 and (d.x + d.w) <= 610)
+            assert.is_true(d.y >= 20 and (d.y + d.h) <= (20 + hdr_a.dimen.h))
+            for j = i + 1, #all_btns do
+                local d2 = all_btns[j].dimen
+                local ov_x = d.x < (d2.x + d2.w) and (d.x + d.w) > d2.x
+                assert.is_false(ov_x, "header buttons must not overlap horizontally")
+            end
+        end
+
+        assert.is_true(dispatchKoGesture(hdr_a, "TapSelect", centerOf(l1.dimen)))
+        assert.is_true(dispatchKoGesture(hdr_a, "TapSelect", centerOf(l2.dimen)))
+        assert.is_true(dispatchKoGesture(hdr_a, "TapSelect", centerOf(r1.dimen)))
+        assert.is_true(dispatchKoGesture(hdr_a, "HoldSelect", centerOf(r1.dimen)))
+        assert.is_true(dispatchKoGesture(hdr_a, "TapSelect", centerOf(r2.dimen)))
+        assert.is_true(dispatchKoGesture(hdr_a, "TapSelect", centerOf(r3.dimen)))
+        assert.are.same({ "l1", "l2", "r1", "r1_hold", "r2", "r3" }, hits)
+
+        -- Style B: left_button / right_buttons (SettingsView / ReaderChrome contract)
+        local back_hits = 0
+        local right_hits = 0
+        local back_btn = Theme.MonoButton:new{ text = "← 返回", callback = function() back_hits = back_hits + 1 end }
+        local aux_btn = Theme.MonoButton:new{ text = "更多", callback = function() right_hits = right_hits + 1 end }
+        local hdr_b = Theme.MonoHeader:new{
+            title = "设置",
+            left_button = back_btn,
+            right_buttons = { aux_btn },
+            width = 600,
+        }
+        hdr_b:paintTo(bb, 0, 0)
+        assert.is_true(dispatchKoGesture(hdr_b, "TapSelect", centerOf(back_btn.dimen)))
+        assert.is_true(dispatchKoGesture(hdr_b, "TapSelect", centerOf(aux_btn.dimen)))
+        assert.are.equal(1, back_hits)
+        assert.are.equal(1, right_hits)
+        assert.are.same({ { back_btn, aux_btn } }, hdr_b:getFocusLayout())
+    end)
+
+    it("dispatches (nil, ev) gestures on StaticGrid, EinkPagerBar, MonoStepper, MonoToggleRow, MonoDialog, and MonoBottomSheet", function()
+        local sched = makeFakeScheduler(0)
+        local bb = makeMockBlitbuffer(600, 800)
+
+        -- 1. StaticGrid tap & hold at non-zero screen offset
+        local tapped_id, held_id = nil, nil
+        local layout = Widgets.computeGridLayout(Theme.getScreenMetrics({ w = 600, h = 800, dpi = 167 }), "standard", {
+            content_w = 600,
+            content_h = 620,
+        })
+        local grid = Widgets.StaticGrid:new{
+            items = {
+                { id = "s-1", type = "series", title = "一", books_count = 3 },
+                { id = "s-2", type = "series", title = "二", books_count = 5 },
+            },
+            layout = layout,
+            ui_manager = sched.ui,
+            clock = sched.clock,
+            on_select = function(item) tapped_id = item.id end,
+            on_hold = function(item) held_id = item.id end,
+        }
+        grid:paintTo(bb, 0, 70)
+        assert.is_true(dispatchKoGesture(grid, "TapSelect", centerOf(grid.cards[2].dimen)))
+        assert.are.equal("s-2", tapped_id)
+        assert.is_true(dispatchKoGesture(grid, "HoldSelect", centerOf(grid.cards[1].dimen)))
+        assert.are.equal("s-1", held_id)
+
+        -- 2. EinkPagerBar prev / page / next via (nil, ev)
+        local pager_events = {}
+        local pager = Widgets.EinkPagerBar:new{
+            page = 2,
+            total_pages = 5,
+            width = 600,
+            on_prev = function(p) pager_events[#pager_events + 1] = "prev:" .. p end,
+            on_next = function(p) pager_events[#pager_events + 1] = "next:" .. p end,
+            on_jump = function(p, tp) pager_events[#pager_events + 1] = "jump:" .. p .. "/" .. tp end,
+        }
+        pager:paintTo(bb, 0, 700)
+        assert.is_true(dispatchKoGesture(pager, "TapSelect", centerOf(pager.prev_button.dimen)))
+        assert.is_true(dispatchKoGesture(pager, "TapSelect", centerOf(pager.page_button.dimen)))
+        assert.is_true(dispatchKoGesture(pager, "TapSelect", centerOf(pager.next_button.dimen)))
+        assert.are.same({ "prev:1", "jump:2/5", "next:3" }, pager_events)
+
+        -- 3. MonoStepper inc / dec & MonoToggleRow aliases via (nil, ev)
+        local step_val = 5
+        local stepper = Theme.MonoStepper:new{
+            title = "间隔",
+            value = 5,
+            min = 0,
+            max = 10,
+            step = 1,
+            width = 500,
+            on_change = function(v) step_val = v end,
+        }
+        stepper:paintTo(bb, 20, 120)
+        assert.is_true(dispatchKoGesture(stepper, "TapSelect", centerOf(stepper.inc_button.dimen)))
+        assert.are.equal(6, step_val)
+        assert.is_true(dispatchKoGesture(stepper, "TapSelect", centerOf(stepper.dec_button.dimen)))
+        assert.are.equal(5, step_val)
+
+        local toggle_val = false
+        local toggle = Theme.MonoToggleRow:new{
+            label = "允许自签证书",
+            checked = false,
+            width = 500,
+            on_toggle = function(v) toggle_val = v end,
+        }
+        assert.are.equal("允许自签证书", toggle.title)
+        toggle:paintTo(bb, 20, 200)
+        assert.is_true(dispatchKoGesture(toggle, "TapSelect", centerOf(toggle.dimen)))
+        assert.is_true(toggle_val)
+
+        -- 4. MonoDialog (confirm cancel button + JumpPageBody keypad + outside tap close)
+        local confirm_cancelled = false
+        local confirm_closed = false
+        local confirm_dlg = ModalSheet.showConfirm({
+            title = "测试确认",
+            message = "请点击取消",
+            ui_manager = sched.ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+            on_cancel = function() confirm_cancelled = true end,
+            on_close = function() confirm_closed = true end,
+        })
+        confirm_dlg:paintTo(bb, 0, 0)
+        assert.is_true(dispatchKoGesture(confirm_dlg, "TapSelect", centerOf(confirm_dlg.cancel_button.dimen)))
+        assert.is_true(confirm_cancelled)
+        assert.is_true(confirm_closed)
+
+        local outside_closed = false
+        local outside_dlg = ModalSheet.showConfirm({
+            title = "点外部关闭",
+            message = "Aura ONE 无返回键",
+            ui_manager = sched.ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+            on_close = function() outside_closed = true end,
+        })
+        outside_dlg:paintTo(bb, 0, 0)
+        assert.is_true(dispatchKoGesture(outside_dlg, "TapSelect", { x = 2, y = 2 }))
+        assert.is_true(outside_closed)
+
+        local jumped_val = nil
+        local jump_dlg = ModalSheet.showJumpPageDialog({
+            current_page = 1,
+            total_pages = 30,
+            ui_manager = sched.ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+            on_jump = function(p) jumped_val = p end,
+        })
+        jump_dlg:paintTo(bb, 0, 0)
+        local plus10_btn = jump_dlg.content_widget.rows[1][4]
+        assert.is_true(dispatchKoGesture(jump_dlg, "TapSelect", centerOf(plus10_btn.dimen)))
+        assert.are.equal("11", jump_dlg:getInputText())
+        assert.is_true(dispatchKoGesture(jump_dlg, "TapSelect", centerOf(jump_dlg.confirm_button.dimen)))
+        assert.are.equal(11, jumped_val)
+
+        -- 5. MonoBottomSheet pinned header + stepper + close button via (nil, ev)
+        local tab_hit = false
+        local tab_chip = Theme.MonoChip:new{ text = "显示", callback = function() tab_hit = true end }
+        local pinned_hdr = Theme.MonoHeader:new{ title = "设置", right_widgets = { tab_chip }, width = 572 }
+        local sheet_step_val = 2
+        local sheet_stp = Theme.MonoStepper:new{
+            title = "全刷",
+            value = 2,
+            min = 1,
+            max = 10,
+            step = 1,
+            width = 572,
+            on_change = function(v) sheet_step_val = v end,
+        }
+        local sheet_closed = false
+        local sheet = ModalSheet.MonoBottomSheet:new{
+            title = "抽屉",
+            pinned_blocks = { pinned_hdr },
+            blocks = { sheet_stp },
+            width = 600,
+            max_height = 420,
+            ui_manager = sched.ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+            on_close = function() sheet_closed = true end,
+        }
+        sheet:paintTo(bb, 0, 0)
+        assert.is_true(dispatchKoGesture(sheet, "TapSelect", centerOf(tab_chip.dimen)))
+        assert.is_true(tab_hit)
+        assert.is_true(dispatchKoGesture(sheet, "TapSelect", centerOf(sheet_stp.inc_button.dimen)))
+        assert.are.equal(3, sheet_step_val)
+        assert.is_true(dispatchKoGesture(sheet, "TapSelect", centerOf(sheet.close_button.dimen)))
+        assert.is_true(sheet_closed)
+    end)
+end)

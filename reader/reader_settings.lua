@@ -482,7 +482,92 @@ function ReaderSettings.new(opts)
             series = {},
         },
         _deleted_series = {},
+        _rev_counter = 0,
+        _dirty_rev = {
+            global = 0,
+            device = 0,
+            series = {},
+            deleted_series = {},
+        },
     }, ReaderSettings)
+end
+
+function ReaderSettings:_nextRev()
+    self._rev_counter = self._rev_counter + 1
+    return self._rev_counter
+end
+
+--- Reload latest disk config before saving so externally updated cfg.auth (e.g. USB import)
+--- and sibling cfg.devices[other_id] nodes are preserved intact.
+function ReaderSettings:_saveMergedConfig(merge_opts)
+    if type(self.storage.saveConfig) ~= "function" then
+        return true, nil
+    end
+    merge_opts = type(merge_opts) == "table" and merge_opts or {}
+
+    local disk_cfg = nil
+    local load_failed = false
+    if type(self.storage.loadConfig) == "function" then
+        local ok_load, loaded, load_err = pcall(self.storage.loadConfig, self.storage_opts)
+        if ok_load and type(loaded) == "table" and load_err == nil then
+            disk_cfg = loaded
+        else
+            load_failed = true
+        end
+    end
+
+    local merged
+    if disk_cfg then
+        merged = deepCopy(disk_cfg)
+    else
+        -- On disk read error, preserve in-memory cfg (including auth) rather than zeroing it.
+        merged = deepCopy(self.cfg)
+    end
+
+    merged.auth = type(merged.auth) == "table" and merged.auth
+        or (type(self.cfg.auth) == "table" and deepCopy(self.cfg.auth))
+        or { server_url = "", api_key = "", insecure_tls = false }
+    merged.global = type(merged.global) == "table" and merged.global or {}
+    merged.devices = type(merged.devices) == "table" and merged.devices or {}
+    merged.series = type(merged.series) == "table" and merged.series or {}
+
+    if merge_opts.save_global == true then
+        merged.global = deepCopy(type(self.cfg.global) == "table" and self.cfg.global or {})
+    end
+
+    if merge_opts.save_device == true or merged.devices[self.device_id] == nil then
+        local own_node = self:_ensureOwnDeviceNode()
+        merged.devices[self.device_id] = deepCopy(own_node)
+    end
+
+    if type(merge_opts.dirty_series) == "table" then
+        for sid in pairs(merge_opts.dirty_series) do
+            local s_tbl = type(self.cfg.series) == "table" and self.cfg.series[sid] or nil
+            if type(s_tbl) == "table" and next(s_tbl) ~= nil then
+                merged.series[sid] = deepCopy(s_tbl)
+            else
+                merged.series[sid] = nil
+            end
+        end
+    end
+
+    if type(merge_opts.deleted_series) == "table" then
+        for sid in pairs(merge_opts.deleted_series) do
+            merged.series[sid] = nil
+        end
+    end
+
+    local save_ok, save_err = self.storage.saveConfig(merged, self.storage_opts)
+    if save_ok and not load_failed then
+        self.cfg.auth = deepCopy(merged.auth)
+        self.cfg.devices = type(self.cfg.devices) == "table" and self.cfg.devices or {}
+        for other_id, other_node in pairs(merged.devices) do
+            if other_id ~= self.device_id then
+                self.cfg.devices[other_id] = deepCopy(other_node)
+            end
+        end
+    end
+    return save_ok, save_err
 end
 
 function ReaderSettings:_getUIManager()
@@ -649,6 +734,7 @@ function ReaderSettings:setSetting(scope, series_id, key, value)
             node.server_offload = deepCopy(value)
         end
         self._dirty.device = true
+        self._dirty_rev.device = self:_nextRev()
     elseif scope == "series" then
         local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
         if not sid then
@@ -661,17 +747,21 @@ function ReaderSettings:setSetting(scope, series_id, key, value)
         prev_val = self.cfg.series[sid][key]
         self.cfg.series[sid][key] = deepCopy(value)
         self._dirty.series[sid] = true
+        self._dirty_rev.series[sid] = self:_nextRev()
         self._deleted_series[sid] = nil
+        self._dirty_rev.deleted_series[sid] = nil
     elseif scope == "device" then
         local node = self:_ensureOwnDeviceNode()
         prev_val = node.device_prefs[key]
         node.device_prefs[key] = deepCopy(value)
         self._dirty.device = true
+        self._dirty_rev.device = self:_nextRev()
     else
         self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
         prev_val = self.cfg.global[key]
         self.cfg.global[key] = deepCopy(value)
         self._dirty.global = true
+        self._dirty_rev.global = self:_nextRev()
     end
 
     if VISUAL_KEYS[key] and not valuesEqual(prev_val, value) then
@@ -702,9 +792,12 @@ function ReaderSettings:clearSeriesKey(series_id, key)
     if isTableEmpty(series_tbl) then
         self.cfg.series[sid] = nil
         self._dirty.series[sid] = nil
+        self._dirty_rev.series[sid] = nil
         self._deleted_series[sid] = true
+        self._dirty_rev.deleted_series[sid] = self:_nextRev()
     else
         self._dirty.series[sid] = true
+        self._dirty_rev.series[sid] = self:_nextRev()
     end
 
     self:_scheduleDebouncedSync()
@@ -733,13 +826,15 @@ function ReaderSettings:resetSeriesOverrides(series_id, cb)
     end
 
     self._dirty.series[sid] = nil
-    self._deleted_series[sid] = nil
+    self._dirty_rev.series[sid] = nil
+    local del_rev = self:_nextRev()
+    self._deleted_series[sid] = true
+    self._dirty_rev.deleted_series[sid] = del_rev
 
-    -- Local-first atomic persistence before remote DELETE.
-    local save_ok, save_err = true, nil
-    if type(self.storage.saveConfig) == "function" then
-        save_ok, save_err = self.storage.saveConfig(self.cfg, self.storage_opts)
-    end
+    -- Local-first merged atomic persistence before remote DELETE (preserves disk auth & other devices).
+    local save_ok, save_err = self:_saveMergedConfig({
+        deleted_series = { [sid] = true },
+    })
     if not save_ok then
         if type(cb) == "function" then
             cb(false, save_err)
@@ -749,6 +844,9 @@ function ReaderSettings:resetSeriesOverrides(series_id, cb)
 
     if self.api_client and type(self.api_client.deleteClientSettings) == "function" then
         self.api_client:deleteClientSettings({ ApiClient.seriesKey(sid) }, function(ok, data, meta)
+            if ok == true and self._dirty_rev.deleted_series[sid] == del_rev then
+                self._deleted_series[sid] = nil
+            end
             if type(cb) == "function" then
                 cb(ok, data, meta)
             end
@@ -780,23 +878,21 @@ end
 function ReaderSettings:flushSyncNow(cb)
     self:_cancelSyncTimer()
 
-    -- Step 1: Local-first true atomic disk write (always runs before any network request).
-    local save_ok, save_err = true, nil
-    if type(self.storage.saveConfig) == "function" then
-        save_ok, save_err = self.storage.saveConfig(self.cfg, self.storage_opts)
-    end
-    if not save_ok then
-        if type(cb) == "function" then
-            cb(false, save_err)
-        end
-        return false, save_err
-    end
+    -- Snapshot pending dirty flags and their revisions BEFORE any save or network call.
+    -- NEVER clear self._dirty before the remote callback confirms ok == true.
+    local snap_global = self._dirty.global == true
+    local snap_global_rev = self._dirty_rev.global
+    local snap_device = self._dirty.device == true
+    local snap_device_rev = self._dirty_rev.device
+    local snap_patch_series = {}
+    local snap_delete_series = {}
+    local save_dirty_series = {}
+    local save_deleted_series = {}
 
-    -- Step 2: Build strict koreader.* PATCH / DELETE payloads (NEVER emit webui.* keys).
     local patch_map = {}
     local delete_keys = {}
 
-    if self._dirty.global then
+    if snap_global then
         local clean_global = {}
         if type(self.cfg.global) == "table" then
             for k, v in pairs(self.cfg.global) do
@@ -810,7 +906,7 @@ function ReaderSettings:flushSyncNow(cb)
         }
     end
 
-    if self._dirty.device then
+    if snap_device then
         local node = self:_ensureOwnDeviceNode()
         patch_map[ApiClient.deviceKey(self.device_id)] = {
             value = encodeSettingBlob(self.json, {
@@ -822,6 +918,7 @@ function ReaderSettings:flushSyncNow(cb)
     end
 
     for sid in pairs(self._dirty.series) do
+        local s_rev = self._dirty_rev.series[sid] or 0
         local s_tbl = type(self.cfg.series) == "table" and self.cfg.series[sid] or nil
         if type(s_tbl) == "table" and next(s_tbl) ~= nil then
             local clean_series = {}
@@ -833,27 +930,46 @@ function ReaderSettings:flushSyncNow(cb)
             patch_map[ApiClient.seriesKey(sid)] = {
                 value = encodeSettingBlob(self.json, clean_series),
             }
+            snap_patch_series[sid] = s_rev
+            save_dirty_series[sid] = true
         else
             delete_keys[#delete_keys + 1] = ApiClient.seriesKey(sid)
+            snap_delete_series[sid] = { series_rev = s_rev }
+            save_deleted_series[sid] = true
         end
     end
 
     for sid in pairs(self._deleted_series) do
         local key_name = ApiClient.seriesKey(sid)
+        save_deleted_series[sid] = true
         if patch_map[key_name] == nil then
-            delete_keys[#delete_keys + 1] = key_name
+            local d_rev = self._dirty_rev.deleted_series[sid] or 0
+            if snap_delete_series[sid] then
+                snap_delete_series[sid].deleted_rev = d_rev
+            else
+                delete_keys[#delete_keys + 1] = key_name
+                snap_delete_series[sid] = { deleted_rev = d_rev }
+            end
         end
     end
 
     table.sort(delete_keys)
 
-    self._dirty = {
-        global = false,
-        device = false,
-        series = {},
-    }
-    self._deleted_series = {}
+    -- Step 1: Local-first merged atomic disk write (preserves latest disk cfg.auth & other devices).
+    local save_ok, save_err = self:_saveMergedConfig({
+        save_global = snap_global,
+        save_device = snap_device,
+        dirty_series = save_dirty_series,
+        deleted_series = save_deleted_series,
+    })
+    if not save_ok then
+        if type(cb) == "function" then
+            cb(false, save_err)
+        end
+        return false, save_err
+    end
 
+    -- Step 2: Push strict koreader.* PATCH / DELETE payloads (NEVER emit webui.* keys).
     local has_patch = (next(patch_map) ~= nil)
     local has_delete = (#delete_keys > 0)
 
@@ -864,6 +980,31 @@ function ReaderSettings:flushSyncNow(cb)
         return true, nil
     end
 
+    local function clearPatchedDirty()
+        if snap_global and self._dirty_rev.global == snap_global_rev then
+            self._dirty.global = false
+        end
+        if snap_device and self._dirty_rev.device == snap_device_rev then
+            self._dirty.device = false
+        end
+        for sid, rev in pairs(snap_patch_series) do
+            if self._dirty_rev.series[sid] == rev then
+                self._dirty.series[sid] = nil
+            end
+        end
+    end
+
+    local function clearDeletedDirty()
+        for sid, revs in pairs(snap_delete_series) do
+            if revs.deleted_rev ~= nil and self._dirty_rev.deleted_series[sid] == revs.deleted_rev then
+                self._deleted_series[sid] = nil
+            end
+            if revs.series_rev ~= nil and self._dirty_rev.series[sid] == revs.series_rev then
+                self._dirty.series[sid] = nil
+            end
+        end
+    end
+
     local function runDelete(prev_ok, prev_data, prev_meta)
         if not has_delete or type(self.api_client.deleteClientSettings) ~= "function" then
             if type(cb) == "function" then
@@ -872,6 +1013,9 @@ function ReaderSettings:flushSyncNow(cb)
             return
         end
         self.api_client:deleteClientSettings(delete_keys, function(del_ok, del_data, del_meta)
+            if del_ok == true then
+                clearDeletedDirty()
+            end
             if type(cb) == "function" then
                 cb(prev_ok and del_ok, del_data, del_meta)
             end
@@ -880,6 +1024,9 @@ function ReaderSettings:flushSyncNow(cb)
 
     if has_patch and type(self.api_client.patchClientSettings) == "function" then
         self.api_client:patchClientSettings(patch_map, function(p_ok, p_data, p_meta)
+            if p_ok == true then
+                clearPatchedDirty()
+            end
             runDelete(p_ok, p_data, p_meta)
         end)
     else
@@ -911,6 +1058,9 @@ function ReaderSettings:pullFromCloud(cb)
 
         local visual_changed = false
         local any_changed = false
+        local changed_global = false
+        local changed_device = false
+        local changed_series = {}
 
         if type(data) == "table" then
             for cloud_key, raw_entry in pairs(data) do
@@ -926,6 +1076,7 @@ function ReaderSettings:pullFromCloud(cb)
                                     end
                                     self.cfg.global[k] = deepCopy(v)
                                     any_changed = true
+                                    changed_global = true
                                 end
                             end
                         end
@@ -941,11 +1092,13 @@ function ReaderSettings:pullFromCloud(cb)
                                     end
                                     node.device_prefs[k] = deepCopy(v)
                                     any_changed = true
+                                    changed_device = true
                                 end
                             end
                             if type(blob.server_offload) == "table" then
                                 node.server_offload = deepCopy(blob.server_offload)
                                 any_changed = true
+                                changed_device = true
                             end
                         end
                     else
@@ -964,6 +1117,7 @@ function ReaderSettings:pullFromCloud(cb)
                                         end
                                         self.cfg.series[sid][k] = deepCopy(v)
                                         any_changed = true
+                                        changed_series[sid] = true
                                     end
                                 end
                             end
@@ -978,8 +1132,12 @@ function ReaderSettings:pullFromCloud(cb)
             self.render_profile_gen = self.render_profile_gen + 1
         end
 
-        if any_changed and type(self.storage.saveConfig) == "function" then
-            self.storage.saveConfig(self.cfg, self.storage_opts)
+        if any_changed then
+            self:_saveMergedConfig({
+                save_global = changed_global,
+                save_device = changed_device,
+                dirty_series = changed_series,
+            })
         end
 
         if type(cb) == "function" then
@@ -999,9 +1157,14 @@ function ReaderSettings:close(opts)
     if has_dirty then
         if type(opts) == "table" and opts.flush == true then
             self:flushSyncNow()
-        elseif type(self.storage.saveConfig) == "function" then
-            -- Persist locally without blocking close on network calls.
-            self.storage.saveConfig(self.cfg, self.storage_opts)
+        else
+            -- Persist locally without blocking close on network calls, preserving disk auth & sibling devices.
+            self:_saveMergedConfig({
+                save_global = self._dirty.global == true,
+                save_device = self._dirty.device == true,
+                dirty_series = self._dirty.series,
+                deleted_series = self._deleted_series,
+            })
         end
     end
 end

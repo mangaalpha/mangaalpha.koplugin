@@ -49,9 +49,19 @@ if type(FocusManagerBase) ~= "table" or type(FocusManagerBase.extend) ~= "functi
         return subclass
     end
 
+    function FocusManagerBase:_init()
+        self._ordered_touch_zones = self._ordered_touch_zones or {}
+        self._zones = self._zones or {}
+        self.ges_events = self.ges_events or {}
+        self.key_events = self.key_events or {}
+    end
+
     function FocusManagerBase:new(o)
         o = type(o) == "table" and o or {}
         setmetatable(o, self)
+        if type(o._init) == "function" then
+            o:_init()
+        end
         if type(o.init) == "function" then
             o:init()
         end
@@ -1047,6 +1057,9 @@ function DetailView.getVersionBarMode(self_or_versions, maybe_versions)
 end
 
 function DetailView:init()
+    self._ordered_touch_zones = self._ordered_touch_zones or {}
+    self._zones = self._zones or {}
+    self.ges_events = self.ges_events or {}
     if type(FocusManagerBase.init) == "function" then
         FocusManagerBase.init(self)
     end
@@ -1311,9 +1324,10 @@ function DetailView:_loadCoversForCurrentBooks(gen)
 end
 
 function DetailView:_computeHeaderReservedHeight()
-    local base = math.floor(150 * self.text_scale)
+    local dpi_scale = math.max(1.0, ((self.metrics and tonumber(self.metrics.dpi)) or 160) / 160)
+    local base = math.ceil(165 * dpi_scale * self.text_scale)
     if self.version_bar_mode == "chips" or self.version_bar_mode == "modal" then
-        base = base + math.floor(54 * self.text_scale)
+        base = base + math.ceil(52 * dpi_scale * self.text_scale)
     end
     return base
 end
@@ -1411,11 +1425,16 @@ function DetailView:rebuild()
         end,
     }
 
+    local header_content_w = math.max(200, self.metrics.w - 32)
+    local cta_w = math.max(140, math.floor(header_content_w * 0.28))
+    local left_col_w = math.max(140, header_content_w - cta_w - 12)
+
     self._continue_button = self.theme.MonoButton:new{
         text = "继续阅读",
         inverted = true,
         primary = true,
         bold = true,
+        width = cta_w,
         bordersize = self.theme.BORDER_THICK,
         enabled = self.continue_book ~= nil,
         text_scale = self.text_scale,
@@ -1428,6 +1447,7 @@ function DetailView:rebuild()
     if self.synopsis_preview ~= "" then
         self._synopsis_button = self.theme.MonoButton:new{
             text = self.synopsis_preview,
+            width = left_col_w,
             bordersize = 0,
             align = "left",
             text_scale = self.text_scale,
@@ -1442,10 +1462,13 @@ function DetailView:rebuild()
 
     self:_buildVersionControls()
 
-    local footer_h = math.floor(64 * self.text_scale)
+    local dpi_scale = math.max(1.0, (tonumber(self.metrics.dpi) or 160) / 160)
+    local footer_h = math.ceil(64 * dpi_scale * self.text_scale)
     local header_h = self:_computeHeaderReservedHeight()
     local avail_h = math.max(160, self.metrics.h - header_h - footer_h)
     self.grid_layout = self.widgets.computeGridLayout(self.metrics, self.grid_density, {
+        content_w = self.metrics.w,
+        content_h = avail_h,
         avail_h = avail_h,
         header_h = header_h,
         footer_h = footer_h,
@@ -1553,17 +1576,26 @@ function DetailView:openSynopsisDialog()
             self.ui_manager:close(dlg)
         end
     end
+    local button_close_fn = function()
+        if dlg and type(dlg.close) == "function" then
+            dlg:close()
+        else
+            close_fn()
+        end
+    end
     dlg = self.modal_sheet.MonoDialog:new{
         title = self.series_title,
+        message = self.synopsis_full,
         text = self.synopsis_full,
         content = self.synopsis_full,
         width = math.floor(self.metrics.w * 0.86),
         text_scale = self.text_scale,
+        ui_manager = self.ui_manager,
         buttons = {
             {
                 {
                     text = "关闭",
-                    callback = close_fn,
+                    callback = button_close_fn,
                 },
             },
         },
@@ -1571,6 +1603,7 @@ function DetailView:openSynopsisDialog()
     }
     self._active_dialog = dlg
     if self.ui_manager and type(self.ui_manager.show) == "function" then
+        dlg._shown_on_ui = self.ui_manager
         self.ui_manager:show(dlg)
     end
     return dlg
@@ -1935,6 +1968,19 @@ function DetailView:onClose()
         elseif type(self.on_close) == "function" then
             self.on_close(self)
         end
+    end
+    return true
+end
+
+-- INVARIANT(§1.1): Release all cover Blitbuffers and close DetailView when ReaderUI opens.
+function DetailView:onShowingReader()
+    if self._active_dialog and self.ui_manager and type(self.ui_manager.close) == "function" then
+        pcall(self.ui_manager.close, self.ui_manager, self._active_dialog)
+        self._active_dialog = nil
+    end
+    self:onCloseWidget()
+    if self.ui_manager and type(self.ui_manager.close) == "function" then
+        pcall(self.ui_manager.close, self.ui_manager, self)
     end
     return true
 end

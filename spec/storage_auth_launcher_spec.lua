@@ -356,13 +356,21 @@ describe("storage.lua", function()
         assert(lfs.touch(c3, 3000, 3000))
         assert(lfs.touch(c4, 4000, 4000))
 
+        -- Touching c1 via Storage.touchCoverCache refreshes mtime (true LRU -> c2 & c3 evicted instead of c1).
+        local ok_t, err_t = Storage.touchCoverCache(c1, { now = 5000 })
+        assert.is_true(ok_t)
+        assert.is_nil(err_t)
+        local ok_miss, err_miss = Storage.touchCoverCache(zones.covers .. "/missing.img")
+        assert.is_false(ok_miss)
+        assert.are.equal("not_found", err_miss)
+
         local stats = Storage.pruneCoverCache({ data_dir = opts.data_dir, max_bytes = 2000 })
         assert.are.equal(2, stats.deleted)
         assert.are.equal(2000, stats.freed_bytes)
         assert.are.equal(2000, stats.remaining_bytes)
-        assert.is_nil(lfs.attributes(c1))
+        assert.is_not_nil(lfs.attributes(c1))
         assert.is_nil(lfs.attributes(c2))
-        assert.is_not_nil(lfs.attributes(c3))
+        assert.is_nil(lfs.attributes(c3))
         assert.is_not_nil(lfs.attributes(c4))
         assert.is_not_nil(lfs.attributes(tmp_inflight))
     end)
@@ -447,6 +455,57 @@ describe("storage.lua", function()
 
         -- Idempotent removal of already-deleted key
         assert.is_true(Storage.removeProgressOutbox("b1", opts))
+
+        -- EPUB completion without page MUST keep page = nil (NEVER 0!)
+        local ok_done, err_done, merged_done = Storage.enqueueProgress({
+            book_id = "epub_done",
+            completed = true,
+            client_ts = 1700000300,
+        }, opts)
+        assert.is_true(ok_done)
+        assert.is_nil(err_done)
+        assert.is_nil(merged_done.page)
+        assert.is_true(merged_done.completed)
+        local ob_done = Storage.loadProgressOutbox(opts)
+        assert.is_nil(ob_done["epub_done"].page)
+        assert.is_true(ob_done["epub_done"].completed)
+
+        -- CAS removeProgressOutbox protects newer client_ts and higher page from stale deletion.
+        assert.is_true(Storage.enqueueProgress({
+            book_id = "b_cas",
+            page = 20,
+            completed = false,
+            client_ts = 1700000500,
+        }, opts))
+        local ok_s1, reason_s1 = Storage.removeProgressOutbox("b_cas", {
+            data_dir = opts.data_dir,
+            ffi_util = false,
+            expected_client_ts = 1700000400,
+            expected_page = 20,
+        })
+        assert.is_true(ok_s1)
+        assert.are.equal("stale_skipped", reason_s1)
+        assert.is_not_nil(Storage.loadProgressOutbox(opts)["b_cas"])
+
+        local ok_s2, reason_s2 = Storage.removeProgressOutbox("b_cas", {
+            data_dir = opts.data_dir,
+            ffi_util = false,
+            expected_client_ts = 1700000500,
+            expected_page = 15,
+        })
+        assert.is_true(ok_s2)
+        assert.are.equal("stale_skipped", reason_s2)
+        assert.is_not_nil(Storage.loadProgressOutbox(opts)["b_cas"])
+
+        local ok_del, reason_del = Storage.removeProgressOutbox("b_cas", {
+            data_dir = opts.data_dir,
+            ffi_util = false,
+            expected_client_ts = 1700000500,
+            expected_page = 20,
+        })
+        assert.is_true(ok_del)
+        assert.is_nil(reason_del)
+        assert.is_nil(Storage.loadProgressOutbox(opts)["b_cas"])
     end)
 end)
 

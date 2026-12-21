@@ -223,6 +223,31 @@ function H.dispatchTapInBlocks(blocks, ges)
                 if blk:onTap(ges) then
                     return true
                 end
+            elseif type(blk.onTapSelect) == "function" then
+                if blk:onTapSelect(nil, ges) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+function H.dispatchHoldInBlocks(blocks, ges)
+    if type(blocks) ~= "table" or type(ges) ~= "table" or type(ges.pos) ~= "table" then
+        return false
+    end
+    for i = 1, #blocks do
+        local blk = blocks[i]
+        if type(blk) == "table" and Theme.rectContainsPoint(blk.dimen, ges.pos) then
+            if type(blk.onHold) == "function" then
+                if blk:onHold(ges) then
+                    return true
+                end
+            elseif type(blk.onHoldSelect) == "function" then
+                if blk:onHoldSelect(nil, ges) then
+                    return true
+                end
             end
         end
     end
@@ -327,6 +352,9 @@ local MonoDialog = Theme.FocusBase:extend{
 }
 
 function MonoDialog:init()
+    self._ordered_touch_zones = self._ordered_touch_zones or {}
+    self._zones = self._zones or {}
+    self.ges_events = self.ges_events or {}
     self.radius = Theme.RADIUS
     self.outer_border = Theme.DIALOG_OUTER_BORDER
     self.inner_gap = Theme.DIALOG_GAP
@@ -334,6 +362,9 @@ function MonoDialog:init()
     self.has_scrim = false
     self.text_scale = Theme.clampTextScale(self.text_scale)
     self._closed = false
+    if (type(self.message) ~= "string" or self.message == "") and type(self.text) == "string" then
+        self.message = self.text
+    end
 
     local metrics = Theme.getScreenMetrics(self.screen)
     self._metrics = metrics
@@ -418,9 +449,11 @@ function MonoDialog:_recomputeSize()
 
     local box_h = math.min(self.max_height, math.max(96, total_h))
     self._box_size = Theme.newGeom(0, 0, self.width, box_h)
-    self.dimen = Theme.newGeom(0, 0, self._metrics.w, self._metrics.h)
-    local bx = math.floor((self._metrics.w - self.width) / 2)
-    local by = math.floor((self._metrics.h - box_h) / 2)
+    local ox = (type(self.dimen) == "table" and tonumber(self.dimen.x)) or 0
+    local oy = (type(self.dimen) == "table" and tonumber(self.dimen.y)) or 0
+    self.dimen = Theme.newGeom(ox, oy, self._metrics.w, self._metrics.h)
+    local bx = ox + math.floor((self._metrics.w - self.width) / 2)
+    local by = oy + math.floor((self._metrics.h - box_h) / 2)
     self.box_dimen = Theme.newGeom(bx, by, self.width, box_h)
 end
 
@@ -445,7 +478,7 @@ function MonoDialog:close()
     end
     self._closed = true
     local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
-    if type(ui) == "table" and type(ui.close) == "function" and self._shown_on_ui ~= nil then
+    if type(ui) == "table" and type(ui.close) == "function" then
         self._shown_on_ui = nil
         ui:close(self)
     end
@@ -473,12 +506,13 @@ function MonoDialog:onKeyPress(key)
     return false
 end
 
-function MonoDialog:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function MonoDialog:onTap(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
-    if self.content_widget and Theme.rectContainsPoint(self.content_widget.dimen, ges.pos) then
-        if type(self.content_widget.onTap) == "function" and self.content_widget:onTap(ges) then
+    if self.content_widget and Theme.rectContainsPoint(self.content_widget.dimen, ev.pos) then
+        if type(self.content_widget.onTap) == "function" and self.content_widget:onTap(ev) then
             return true
         end
     end
@@ -486,15 +520,50 @@ function MonoDialog:onTap(ges)
         local row = self.button_rows[r]
         for c = 1, #row do
             local btn = row[c]
-            if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-                return btn:onTap(ges)
+            if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+                return btn:onTap(ev)
+            end
+        end
+    end
+    if self.dismiss_on_outside_tap ~= false and self.box_dimen
+        and not Theme.rectContainsPoint(self.box_dimen, ev.pos) then
+        return self:close()
+    end
+    return true
+end
+
+-- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+function MonoDialog:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
+
+function MonoDialog:onHold(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+    if self.content_widget and Theme.rectContainsPoint(self.content_widget.dimen, ev.pos) then
+        if type(self.content_widget.onHold) == "function" and self.content_widget:onHold(ev) then
+            return true
+        end
+    end
+    for r = 1, #self.button_rows do
+        local row = self.button_rows[r]
+        for c = 1, #row do
+            local btn = row[c]
+            if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+                if type(btn.onHold) == "function" and btn:onHold(ev) then
+                    return true
+                end
             end
         end
     end
     return false
 end
 
-MonoDialog.onTapSelect = MonoDialog.onTap
+function MonoDialog:onHoldSelect(arg, ges)
+    return self:onHold(Theme.extractGesture(arg, ges))
+end
 
 function MonoDialog:paintTo(bb, x, y)
     self:_recomputeSize()
@@ -664,7 +733,12 @@ function ChoiceListBody:_recomputeSize()
         end
     end
     self._size = Theme.newGeom(0, 0, self.width, math.max(1, h))
-    self.dimen = self._size:copy()
+    if not self.dimen then
+        self.dimen = self._size:copy()
+    else
+        self.dimen.w = self._size.w
+        self.dimen.h = self._size.h
+    end
 end
 
 function ChoiceListBody:getSize()
@@ -684,8 +758,12 @@ function ChoiceListBody:getFocusLayout()
     return rows
 end
 
-function ChoiceListBody:onTap(ges)
-    return H.dispatchTapInBlocks(self.page_blocks, ges)
+function ChoiceListBody:onTap(ges, maybe_ges)
+    return H.dispatchTapInBlocks(self.page_blocks, Theme.extractGesture(ges, maybe_ges))
+end
+
+function ChoiceListBody:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
 end
 
 function ChoiceListBody:paintTo(bb, x, y)
@@ -713,7 +791,15 @@ function ModalSheet.showChoiceDialog(opts)
     local inner_w = math.max(160, dialog_w - 2 * (Theme.DIALOG_OUTER_BORDER + Theme.DIALOG_GAP + Theme.DIALOG_INNER_BORDER + 14))
 
     local dialog
-    local choices = type(options.choices) == "table" and options.choices or {}
+    local choices = type(options.choices) == "table" and options.choices
+        or (type(options.items) == "table" and options.items or {})
+    local selected_val = options.selected_value
+    if selected_val == nil then
+        selected_val = options.selected
+    end
+    if selected_val == nil then
+        selected_val = options.selected_key
+    end
     local choice_buttons = {}
     local choice_h = math.max(38, math.floor(42 * text_scale + 0.5))
 
@@ -722,7 +808,7 @@ function ModalSheet.showChoiceDialog(opts)
         local label = type(entry) == "table" and (entry.label or entry.text or tostring(entry.value or "")) or tostring(entry)
         local value = type(entry) == "table" and (entry.value ~= nil and entry.value or entry) or entry
         local is_sel = (type(entry) == "table" and entry.selected == true)
-            or (options.selected_value ~= nil and value == options.selected_value)
+            or (selected_val ~= nil and value == selected_val)
         local is_enabled = not (type(entry) == "table" and entry.enabled == false)
         local idx = i
         choice_buttons[i] = Theme.MonoButton:new{
@@ -926,7 +1012,12 @@ function JumpPageBody:_recomputeSize()
     self._disp_h = disp_h
     self._err_h = err_h
     self._size = Theme.newGeom(0, 0, self.width, h)
-    self.dimen = self._size:copy()
+    if not self.dimen then
+        self.dimen = self._size:copy()
+    else
+        self.dimen.w = self._size.w
+        self.dimen.h = self._size.h
+    end
 end
 
 function JumpPageBody:getSize()
@@ -941,19 +1032,24 @@ function JumpPageBody:getFocusLayout()
     return out
 end
 
-function JumpPageBody:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function JumpPageBody:onTap(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
     for r = 1, #self.rows do
         for c = 1, #self.rows[r] do
             local btn = self.rows[r][c]
-            if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-                return btn:onTap(ges)
+            if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+                return btn:onTap(ev)
             end
         end
     end
     return false
+end
+
+function JumpPageBody:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
 end
 
 function JumpPageBody:paintTo(bb, x, y)
@@ -1010,7 +1106,7 @@ function ModalSheet.showJumpPageDialog(opts)
     local options = type(opts) == "table" and opts or {}
     local text_scale = Theme.clampTextScale(options.text_scale)
     local total_pages = math.max(1, math.floor(tonumber(options.total_pages) or 1))
-    local current_page = math.max(1, math.min(total_pages, math.floor(tonumber(options.current_page) or 1)))
+    local current_page = math.max(1, math.min(total_pages, math.floor(tonumber(options.current_page or options.page) or 1)))
     local metrics = Theme.getScreenMetrics(options.screen)
     local dialog_w = math.max(260, math.min(metrics.w - 16, math.floor(tonumber(options.width) or math.min(480, metrics.w * 0.84))))
     local inner_w = math.max(180, dialog_w - 2 * (Theme.DIALOG_OUTER_BORDER + Theme.DIALOG_GAP + Theme.DIALOG_INNER_BORDER + 14))
@@ -1101,6 +1197,13 @@ function ModalSheet.showJumpPageDialog(opts)
     dialog.error_message = nil
     dialog._fresh_input = true
 
+    local function markJumpDirty()
+        local ui = dialog._shown_on_ui or H.getUIManager(dialog.ui_manager)
+        if type(ui) == "table" and type(ui.setDirty) == "function" and dialog._shown_on_ui then
+            ui:setDirty(dialog, "ui")
+        end
+    end
+
     function dialog:getInputText()
         return body.input_str
     end
@@ -1111,6 +1214,7 @@ function ModalSheet.showJumpPageDialog(opts)
         body.error_message = nil
         self.error_message = nil
         body:_recomputeSize()
+        markJumpDirty()
     end
 
     function dialog:appendDigit(d)
@@ -1127,6 +1231,7 @@ function ModalSheet.showJumpPageDialog(opts)
         body.error_message = nil
         self.error_message = nil
         body:_recomputeSize()
+        markJumpDirty()
     end
 
     function dialog:backspace()
@@ -1137,6 +1242,7 @@ function ModalSheet.showJumpPageDialog(opts)
         body.error_message = nil
         self.error_message = nil
         body:_recomputeSize()
+        markJumpDirty()
     end
 
     function dialog:clearInput()
@@ -1145,6 +1251,7 @@ function ModalSheet.showJumpPageDialog(opts)
         body.error_message = nil
         self.error_message = nil
         body:_recomputeSize()
+        markJumpDirty()
     end
 
     function dialog:stepBy(delta)
@@ -1155,6 +1262,7 @@ function ModalSheet.showJumpPageDialog(opts)
         body.error_message = nil
         self.error_message = nil
         body:_recomputeSize()
+        markJumpDirty()
         return next_val
     end
 
@@ -1177,13 +1285,15 @@ function ModalSheet.showJumpPageDialog(opts)
             body.error_message = res
             body:_recomputeSize()
             self:_recomputeSize()
+            markJumpDirty()
             return false, res
         end
         self.error_message = nil
         body.error_message = nil
         self:close()
-        if type(options.on_confirm) == "function" then
-            options.on_confirm(res, self)
+        local confirm_cb = options.on_confirm or options.on_jump
+        if type(confirm_cb) == "function" then
+            confirm_cb(res, self)
         end
         return true, res
     end
@@ -1195,6 +1305,16 @@ end
 function ModalSheet.showTextInputDialog(opts)
     local options = type(opts) == "table" and opts or {}
     local ui = H.getUIManager(options.ui_manager)
+    local initial_input = options.input
+    if initial_input == nil then
+        initial_input = options.value
+    end
+    if initial_input == nil then
+        initial_input = options.text
+    end
+    local input_hint = options.input_hint or options.hint
+    local text_type = options.text_type or (options.is_password and "password" or nil)
+    local confirm_text = options.confirm_text or options.ok_text or _("确定")
     local InputDialog = options.input_dialog_class
     if InputDialog == nil and options.prefer_native ~= false then
         InputDialog = Theme.safeRequire("ui/widget/inputdialog")
@@ -1218,10 +1338,10 @@ function ModalSheet.showTextInputDialog(opts)
 
         native_dlg = InputDialog:new{
             title = options.title or _("输入"),
-            input = tostring(options.input or ""),
-            input_hint = options.input_hint,
+            input = tostring(initial_input or ""),
+            input_hint = input_hint,
             description = options.description,
-            text_type = options.text_type,
+            text_type = text_type,
             input_type = options.input_type,
             buttons = {
                 {
@@ -1236,11 +1356,11 @@ function ModalSheet.showTextInputDialog(opts)
                         end,
                     },
                     {
-                        text = options.confirm_text or _("确定"),
+                        text = confirm_text,
                         is_enter_default = true,
                         callback = function()
                             local txt = type(native_dlg.getInputText) == "function"
-                                and native_dlg:getInputText() or tostring(options.input or "")
+                                and native_dlg:getInputText() or tostring(initial_input or "")
                             closeNative()
                             if type(options.on_confirm) == "function" then
                                 options.on_confirm(txt, native_dlg)
@@ -1278,7 +1398,7 @@ function ModalSheet.showTextInputDialog(opts)
 
     -- Offline / 1-bit fallback wrapper dialog
     local text_scale = Theme.clampTextScale(options.text_scale)
-    local current_text = tostring(options.input or "")
+    local current_text = tostring(initial_input or "")
     local dialog
 
     local cancel_btn = Theme.MonoButton:new{
@@ -1290,7 +1410,7 @@ function ModalSheet.showTextInputDialog(opts)
         end,
     }
     local confirm_btn = Theme.MonoButton:new{
-        text = options.confirm_text or _("确定"),
+        text = confirm_text,
         selected = true,
         text_scale = text_scale,
         callback = function()
@@ -1300,7 +1420,7 @@ function ModalSheet.showTextInputDialog(opts)
 
     dialog = MonoDialog:new{
         title = options.title or _("输入"),
-        message = options.description or options.input_hint or current_text,
+        message = options.description or input_hint or current_text,
         buttons = { { cancel_btn, confirm_btn } },
         width = options.width,
         max_height = options.max_height,
@@ -1365,6 +1485,9 @@ local MonoBottomSheet = Theme.FocusBase:extend{
 }
 
 function MonoBottomSheet:init()
+    self._ordered_touch_zones = self._ordered_touch_zones or {}
+    self._zones = self._zones or {}
+    self.ges_events = self.ges_events or {}
     self.radius = Theme.RADIUS
     self.top_border = Theme.BORDER_THICK
     self.has_scrim = false
@@ -1598,7 +1721,7 @@ function MonoBottomSheet:close()
     end
     self._closed = true
     local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
-    if type(ui) == "table" and type(ui.close) == "function" and self._shown_on_ui ~= nil then
+    if type(ui) == "table" and type(ui.close) == "function" then
         self._shown_on_ui = nil
         ui:close(self)
     end
@@ -1651,27 +1774,53 @@ function MonoBottomSheet:onKeyPress(key)
     return false
 end
 
-function MonoBottomSheet:onTap(ges)
-    if type(ges) ~= "table" or type(ges.pos) ~= "table" then
+function MonoBottomSheet:onTap(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
-    if H.dispatchTapInBlocks(self.pinned_blocks, ges) then
+    if H.dispatchTapInBlocks(self.pinned_blocks, ev) then
         return true
     end
-    if H.dispatchTapInBlocks(self:getCurrentPageBlocks(), ges) then
+    if H.dispatchTapInBlocks(self:getCurrentPageBlocks(), ev) then
         return true
     end
     local footer = { self.prev_button, self.page_label_button, self.next_button, self.close_button }
     for i = 1, #footer do
         local btn = footer[i]
-        if btn and Theme.rectContainsPoint(btn.dimen, ges.pos) then
-            return btn:onTap(ges)
+        if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
+            return btn:onTap(ev)
         end
+    end
+    if self.dismiss_on_outside_tap ~= false and self.sheet_dimen
+        and not Theme.rectContainsPoint(self.sheet_dimen, ev.pos) then
+        return self:close()
+    end
+    return true
+end
+
+-- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+function MonoBottomSheet:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
+
+function MonoBottomSheet:onHold(ges, maybe_ges)
+    local ev = Theme.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+    if H.dispatchHoldInBlocks(self.pinned_blocks, ev) then
+        return true
+    end
+    if H.dispatchHoldInBlocks(self:getCurrentPageBlocks(), ev) then
+        return true
     end
     return false
 end
 
-MonoBottomSheet.onTapSelect = MonoBottomSheet.onTap
+function MonoBottomSheet:onHoldSelect(arg, ges)
+    return self:onHold(Theme.extractGesture(arg, ges))
+end
 
 function MonoBottomSheet:paintTo(bb, x, y)
     self:_syncFooterAndSize()

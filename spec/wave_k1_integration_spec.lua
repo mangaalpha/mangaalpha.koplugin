@@ -353,4 +353,138 @@ describe("Wave K-1 cross-module integration", function()
         plugin:onExit()
         assert.are.equal(0, pool:stats().standby_holds)
     end)
+
+    it("keeps EPUB bridge alive across FileManager close, handles EventListener EndOfBook, and refreshes diag cache", function()
+        local Storage = require("storage")
+        local Launcher = require("launcher")
+        local ApiClient = require("api_client")
+        local NativeEpubBridge = require("reader.native_epub_bridge")
+        local MangaAlpha = require("main")
+
+        NativeEpubBridge._resetDefaultForTest()
+        local storage_opts = {
+            data_dir = tmp_dir .. "/data",
+            settings_dir = tmp_dir .. "/settings",
+            ffi_util = false,
+            export_roots = {},
+        }
+        assert.is_true(Storage.saveAuth({
+            server_url = "https://initial.example.com",
+            api_key = "fk115_init_01",
+            insecure_tls = false,
+        }, storage_opts))
+
+        local epub1_path = Storage.getEpubCachePath("epub-v1", storage_opts)
+        local epub2_path = Storage.getEpubCachePath("epub-v2", storage_opts)
+        Storage.ensureZones(storage_opts)
+        writeFile(epub1_path, "PK\3\4VOL1")
+        writeFile(epub2_path, "PK\3\4VOL2")
+
+        -- 1. FileManager plugin instance: prime DiagLogger secrets cache, then rotate USB key on resume.
+        local fm_plugin = MangaAlpha:new{
+            path = tmp_dir .. "/plugin",
+            storage_opts = storage_opts,
+            ui = { menu = { registerToMainMenu = function() end } },
+        }
+        fm_plugin:init()
+        local diag = fm_plugin:_getDiag()
+        assert.are.equal("old https://[REDACTED_HOST]/api", diag:redact("old https://initial.example.com/api"))
+        assert.are.equal("not yet https://rotated.example.com/api", diag:redact("not yet https://rotated.example.com/api"))
+
+        writeFile(tmp_dir .. "/plugin/mangaalpha.txt", "https://rotated.example.com\nfk115_rot_02\n")
+        network_connected = false
+        assert.is_nil(fm_plugin:onResume())
+        assert.are.equal("new https://[REDACTED_HOST]/api", diag:redact("new https://rotated.example.com/api"))
+
+        -- 2. Open EPUB against KOReader-style ReaderUI class (postInitCallback = nil).
+        local shown_paths = {}
+        local ReaderUIClass = {}
+        ReaderUIClass.__index = ReaderUIClass
+        ReaderUIClass.postInitCallback = nil
+        function ReaderUIClass:registerPostInitCallback(cb)
+            table.insert(self.postInitCallback, cb)
+        end
+        function ReaderUIClass:showReader(path)
+            shown_paths[#shown_paths + 1] = path
+        end
+
+        local epub_patches = {}
+        local bridge = NativeEpubBridge.default()
+        bridge.storage_opts = storage_opts
+        bridge.api_client_factory = function(opts)
+            return {
+                opts = opts,
+                patchReadProgress = function(_self, book_id, payload, cb)
+                    epub_patches[#epub_patches + 1] = { book_id = book_id, payload = payload }
+                    if cb then cb(true, {}) end
+                end,
+                close = function(self_c)
+                    self_c._closed = true
+                end,
+            }
+        end
+
+        local fm_client = ApiClient.new({
+            server_url = "https://rotated.example.com",
+            api_key = "fk115_rot_02",
+            device_id = "kobo-aura-one-test-01",
+        })
+        fm_plugin._api_client = fm_client
+
+        local vol1 = { id = "epub-v1", mediaProfile = "EPUB", media = { pagesCount = 120 } }
+        local vol2 = { id = "epub-v2", mediaProfile = "EPUB", media = { pagesCount = 140 } }
+        assert.is_true(bridge:openEpub(vol1, {
+            api_client = fm_client,
+            reader_ui = ReaderUIClass,
+            storage = Storage,
+            storage_opts = storage_opts,
+            launcher = Launcher,
+            books = { vol1, vol2 },
+            index = 1,
+        }))
+        assert.are.equal(epub1_path, shown_paths[1])
+
+        -- FileManager closes when ReaderUI opens: fm_client closes, but global pools / EPUB session survive!
+        fm_plugin:onCloseWidget()
+        assert.is_true(fm_client.pool._closed)
+        assert.is_nil(fm_plugin._api_client)
+
+        -- 3. ReaderUI plugin receives observation events (all return nil!) and attaches real EventListener at [2].
+        local reader_ui_instance = {
+            { name = "ReaderView" },
+            { name = "DefaultEndOfBook" },
+            document = { file = epub1_path, info = { has_pages = false } },
+        }
+        local reader_plugin = MangaAlpha:new{
+            path = tmp_dir .. "/plugin",
+            storage_opts = storage_opts,
+            native_epub_bridge = bridge,
+            ui = reader_ui_instance,
+        }
+        reader_plugin:init()
+        assert.is_nil(reader_plugin:onReadSettings({
+            readSetting = function(_self, key)
+                if key == "percent_finished" then return 0.25 end
+                return nil
+            end,
+        }))
+        assert.is_nil(reader_plugin:onReaderReady())
+        assert.are.equal("mangaalpha_epub_end_of_book", reader_ui_instance[2].name)
+
+        -- Real Event:new("EndOfBook") dispatch succeeds, PATCHes vol1 via dedicated client, and opens vol2!
+        local handled = reader_ui_instance[2]:handleEvent({
+            name = "EndOfBook",
+            handler = "onEndOfBook",
+            args = {},
+        })
+        assert.is_true(handled)
+        assert.are.equal(1, #epub_patches)
+        assert.are.equal("epub-v1", epub_patches[1].book_id)
+        assert.is_true(epub_patches[1].payload.completed)
+        assert.are.equal(120, epub_patches[1].payload.page)
+        assert.are.equal(epub2_path, shown_paths[2])
+
+        reader_plugin:onExit()
+        NativeEpubBridge._resetDefaultForTest()
+    end)
 end)

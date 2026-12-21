@@ -1121,4 +1121,101 @@ describe("ui/settings_view.lua", function()
         assert.is_true(late_bb.freed)
         assert.are.equal(1, late_bb.free_count)
     end)
+
+    it("supports KOReader (nil, ev) header/pager/grid dispatch, blank-area tap safety, and DetailView onShowingReader", function()
+        local Theme = require("ui/theme")
+        local Widgets = require("ui/widgets")
+        local ModalSheet = require("ui/modal_sheet")
+
+        local function dispatchKoTap(widget, pos)
+            local ev = { ges = "tap", pos = { x = pos.x, y = pos.y, w = 0, h = 0 } }
+            return widget:handleEvent({
+                handler = "onTapSelect",
+                args = { [1] = nil, [2] = ev, n = 2 },
+            })
+        end
+
+        local function makePaintBB()
+            return {
+                paintRect = function() end,
+                paintText = function() end,
+                blitFrom = function() end,
+            }
+        end
+
+        local bb = makePaintBB()
+        local closed_widgets = {}
+        local ui_mgr = {
+            show = function() end,
+            close = function(_self, w) closed_widgets[#closed_widgets + 1] = w end,
+            setDirty = function() end,
+            scheduleIn = function() end,
+            unschedule = function() end,
+        }
+
+        -- 1. SettingsView: _ordered_touch_zones non-nil & MonoHeader back button responds to (nil, ev)
+        local back_fired = false
+        local settings = SettingsView:new{
+            device_id = "kobo-aura-one",
+            storage_opts = storage_opts,
+            theme = Theme,
+            modal_sheet = ModalSheet,
+            ui_manager = ui_mgr,
+            screen = makeMockScreen(1072, 1448, 300),
+            on_back = function() back_fired = true end,
+        }
+        assert.is_table(settings._ordered_touch_zones)
+        assert.is_table(settings.ges_events)
+        settings._header_widget:paintTo(bb, 0, 0)
+        local bd = settings._back_button.dimen
+        assert.is_true(dispatchKoTap(settings._header_widget, {
+            x = bd.x + math.floor(bd.w / 2),
+            y = bd.y + math.floor(bd.h / 2),
+        }))
+        assert.is_true(back_fired)
+
+        -- 2. DetailView: _ordered_touch_zones non-nil, synopsis dialog sets message, pager/grid (nil, ev), onShowingReader
+        local detail = DetailView:new{
+            series_id = "ser-ko-1",
+            series = {
+                id = "ser-ko-1",
+                booksCount = 2,
+                metadata = { title = "测试", summary = "完整简介内容" },
+            },
+            page = 1,
+            total_pages = 3,
+            storage_opts = storage_opts,
+            theme = Theme,
+            widgets = Widgets,
+            modal_sheet = ModalSheet,
+            ui_manager = ui_mgr,
+            screen = makeMockScreen(1072, 1448, 300),
+        }
+        assert.is_table(detail._ordered_touch_zones)
+        assert.is_table(detail.ges_events)
+
+        local syn_dlg = detail:openSynopsisDialog()
+        assert.are.equal("完整简介内容", syn_dlg.message)
+        syn_dlg:paintTo(bb, 0, 0)
+        local syn_close_btn = syn_dlg.button_rows[1][1]
+        assert.is_true(dispatchKoTap(syn_dlg, {
+            x = syn_close_btn.dimen.x + math.floor(syn_close_btn.dimen.w / 2),
+            y = syn_close_btn.dimen.y + math.floor(syn_close_btn.dimen.h / 2),
+        }))
+        assert.is_true(syn_dlg._closed)
+
+        detail.pager_bar:paintTo(bb, 0, 1300)
+        local nd = detail.pager_bar.next_button.dimen
+        assert.is_true(dispatchKoTap(detail.pager_bar, {
+            x = nd.x + math.floor(nd.w / 2),
+            y = nd.y + math.floor(nd.h / 2),
+        }))
+        assert.are.equal(2, detail.page)
+
+        local cover_bb = makeMockBlitbuffer("cov-1")
+        detail._owned_covers["b1"] = cover_bb
+        assert.is_true(detail:onShowingReader())
+        assert.is_true(cover_bb.freed)
+        assert.are.equal(detail, closed_widgets[#closed_widgets])
+    end)
 end)

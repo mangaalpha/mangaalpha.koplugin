@@ -799,7 +799,7 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
 
     if need_full == true then
         if type(ui_mgr) == "table" and type(ui_mgr.setDirty) == "function" then
-            ui_mgr:setDirty(nil, "full", nil, true)
+            ui_mgr:setDirty(widget or "all", "full", nil, true)
         elseif type(screen) == "table" and type(screen.refreshFull) == "function" then
             screen:refreshFull(widget)
         end

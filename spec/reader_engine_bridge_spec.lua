@@ -619,10 +619,17 @@ describe("EinkSwipeGovernor (reader/eink_swipe_governor.lua)", function()
         assert.is_false(gov:isSwipePending())
         assert.are.equal(0, sched:pendingCount())
         local last_dirty = dirty_calls[#dirty_calls]
-        assert.is_nil(last_dirty.widget)
+        assert.are.equal("reader_w", last_dirty.widget)
         assert.are.equal("full", last_dirty.mode)
         assert.is_true(last_dirty.dither)
         assert.are.equal(0, gov:getGhostingState().pages_since_full)
+
+        -- Full refresh without explicit widget falls back to "all" (NEVER nil!).
+        gov:performTurnRefresh({ need_full_refresh = true })
+        local fallback_dirty = dirty_calls[#dirty_calls]
+        assert.are.equal("all", fallback_dirty.widget)
+        assert.are.equal("full", fallback_dirty.mode)
+        assert.is_true(fallback_dirty.dither)
 
         -- MTK P2SW pairs _MTK_ToggleFastMode(true) and (false) even when interrupted.
         local fast_toggles = {}
@@ -899,6 +906,178 @@ describe("ReaderSettings (reader/reader_settings.lua)", function()
         assert.are.equal("DELETE", last_req.method)
         assert.are.equal("[\"koreader.reader.series.s-cloud\"]", last_req.body)
     end)
+
+    it("preserves externally updated disk cfg.auth and sibling devices across all saves and tolerates load errors", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local sched = makeFakeScheduler()
+
+        -- Seed disk with initial auth + sibling device node.
+        assert.is_true(Storage.saveAuth({
+            server_url = "https://old.example.com",
+            api_key = "fk115_old_key",
+            insecure_tls = false,
+        }, storage_opts))
+        local seed_cfg = Storage.loadConfig(storage_opts)
+        local sibling = Storage.ensureDeviceNode(seed_cfg, "dev-sibling", { model = "KindlePW5" })
+        sibling.device_prefs.swipe_mode = "slow"
+        assert.is_true(Storage.saveConfig(seed_cfg, storage_opts))
+
+        local client = makeMockApiClient(function(req)
+            if req.method == "GET" then
+                return {
+                    ok = true,
+                    status = 200,
+                    body = ApiClient._builtinJson.encode({
+                        ["koreader.reader.global"] = { value = "{\"reading_mode\":\"ltr\"}" },
+                    }),
+                }
+            end
+            return { ok = true, status = 204, body = "" }
+        end)
+
+        local rs = ReaderSettings.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            api_client = client,
+            device_id = "dev-mine",
+            scheduler = sched,
+        })
+
+        -- Simulate mangaalpha.txt USB import updating disk cfg.auth AFTER ReaderSettings initialized.
+        assert.is_true(Storage.saveAuth({
+            server_url = "https://new.example.com",
+            api_key = "fk115_fresh_usb",
+            insecure_tls = true,
+        }, storage_opts))
+
+        -- 1. flushSyncNow must preserve fresh disk auth and sibling device node.
+        rs:setSetting("global", nil, "auto_crop", false)
+        rs:setSetting("series", "ser-auth", "invert_colors", true)
+        rs:flushSyncNow()
+
+        local after_flush = Storage.loadConfig(storage_opts)
+        assert.are.equal("https://new.example.com", after_flush.auth.server_url)
+        assert.are.equal("fk115_fresh_usb", after_flush.auth.api_key)
+        assert.is_true(after_flush.auth.insecure_tls)
+        assert.are.equal("slow", after_flush.devices["dev-sibling"].device_prefs.swipe_mode)
+        assert.is_false(after_flush.global.auto_crop)
+        assert.is_true(after_flush.series["ser-auth"].invert_colors)
+
+        -- 2. Another auth rotation followed by resetSeriesOverrides must still preserve disk auth.
+        assert.is_true(Storage.saveAuth({ api_key = "fk115_rotated_2" }, storage_opts))
+        rs:resetSeriesOverrides("ser-auth")
+        local after_reset = Storage.loadConfig(storage_opts)
+        assert.are.equal("fk115_rotated_2", after_reset.auth.api_key)
+        assert.are.equal("slow", after_reset.devices["dev-sibling"].device_prefs.swipe_mode)
+        assert.is_nil(after_reset.series["ser-auth"])
+
+        -- 3. Another auth rotation followed by pullFromCloud must still preserve disk auth.
+        assert.is_true(Storage.saveAuth({ api_key = "fk115_rotated_3" }, storage_opts))
+        rs:pullFromCloud()
+        local after_pull = Storage.loadConfig(storage_opts)
+        assert.are.equal("fk115_rotated_3", after_pull.auth.api_key)
+        assert.are.equal("ltr", after_pull.global.reading_mode)
+        assert.are.equal("slow", after_pull.devices["dev-sibling"].device_prefs.swipe_mode)
+
+        -- 4. If loadConfig fails with a read error, existing in-memory auth MUST NOT be wiped.
+        local saved_configs = {}
+        local flaky_storage = {
+            loadConfig = function()
+                return { auth = { server_url = "", api_key = "", insecure_tls = false }, global = {}, devices = {}, series = {} },
+                    "simulated_io_error"
+            end,
+            saveConfig = function(cfg_in)
+                saved_configs[#saved_configs + 1] = cfg_in
+                return true, nil
+            end,
+            ensureDeviceNode = Storage.ensureDeviceNode,
+        }
+        rs.storage = flaky_storage
+        rs:setSetting("global", nil, "auto_crop", true)
+        rs:flushSyncNow()
+        assert.are.equal(1, #saved_configs)
+        assert.are.equal("fk115_rotated_3", saved_configs[1].auth.api_key)
+    end)
+
+    it("retains dirty flags on network failure and preserves newer in-flight edits during async flush", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local sched = makeFakeScheduler()
+        local mode = "fail"
+        local client, reqs, cancelled, deferred = makeMockApiClient(function(req)
+            if mode == "fail" then
+                return { ok = false, status = 503, body = "{\"error\":\"offline\"}" }
+            elseif mode == "defer" then
+                return "DEFER"
+            end
+            return { ok = true, status = 204, body = "" }
+        end)
+        assert.is_table(cancelled)
+
+        local rs = ReaderSettings.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            api_client = client,
+            device_id = "dev-retry",
+            scheduler = sched,
+        })
+
+        -- 1. Network failure keeps dirty flags intact so next flush retries PATCH.
+        rs:setSetting("global", nil, "auto_crop", false)
+        rs:setSetting("series", "ser-r1", "invert_colors", true)
+        local ok_fail = nil
+        rs:flushSyncNow(function(ok)
+            ok_fail = ok
+        end)
+        assert.is_false(ok_fail)
+        assert.are.equal(1, #reqs)
+        assert.is_true(rs._dirty.global)
+        assert.is_true(rs._dirty.series["ser-r1"])
+
+        -- 2. Retry succeeds asynchronously; meanwhile user makes a newer global edit while PATCH #2 is in-flight!
+        mode = "defer"
+        local ok_retry = nil
+        rs:flushSyncNow(function(ok)
+            ok_retry = ok
+        end)
+        assert.are.equal(2, #reqs)
+        local inflight_tid = 2
+        assert.is_not_nil(deferred[inflight_tid])
+
+        -- Newer edit arrives BEFORE PATCH #2 callback fires.
+        rs:setSetting("global", nil, "reading_mode", "ltr")
+
+        -- Now PATCH #2 completes with ok = true: ser-r1 clears, but global MUST stay dirty!
+        deferred[inflight_tid].on_done({ ok = true, status = 204, headers = {}, body = "" })
+        assert.is_true(ok_retry)
+        assert.is_nil(rs._dirty.series["ser-r1"])
+        assert.is_true(rs._dirty.global)
+
+        -- 3. Next flush sends ONLY the newer global change and clears dirty on ok = true.
+        mode = "ok"
+        rs:flushSyncNow()
+        assert.are.equal(3, #reqs)
+        assert.is_not_nil(reqs[3].body:find("koreader.reader.global", 1, true))
+        assert.is_nil(reqs[3].body:find("koreader.reader.series.ser-r1", 1, true))
+        assert.is_false(rs._dirty.global)
+
+        -- 4. Failed DELETE also stays in _deleted_series and retries cleanly.
+        mode = "fail"
+        local del_fail = nil
+        rs:resetSeriesOverrides("ser-r1", function(ok)
+            del_fail = ok
+        end)
+        assert.is_false(del_fail)
+        assert.is_true(rs._deleted_series["ser-r1"])
+
+        mode = "ok"
+        local del_retry_ok = nil
+        rs:flushSyncNow(function(ok)
+            del_retry_ok = ok
+        end)
+        assert.is_true(del_retry_ok)
+        assert.is_nil(rs._deleted_series["ser-r1"])
+        assert.are.equal("DELETE", reqs[#reqs].method)
+    end)
 end)
 
 -- ============================================================================
@@ -1028,8 +1207,8 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         assert.are.equal(0, download_calls)
     end)
 
-    it("inserts index-2 onEndOfBook listener that marks completed and chains next volume returning true", function()
-        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings" }
+    it("skips ReaderUI class registerPostInitCallback, attaches index-2 EventListener onReaderReady, and handles EndOfBook", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
         local expected_path_1 = Storage.getEpubCachePath("vol-1", storage_opts)
         local expected_path_2 = Storage.getEpubCachePath("vol-2", storage_opts)
         assert.is_not_nil(expected_path_1:find("/mangaalpha/cache/epub_temp/vol-1.epub", 1, true))
@@ -1039,8 +1218,7 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         local mock_client = {
             downloadEpub = function(_self, book_id, sink_path, _opts, cb)
                 downloaded[#downloaded + 1] = { book_id = book_id, sink_path = sink_path }
-                -- Write dummy cached file to disk so deterministic path exists.
-                Storage.atomicWriteFile(sink_path, "PK\3\4EPUBDATA")
+                Storage.atomicWriteFile(sink_path, "PK\3\4EPUBDATA", { ffi_util = false })
                 cb(true, { sink_path = sink_path, bytes_written = 12 })
             end,
             patchReadProgress = function(_self, book_id, payload, cb)
@@ -1049,23 +1227,26 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
             end,
         }
 
-        local post_init_cbs = {}
+        -- Simulate real KOReader ReaderUI class where postInitCallback is nil until instance init().
         local shown_paths = {}
-        local fake_reader_ui = {
-            registerPostInitCallback = function(_self, fn)
-                post_init_cbs[#post_init_cbs + 1] = fn
-            end,
-            showReader = function(_self, path)
-                shown_paths[#shown_paths + 1] = path
-            end,
-        }
+        local post_init_called = 0
+        local ReaderUIClass = {}
+        ReaderUIClass.__index = ReaderUIClass
+        ReaderUIClass.postInitCallback = nil
+        function ReaderUIClass:registerPostInitCallback(cb)
+            post_init_called = post_init_called + 1
+            table.insert(self.postInitCallback, cb) -- crashes on class table just like real KOReader!
+        end
+        function ReaderUIClass:showReader(path)
+            shown_paths[#shown_paths + 1] = path
+        end
 
         local bridge = NativeEpubBridge.new({
             storage = Storage,
             storage_opts = storage_opts,
             launcher = Launcher,
             api_client = mock_client,
-            reader_ui = fake_reader_ui,
+            reader_ui = ReaderUIClass,
             free_bytes_fn = function()
                 return NativeEpubBridge.EPUB_CACHE_MIN_FREE_MARGIN_BYTES * 4
             end,
@@ -1080,26 +1261,32 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         end)
 
         assert.is_true(open_ok)
+        assert.are.equal(0, post_init_called)
         assert.are.equal(1, #downloaded)
         assert.are.equal(expected_path_1, downloaded[1].sink_path)
         assert.are.equal(expected_path_1, shown_paths[1])
         assert.is_true(Launcher.state.return_to_bookshelf)
-        assert.are.equal(1, #post_init_cbs)
 
-        -- Simulate KOReader ReaderUI instantiation with existing [1]=view, [2]=default_eob.
+        -- Simulate KOReader ReaderUI instance broadcasting onReaderReady (call twice to verify dedup).
         local fake_rui = {
             { name = "ReaderView" },
             { name = "DefaultEndOfBook" },
-            document = { file = expected_path_1 },
+            document = { file = expected_path_1, info = { has_pages = false } },
         }
-        post_init_cbs[1](fake_rui)
+        local plugin = { ui = fake_rui }
+        assert.is_nil(bridge:onReaderReady(plugin))
+        assert.is_nil(bridge:onReaderReady(plugin))
 
-        -- Listener MUST be inserted strictly at index 2 (ahead of DefaultEndOfBook now at index 3).
+        -- EventListener MUST be inserted strictly at index 2 (ahead of DefaultEndOfBook at index 3), once only.
+        assert.are.equal(3, #fake_rui)
         assert.are.equal("mangaalpha_epub_end_of_book", fake_rui[2].name)
         assert.are.equal("DefaultEndOfBook", fake_rui[3].name)
+        assert.is_function(fake_rui[2].handleEvent)
+        assert.is_function(fake_rui[2].onEndOfBook)
 
-        -- Trigger end-of-book: must report completed=true, chain vol-2, and return true.
-        local handled = fake_rui[2]:onEndOfBook()
+        -- Dispatch real KOReader-shaped Event:new("EndOfBook") via handleEvent (plus unrelated event no-op).
+        assert.is_nil(fake_rui[2]:handleEvent({ name = "Unrelated", handler = "onUnrelated", args = {} }))
+        local handled = fake_rui[2]:handleEvent({ name = "EndOfBook", handler = "onEndOfBook", args = {} })
         assert.is_true(handled)
         assert.are.equal(1, #patched)
         assert.are.equal("vol-1", patched[1].book_id)
@@ -1108,19 +1295,52 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         assert.are.equal(2, #shown_paths)
         assert.are.equal(expected_path_2, shown_paths[2])
         assert.are.equal("vol-2", bridge:getActiveSession().book_id)
+
+        -- Also verify genuine KOReader ui/widget/eventlistener class path when available.
+        local saved_el_loaded = package.loaded["ui/widget/eventlistener"]
+        local saved_el_preload = package.preload["ui/widget/eventlistener"]
+        local EventListenerMock = {}
+        EventListenerMock.__index = EventListenerMock
+        function EventListenerMock:new(o)
+            return setmetatable(o or {}, self)
+        end
+        function EventListenerMock:handleEvent(ev)
+            local h = self[ev.handler]
+            if h then
+                return h(self, unpack(ev.args or {}))
+            end
+        end
+        package.loaded["ui/widget/eventlistener"] = EventListenerMock
+
+        local fake_rui_2 = {
+            { name = "ReaderView" },
+            { name = "DefaultEndOfBook" },
+            document = { file = expected_path_2, info = { has_pages = false } },
+        }
+        assert.is_nil(bridge:onReaderReady({ ui = fake_rui_2 }))
+        package.loaded["ui/widget/eventlistener"] = saved_el_loaded
+        package.preload["ui/widget/eventlistener"] = saved_el_preload
+
+        assert.are.equal(EventListenerMock, getmetatable(fake_rui_2[2]))
+        assert.is_nil(fake_rui_2[2]:handleEvent({ name = "EndOfBook", handler = "onEndOfBook", args = {} }))
+        assert.are.equal(2, #patched)
+        assert.are.equal("vol-2", patched[2].book_id)
+        assert.is_true(patched[2].payload.completed)
+        assert.are.equal(200, patched[2].payload.page)
     end)
 
-    it("debounces 10s reflowable progress and guards onCloseDocument against re-entrant onSuspend loop", function()
-        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings" }
+    it("debounces 10s reflowable progress, never swallows observation hooks, and guards onCloseDocument re-entrancy", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
         local sched = makeFakeScheduler()
         local epub_path = Storage.getEpubCachePath("epub-guard", storage_opts)
         Storage.ensureZones(storage_opts)
-        Storage.atomicWriteFile(epub_path, "PK\3\4CACHED")
+        Storage.atomicWriteFile(epub_path, "PK\3\4CACHED", { ffi_util = false })
 
         local patch_calls = {}
         local bridge
         local plugin = {
             ui = {
+                { name = "ReaderView" },
                 document = {
                     file = epub_path,
                     info = { has_pages = false },
@@ -1128,8 +1348,8 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
             },
         }
 
-        local reentrant_suspend_result = nil
-        local reentrant_resume_result = nil
+        local reentrant_suspend_result = "not_called"
+        local reentrant_resume_result = "not_called"
         local mock_client = {
             patchReadProgress = function(_self, book_id, payload, cb)
                 patch_calls[#patch_calls + 1] = { book_id = book_id, payload = payload }
@@ -1143,7 +1363,6 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         }
 
         local fake_reader_ui = {
-            registerPostInitCallback = function() end,
             showReader = function() end,
         }
 
@@ -1164,25 +1383,36 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         end)
         assert.is_true(opened)
 
-        -- Fixed-page document (has_pages == true) must be ignored.
+        -- Real KOReader onReadSettings hook loads percent_finished and returns nil (never swallows!).
+        assert.is_nil(bridge:onReadSettings(plugin, {
+            readSetting = function(_self, key)
+                if key == "percent_finished" then return 0.15 end
+                return nil
+            end,
+        }))
+        assert.are.equal(0.15, bridge:getActiveSession().last_percent)
+        assert.is_nil(bridge:onReaderReady(plugin))
+
+        -- Fixed-page document (has_pages == true) must be ignored and return nil.
         local fixed_plugin = {
             ui = { document = { file = epub_path, info = { has_pages = true } } },
         }
-        assert.is_false(bridge:onPosUpdate(fixed_plugin, 100, 0.30))
+        assert.is_nil(bridge:onPosUpdate(fixed_plugin, 100, 0.30))
         assert.are.equal(0, sched:pendingCount())
 
-        -- Unrelated local file must be ignored.
+        -- Unrelated local file must be ignored and return nil.
         local other_plugin = {
             ui = { document = { file = "/mnt/us/other_local.epub", info = { has_pages = false } } },
         }
-        assert.is_false(bridge:onPosUpdate(other_plugin, 100, 0.30))
+        assert.is_nil(bridge:onPosUpdate(other_plugin, 100, 0.30))
         assert.are.equal(0, sched:pendingCount())
 
-        -- Reflowable EPUB updates coalesce over READER_PROGRESS_DEBOUNCE_SEC (10s).
-        assert.is_true(bridge:onPosUpdate(plugin, 100, 0.20))
+        -- Reflowable EPUB updates coalesce over READER_PROGRESS_DEBOUNCE_SEC (10s) and return nil.
+        assert.is_nil(bridge:onPosUpdate(plugin, 100, 0.20))
+        assert.are.equal(1, sched:pendingCount())
         sched:advance(5)
         assert.are.equal(0, #patch_calls)
-        assert.is_true(bridge:onPosUpdate(plugin, 200, 0.42))
+        assert.is_nil(bridge:onPosUpdate(plugin, 200, 0.42))
         sched:advance(9.5)
         assert.are.equal(0, #patch_calls)
         sched:advance(1.0)
@@ -1190,15 +1420,15 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         assert.are.equal(42, patch_calls[1].payload.page)
         assert.is_false(patch_calls[1].payload.completed)
 
-        -- Normal suspend (not closing) flushes latest progress immediately and keeps outbox on network failure.
-        assert.is_true(bridge:onPosUpdate(plugin, 300, 0.61))
+        -- Normal suspend (not closing) flushes latest progress immediately, returns nil, keeps outbox on failure.
+        assert.is_nil(bridge:onPosUpdate(plugin, 300, 0.61))
         assert.are.equal(1, sched:pendingCount())
         local orig_patch = mock_client.patchReadProgress
         mock_client.patchReadProgress = function(_self, book_id, payload, cb)
             patch_calls[#patch_calls + 1] = { book_id = book_id, payload = payload }
             if cb then cb(false, "offline") end
         end
-        assert.is_true(bridge:onSuspend(plugin))
+        assert.is_nil(bridge:onSuspend(plugin))
         assert.are.equal(0, sched:pendingCount())
         assert.are.equal(2, #patch_calls)
         assert.are.equal(61, patch_calls[2].payload.page)
@@ -1208,21 +1438,156 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         mock_client.patchReadProgress = orig_patch
 
         -- Update progress again (not yet flushed), then close document.
-        assert.is_true(bridge:onPosUpdate(plugin, 350, 0.77))
+        assert.is_nil(bridge:onPosUpdate(plugin, 350, 0.77))
         assert.are.equal(1, sched:pendingCount())
 
         -- Reset launcher flag to confirm onCloseDocument keeps return_to_bookshelf armed.
         Launcher.setReturnToBookshelf(false)
-        assert.is_true(bridge:onCloseDocument(plugin))
+        assert.is_nil(bridge:onCloseDocument(plugin))
 
         -- Closing guard MUST cancel debounce timer, flush final progress exactly once,
-        -- short-circuit re-entrant onSuspend/onResume, keep return_to_bookshelf=true, and clear session.
+        -- short-circuit re-entrant onSuspend/onResume without extra PATCH, keep return_to_bookshelf=true, clear session.
         assert.are.equal(0, sched:pendingCount())
         assert.are.equal(3, #patch_calls)
         assert.are.equal(77, patch_calls[3].payload.page)
-        assert.is_false(reentrant_suspend_result)
-        assert.is_false(reentrant_resume_result)
+        assert.is_nil(reentrant_suspend_result)
+        assert.is_nil(reentrant_resume_result)
         assert.is_nil(bridge:getActiveSession())
         assert.is_true(Launcher.consumeReturnToBookshelf())
+    end)
+
+    it("creates a dedicated ApiClient when FileManager closes its pool and closes it only after final close PATCH", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local sched = makeFakeScheduler()
+        assert.is_true(Storage.saveAuth({
+            server_url = "https://epub.example.com",
+            api_key = "fk115_epub_key",
+            insecure_tls = true,
+        }, storage_opts))
+
+        local epub_path = Storage.getEpubCachePath("epub-pool", storage_opts)
+        Storage.ensureZones(storage_opts)
+        Storage.atomicWriteFile(epub_path, "PK\3\4EPUB", { ffi_util = false })
+
+        -- FileManager's ApiClient (owns its own pool) will be closed on ReaderUI transition.
+        local fm_client = ApiClient.new({
+            server_url = "https://epub.example.com",
+            api_key = "fk115_epub_key",
+            device_id = "kobo-epub-dev",
+        })
+
+        local dedicated_created = {}
+        local pending_patch_cb = nil
+        local dedicated_closed = 0
+        local bridge = NativeEpubBridge.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            launcher = Launcher,
+            reader_ui = { showReader = function() end },
+            scheduler = sched,
+            api_client_factory = function(opts)
+                local inst = {
+                    opts = opts,
+                    patches = {},
+                    patchReadProgress = function(self_c, book_id, payload, cb)
+                        self_c.patches[#self_c.patches + 1] = { book_id = book_id, payload = payload }
+                        pending_patch_cb = cb
+                    end,
+                    close = function(self_c)
+                        self_c._closed = true
+                        dedicated_closed = dedicated_closed + 1
+                    end,
+                }
+                dedicated_created[#dedicated_created + 1] = inst
+                return inst
+            end,
+        })
+
+        assert.is_true(bridge:openEpub({ id = "epub-pool", mediaProfile = "EPUB" }, {
+            api_client = fm_client,
+        }))
+
+        -- Simulate FileManager:onCloseWidget() closing fm_client & its pool!
+        fm_client:close()
+        assert.is_true(fm_client.pool._closed)
+
+        local plugin = {
+            ui = { document = { file = epub_path, info = { has_pages = false } } },
+        }
+        bridge:onPosUpdate(plugin, 100, 0.55)
+        sched:advance(10)
+
+        -- Bridge MUST have provisioned a dedicated ApiClient from Storage.loadConfig!
+        assert.are.equal(1, #dedicated_created)
+        assert.are.equal("https://epub.example.com", dedicated_created[1].opts.server_url)
+        assert.are.equal("fk115_epub_key", dedicated_created[1].opts.api_key)
+        assert.is_true(dedicated_created[1].opts.insecure_tls)
+        assert.are.equal(1, #dedicated_created[1].patches)
+        assert.are.equal(55, dedicated_created[1].patches[1].payload.page)
+        pending_patch_cb(true)
+        assert.are.equal(0, dedicated_closed)
+
+        -- Closing document flushes final progress; dedicated client MUST stay open until PATCH callback returns.
+        bridge:onPosUpdate(plugin, 200, 0.80)
+        bridge:onCloseDocument(plugin)
+        assert.are.equal(2, #dedicated_created[1].patches)
+        assert.are.equal(80, dedicated_created[1].patches[2].payload.page)
+        assert.are.equal(0, dedicated_closed)
+
+        pending_patch_cb(true)
+        assert.are.equal(1, dedicated_closed)
+    end)
+
+    it("uses CAS when clearing outbox so an in-flight PATCH response never deletes newer local progress", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local sched = makeFakeScheduler()
+        local epub_path = Storage.getEpubCachePath("epub-cas", storage_opts)
+        Storage.ensureZones(storage_opts)
+        Storage.atomicWriteFile(epub_path, "PK\3\4EPUB", { ffi_util = false })
+
+        local now = 1700001000
+        local patch_cbs = {}
+        local mock_client = {
+            patchReadProgress = function(_self, _book_id, _payload, cb)
+                patch_cbs[#patch_cbs + 1] = cb
+            end,
+        }
+
+        local bridge = NativeEpubBridge.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            launcher = Launcher,
+            api_client = mock_client,
+            reader_ui = { showReader = function() end },
+            scheduler = sched,
+            now_fn = function() return now end,
+        })
+
+        assert.is_true(bridge:openEpub({ id = "epub-cas", mediaProfile = "EPUB" }, {}))
+        local plugin = {
+            ui = { document = { file = epub_path, info = { has_pages = false } } },
+        }
+
+        -- Flush #1 at page 30 (ts=1700001000) stays in-flight.
+        bridge:onPosUpdate(plugin, 100, 0.30)
+        sched:advance(10)
+        assert.are.equal(1, #patch_cbs)
+
+        -- Before Flush #1 finishes, user advances to page 65 (ts=1700001015).
+        now = 1700001015
+        bridge:onPosUpdate(plugin, 200, 0.65)
+        sched:advance(10)
+        assert.are.equal(2, #patch_cbs)
+
+        -- Stale Flush #1 succeeds first: CAS MUST keep page 65 in disk outbox!
+        patch_cbs[1](true)
+        local after_stale = Storage.loadProgressOutbox(storage_opts)
+        assert.is_table(after_stale["epub-cas"])
+        assert.are.equal(65, after_stale["epub-cas"].page)
+
+        -- Fresh Flush #2 succeeds: matching CAS removes entry cleanly.
+        patch_cbs[2](true)
+        local after_fresh = Storage.loadProgressOutbox(storage_opts)
+        assert.is_nil(after_fresh["epub-cas"])
     end)
 end)

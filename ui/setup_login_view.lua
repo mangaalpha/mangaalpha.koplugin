@@ -57,10 +57,19 @@ local function resolveBaseClass()
         tbl.__index = tbl
         return setmetatable(tbl, { __index = self })
     end
+    function Base:_init()
+        self._ordered_touch_zones = self._ordered_touch_zones or {}
+        self._zones = self._zones or {}
+        self.ges_events = self.ges_events or {}
+        self.key_events = self.key_events or {}
+    end
     function Base:new(o)
         o = o or {}
         setmetatable(o, self)
         self.__index = self
+        if type(o._init) == "function" then
+            o:_init()
+        end
         if type(o.init) == "function" then
             o:init()
         end
@@ -371,10 +380,19 @@ local SetupLoginView = BaseWidget:extend{
     covers_fullscreen = true,
 }
 
+-- INVARIANT(§1.6): Custom :new MUST invoke InputContainer/FocusManager:_init()
+-- so _ordered_touch_zones and ges_events are initialized before any blank-area tap.
 function SetupLoginView:new(o)
     o = o or {}
     setmetatable(o, self)
     self.__index = self
+    if type(o._init) == "function" then
+        o:_init()
+    end
+    o._ordered_touch_zones = o._ordered_touch_zones or {}
+    o._zones = o._zones or {}
+    o.ges_events = o.ges_events or {}
+    o.key_events = o.key_events or {}
     if not o._initialized then
         o:init()
     end
@@ -548,9 +566,12 @@ end
 function SetupLoginView:_openFieldEditor(title, initial_val, hint, is_password, on_save)
     self._modal.showTextInputDialog({
         title = title,
+        input = initial_val or "",
         value = initial_val or "",
         text = initial_val or "",
+        input_hint = hint or "",
         hint = hint or "",
+        text_type = is_password and "password" or nil,
         is_password = is_password == true,
         on_confirm = function(val)
             if self._closed then
@@ -606,6 +627,7 @@ function SetupLoginView:_rebuildUI()
     local header = self._theme.MonoHeader:new{
         title = _("MangaAlpha 登录配对"),
         right_widgets = header_right,
+        right_buttons = header_right,
         right = header_right,
         width = content_w,
         text_scale = ts,
@@ -664,20 +686,28 @@ function SetupLoginView:_rebuildUI()
     }
     H.appendRow(focus_rows, { server_btn })
 
+    local tls_label = _("允许内网自签 HTTPS（insecure_tls）")
+    local function handleTlsToggle(new_val)
+        if type(new_val) == "boolean" then
+            self.insecure_tls = new_val
+        else
+            self.insecure_tls = not self.insecure_tls
+        end
+        local ui_mgr = self:_getUIManager()
+        if ui_mgr and type(ui_mgr.setDirty) == "function" then
+            ui_mgr:setDirty(self, "ui")
+        end
+    end
     local tls_toggle = self._theme.MonoToggleRow:new{
-        text = _("允许内网自签 HTTPS（insecure_tls）"),
-        label = _("允许内网自签 HTTPS（insecure_tls）"),
+        title = tls_label,
+        text = tls_label,
+        label = tls_label,
         checked = self.insecure_tls == true,
         value = self.insecure_tls == true,
         width = content_w,
         text_scale = ts,
-        on_toggle = function(new_val)
-            if type(new_val) == "boolean" then
-                self.insecure_tls = new_val
-            else
-                self.insecure_tls = not self.insecure_tls
-            end
-        end,
+        callback = handleTlsToggle,
+        on_toggle = handleTlsToggle,
     }
     H.appendRow(focus_rows, { tls_toggle })
 
