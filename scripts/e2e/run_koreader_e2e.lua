@@ -277,6 +277,9 @@ local PluginLoader = require("pluginloader")
 
 local sw, sh = Screen:getWidth(), Screen:getHeight()
 local has_color = Device:hasColorScreen()
+local has_bgr = (type(Device.hasBGRFrameBuffer) == "function" and Device:hasBGRFrameBuffer()) or false
+local IS_SYNTHETIC_ENV = os.getenv("MA_E2E_IS_SYNTHETIC") == "1"
+local is_synthetic_server = IS_SYNTHETIC_ENV
 
 local groundtruth = {
     schema_version = 2,
@@ -328,7 +331,8 @@ local function captureScreen(filename, step_meta)
         Screen:refreshFull(0, 0, sw, sh)
     end
     local full_path = OUT_DIR .. "/" .. filename
-    Screen.bb:writePNG(full_path)
+    -- P1-1: Pass Device:hasBGRFrameBuffer() so Kobo 32bpp BGRA screenshots match true RGB channels.
+    Screen.bb:writePNG(full_path, has_bgr)
     assert(lfs.attributes(full_path, "mode") == "file", "screenshot write failed: " .. full_path)
     local entry = {
         filename = filename,
@@ -363,6 +367,9 @@ local function runRealApiProbe()
     local ok_h, st_h, body_h = realHttpGet(SERVER_URL .. "/health")
     assert(ok_h and st_h == 200 and body_h:find('"ok"', 1, true),
         "real /health probe failed: status=" .. tostring(st_h) .. " body=" .. tostring(body_h))
+    if body_h:find('"synthetic"%s*:%s*true') then
+        is_synthetic_server = true
+    end
 
     local ok_u, st_u = realHttpGet(SERVER_URL .. "/api/v1/series?size=5")
     assert(ok_u and (st_u == 401 or st_u == 403),
@@ -373,12 +380,102 @@ local function runRealApiProbe()
         and (body_s:find('"content"', 1, true) or body_s:find('"id"', 1, true)),
         "real /api/v1/series dynamic selection probe failed: status=" .. tostring(st_s))
 
+    groundtruth.is_synthetic_server = is_synthetic_server
     groundtruth.api_probe = {
         health_status = st_h,
         unauth_rejected_status = st_u,
         series_status = st_s,
         series_bytes = #body_s,
     }
+end
+
+local function appendNonEmptyText(dst, val)
+    if type(val) ~= "string" then
+        return
+    end
+    local trimmed = val:match("^%s*(.-)%s*$")
+    if trimmed and trimmed ~= "" then
+        for i = 1, #dst do
+            if dst[i] == trimmed then
+                return
+            end
+        end
+        dst[#dst + 1] = trimmed
+    end
+end
+
+local function extractDynamicTextsFromSeries(series_obj)
+    local out = {}
+    if type(series_obj) ~= "table" then
+        return out
+    end
+    appendNonEmptyText(out, series_obj.title)
+    appendNonEmptyText(out, series_obj.name)
+    local meta = series_obj.metadata
+    if type(meta) == "table" then
+        appendNonEmptyText(out, meta.title)
+        if type(meta.summary) == "string" and meta.summary ~= "" then
+            appendNonEmptyText(out, meta.summary)
+            for line in (meta.summary .. "\n"):gmatch("([^\n]*)\n") do
+                appendNonEmptyText(out, line)
+            end
+        end
+    end
+    if type(series_obj.summary) == "string" and series_obj.summary ~= "" then
+        appendNonEmptyText(out, series_obj.summary)
+        for line in (series_obj.summary .. "\n"):gmatch("([^\n]*)\n") do
+            appendNonEmptyText(out, line)
+        end
+    end
+    return out
+end
+
+local function isEpubBookItem(book)
+    if type(book) ~= "table" then
+        return false
+    end
+    local media = book.media
+    local mt = ""
+    if type(media) == "table" and type(media.mediaType) == "string" then
+        mt = media.mediaType:lower()
+    elseif type(book.mediaType) == "string" then
+        mt = book.mediaType:lower()
+    end
+    if mt:find("epub", 1, true) then
+        return true
+    end
+    local url = tostring(book.url or book.name or ""):lower()
+    return url:match("%.epub$") ~= nil
+end
+
+local function decodeJsonSafe(raw)
+    local ok_j, json_mod = pcall(require, "json")
+    if not ok_j or type(json_mod) ~= "table" or type(json_mod.decode) ~= "function" then
+        return nil
+    end
+    local ok_d, parsed = pcall(json_mod.decode, raw)
+    if ok_d then
+        return parsed
+    end
+    return nil
+end
+
+local function findDynamicEpubBook()
+    local ok_b, st_b, body_b = realHttpGet(SERVER_URL .. "/api/v1/books?size=50", { ["X-API-Key"] = API_KEY })
+    if not (ok_b and st_b == 200 and type(body_b) == "string" and #body_b > 2) then
+        return nil
+    end
+    local parsed = decodeJsonSafe(body_b)
+    local list = (type(parsed) == "table" and type(parsed.content) == "table") and parsed.content or parsed
+    if type(list) ~= "table" then
+        return nil
+    end
+    for i = 1, #list do
+        if isEpubBookItem(list[i]) then
+            return list[i]
+        end
+    end
+    return nil
 end
 
 local function runSelfTestMode()
@@ -404,10 +501,13 @@ local function runSelfTestMode()
     local widget = canary:showCanary()
     assert(type(widget) == "table", "canary:showCanary() returned nil")
 
+    -- P1-1: Verify corner RGB calibration on BOTH color e-ink AND Kobo 32bpp BGRA framebuffer.
+    local check_cal = has_color or (PLATFORM == "kobo")
+
     captureScreen("01_canary_boot.png", {
         step = "canary_boot",
         expected_texts = widget.expected_texts,
-        expect_color_calibration = has_color,
+        expect_color_calibration = check_cal,
         calibration_blocks = widget.calibration_blocks,
         rendered_text_mismatch = widget.rendered_text_mismatch == true,
     })
@@ -420,12 +520,12 @@ local function runSelfTestMode()
     captureScreen("02_canary_after_tap.png", {
         step = "canary_after_tap",
         expected_texts = widget.expected_texts,
-        expect_color_calibration = has_color,
+        expect_color_calibration = check_cal,
         calibration_blocks = widget.calibration_blocks,
         rendered_text_mismatch = widget.rendered_text_mismatch == true,
     })
 
-    groundtruth.expect_color_calibration = has_color
+    groundtruth.expect_color_calibration = check_cal
     groundtruth.calibration_blocks = widget.calibration_blocks
     groundtruth.expected_texts = widget.expected_texts
     groundtruth.rendered_text_mismatch = widget.rendered_text_mismatch == true
@@ -478,9 +578,25 @@ local function runFullMode()
     end, 12.0)
     assert(shelf_ready, "bookshelf grid failed to load items over real HTTP")
 
+    -- P0-2: Dynamically extract real displayed shelf titles (never hardcode synthetic strings on real DB!).
+    local shelf_expected = {}
+    local shelf_items = (type(shell.items) == "table" and shell.items) or {}
+    for i = 1, math.min(6, #shelf_items) do
+        local it = shelf_items[i]
+        if type(it) == "table" then
+            appendNonEmptyText(shelf_expected, it.title or it.name)
+        end
+    end
+    for i = 1, math.min(6, #shell.grid.cards) do
+        local card = shell.grid.cards[i]
+        if type(card) == "table" and type(card.item) == "table" then
+            appendNonEmptyText(shelf_expected, card.item.title or card.item.name)
+        end
+    end
+
     captureScreen("01_bookshelf.png", {
         step = "bookshelf",
-        expected_texts = { "测试漫画 Alpha", "测试轻小说 EPUB" },
+        expected_texts = shelf_expected,
     })
 
     -- Tap first card via real KOReader Gesture event to open Series Detail view.
@@ -497,16 +613,39 @@ local function runFullMode()
     end, 12.0)
     assert(detail_ready, "series detail view failed to open and load books over real HTTP")
 
+    local detail_widget = UIManager:getTopmostVisibleWidget()
+    -- P0-2: Dynamically extract real series title + full multi-line summary from live detail/API payload.
+    local detail_expected = extractDynamicTextsFromSeries(detail_widget.series or detail_widget.item)
+    local sid = (type(detail_widget.series) == "table" and detail_widget.series.id)
+        or (type(detail_widget.item) == "table" and detail_widget.item.id)
+        or detail_widget.series_id
+    if type(sid) == "string" and sid ~= "" then
+        local ok_sd, st_sd, body_sd = realHttpGet(SERVER_URL .. "/api/v1/series/" .. sid, { ["X-API-Key"] = API_KEY })
+        if ok_sd and st_sd == 200 then
+            local parsed_sd = decodeJsonSafe(body_sd)
+            local api_texts = extractDynamicTextsFromSeries(parsed_sd)
+            for i = 1, #api_texts do
+                appendNonEmptyText(detail_expected, api_texts[i])
+            end
+        end
+    end
+
     captureScreen("02_detail.png", {
         step = "series_detail",
-        expected_texts = { "Alpha Beta Gamma", "测试多行作品简介", "English words" },
+        expected_texts = detail_expected,
     })
 
-    -- Open first manga volume via DetailView/Shell and verify real StreamReader page render.
-    local detail_widget = UIManager:getTopmostVisibleWidget()
-    local first_book = detail_widget.books[1]
+    -- Pick a comic (non-EPUB) volume first for StreamReader verification.
+    local comic_idx = 1
+    for i = 1, #detail_widget.books do
+        if not isEpubBookItem(detail_widget.books[i]) then
+            comic_idx = i
+            break
+        end
+    end
+    local first_book = detail_widget.books[comic_idx]
     assert(first_book ~= nil, "detail view has no books")
-    shell:openBook(first_book, { books = detail_widget.books, index = 1 })
+    shell:openBook(first_book, { books = detail_widget.books, index = comic_idx })
 
     local reader_ready = pumpUiLoop(function()
         local top = UIManager:getTopmostVisibleWidget()
@@ -524,24 +663,110 @@ local function runFullMode()
     UIManager:sendEvent(makeTapEvent(sw / 2, sh / 2))
     pumpUiLoop(function()
         return reader_widget.chrome_visible == true
+            or (reader_widget._chrome and type(reader_widget._chrome.isBarsVisible) == "function"
+                and reader_widget._chrome:isBarsVisible())
     end, 2.0)
     captureScreen("04_reader_chrome.png", {
         step = "reader_chrome",
         expected_texts = {},
     })
 
-    -- Close chrome, enter quadrant zoom (and apply LUT if supported) to verify rendering.
-    if reader_widget.chrome_visible and type(reader_widget.hideChrome) == "function" then
+    -- P0-3: Advance to next page/slot & open 3-Tab reader settings drawer.
+    if reader_widget._chrome and type(reader_widget._chrome.hideBars) == "function" then
+        reader_widget._chrome:hideBars()
+    elseif reader_widget.chrome_visible and type(reader_widget.hideChrome) == "function" then
         reader_widget:hideChrome()
     end
+    if type(reader_widget.nextSlot) == "function" then
+        pcall(reader_widget.nextSlot, reader_widget)
+        pumpUiLoop(function() return reader_widget._current_bb ~= nil end, 6.0)
+    end
+    if reader_widget._chrome and type(reader_widget._chrome.openSettingsDrawer) == "function" then
+        pcall(reader_widget._chrome.openSettingsDrawer, reader_widget._chrome)
+        pumpUiLoop(function() return true end, 0.3)
+        captureScreen("05_reader_settings_drawer.png", {
+            step = "reader_settings_drawer",
+            expected_texts = {},
+        })
+        if type(reader_widget._chrome.dismissTopLayer) == "function" then
+            pcall(reader_widget._chrome.dismissTopLayer, reader_widget._chrome)
+        end
+    end
+
+    -- Enter quadrant zoom (and apply LUT if supported) to verify rendering.
     if type(reader_widget.enterQuadrantZoom) == "function" then
-        reader_widget:enterQuadrantZoom()
+        pcall(reader_widget.enterQuadrantZoom, reader_widget)
     end
     pumpUiLoop(function() return true end, 0.2)
-    captureScreen("05_reader_lut_zoom.png", {
+    captureScreen("06_reader_lut_zoom.png", {
         step = "reader_lut_zoom",
         expected_texts = {},
     })
+
+    -- Close manga reader back to detail/shelf.
+    if type(reader_widget.close) == "function" then
+        pcall(reader_widget.close, reader_widget)
+    elseif type(reader_widget.onClose) == "function" then
+        pcall(reader_widget.onClose, reader_widget)
+    else
+        UIManager:close(reader_widget)
+    end
+    pumpUiLoop(function() return UIManager:getTopmostVisibleWidget() ~= reader_widget end, 2.0)
+
+    -- P0-3: Bookshelf 3-Tab Settings page (账户 | 显示 | 插件).
+    if type(shell.openSettings) == "function" then
+        local settings_widget = shell:openSettings()
+        pumpUiLoop(function()
+            local top = UIManager:getTopmostVisibleWidget()
+            return top ~= nil and top ~= shell and top ~= detail_widget
+        end, 3.0)
+        captureScreen("07_bookshelf_settings.png", {
+            step = "bookshelf_settings",
+            expected_texts = {},
+        })
+        local top_s = settings_widget or UIManager:getTopmostVisibleWidget()
+        if top_s and top_s ~= shell and top_s ~= detail_widget then
+            if type(top_s.onClose) == "function" then
+                pcall(top_s.onClose, top_s)
+            else
+                UIManager:close(top_s)
+            end
+        end
+        pumpUiLoop(function() return true end, 0.2)
+    end
+
+    -- P0-3: Online streaming EPUB handoff to native KOReader ReaderUI + return progress check.
+    local epub_book = findDynamicEpubBook()
+    if epub_book ~= nil then
+        groundtruth.epub_book_id = epub_book.id
+        local ok_ep, ep_err = pcall(function()
+            shell:openBook(epub_book, { books = { epub_book }, index = 1 })
+            local ReaderUI = require("apps/reader/readerui")
+            local epub_ready = pumpUiLoop(function()
+                return ReaderUI.instance ~= nil and ReaderUI.instance.document ~= nil
+            end, 20.0)
+            assert(epub_ready, "native ReaderUI did not open streaming EPUB")
+            local epub_texts = {}
+            appendNonEmptyText(epub_texts, epub_book.name)
+            if type(epub_book.metadata) == "table" then
+                appendNonEmptyText(epub_texts, epub_book.metadata.title)
+            end
+            captureScreen("08_epub_reader.png", {
+                step = "epub_reader",
+                expected_texts = epub_texts,
+            })
+            UIManager:close(ReaderUI.instance)
+            pumpUiLoop(function() return ReaderUI.instance == nil end, 5.0)
+            groundtruth.epub_handoff_ok = true
+        end)
+        if not ok_ep then
+            groundtruth.epub_handoff_ok = false
+            groundtruth.epub_handoff_error = tostring(ep_err)
+            error("EPUB native ReaderUI handoff failed: " .. tostring(ep_err))
+        end
+    else
+        groundtruth.epub_handoff_ok = nil
+    end
 
     -- Trigger diagnostic probe upload over real HTTP.
     local diag = plugin:_getDiag()
@@ -557,12 +782,14 @@ local function runFullMode()
         groundtruth.diag_probe_uploaded = probe_ok
     end
 
-    -- Verify server test state recorded requests & zero forbidden header violations.
-    local ok_st, code_st, body_st = realHttpGet(SERVER_URL .. "/_test/state")
-    assert(ok_st and code_st == 200, "failed to query /_test/state")
-    assert(body_st:find('"forbidden_header_violations":[]', 1, true)
-        or body_st:find('"forbidden_header_violations": []', 1, true),
-        "INVARIANT §1.3 violation: server observed forbidden Origin/Referer/Sec-Fetch-Site header!")
+    -- P0-2: Only assert /_test/state on synthetic target server (real MangaAlpha server has no /_test/state).
+    if is_synthetic_server then
+        local ok_st, code_st, body_st = realHttpGet(SERVER_URL .. "/_test/state")
+        assert(ok_st and code_st == 200, "failed to query synthetic /_test/state")
+        assert(body_st:find('"forbidden_header_violations":[]', 1, true)
+            or body_st:find('"forbidden_header_violations": []', 1, true),
+            "INVARIANT §1.3 violation: server observed forbidden Origin/Referer/Sec-Fetch-Site header!")
+    end
 
     if type(plugin.onExit) == "function" then
         plugin:onExit()
@@ -591,6 +818,12 @@ if not ok_all then
     os.exit(1)
 end
 
+-- P0-1: Always persist journey_groundtruth.json and flush stdout BEFORE Device:exit() / os.exit(0, false)!
+writeJsonFile(OUT_DIR .. "/journey_groundtruth.json", groundtruth)
+print(string.format(
+    "KOREADER_E2E_OK mode=%s platform=%s profile=%s screen=%dx%d screenshots=%d",
+    E2E_MODE, PLATFORM, PROFILE, sw, sh, #groundtruth.screenshots
+))
 if type(Device.exit) == "function" then
     pcall(Device.exit, Device)
 end
@@ -598,9 +831,3 @@ io.stdout:flush()
 io.stderr:flush()
 -- Explicit clean exit avoids glibc 2.36 dlclose() ordering crash on older Kobo ARMv7 .so libs during lua_close().
 os.exit(0, false)
-
-writeJsonFile(OUT_DIR .. "/journey_groundtruth.json", groundtruth)
-print(string.format(
-    "KOREADER_E2E_OK mode=%s platform=%s profile=%s screen=%dx%d screenshots=%d",
-    E2E_MODE, PLATFORM, PROFILE, sw, sh, #groundtruth.screenshots
-))

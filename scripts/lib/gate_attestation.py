@@ -120,9 +120,9 @@ KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
 GATE_AUTHORITATIVE_COMMANDS: dict[str, str] = {
     "fast_ci": "bash scripts/verify-fast-ci.sh",
     "dist_package_integrity": "python3 scripts/verify-dist-package.py",
-    "lua_ffi_fuzz_soak": "bash scripts/run-fuzz-and-soak.sh",
-    "eink_3platform_real_visual": "bash scripts/verify-koplugin-real-e2e.sh",
-    "gcp_arm64_heavy": "bash scripts/run-koplugin-heavy-verify.sh",
+    "lua_ffi_fuzz_soak": "bash scripts/fuzz/run-fuzz-and-soak.sh --record-receipt",
+    "eink_3platform_real_visual": "verify-koplugin-real-e2e",
+    "gcp_arm64_heavy": "run-koplugin-heavy-verify --auto",
 }
 
 RELEASE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")

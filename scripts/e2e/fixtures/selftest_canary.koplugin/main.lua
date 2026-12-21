@@ -180,10 +180,18 @@ function CanaryWidget:paintTo(bb, x, y)
     local border = math.max(4, math.floor(math.min(sw, sh) * 0.008))
     bb:paintBorder(x, y, sw, sh, border, Blitbuffer.COLOR_BLACK, 0)
 
+    local has_bgr = type(Device.hasBGRFrameBuffer) == "function" and Device:hasBGRFrameBuffer() or false
+    local function makeColor(r, g, b)
+        if has_bgr then
+            return Blitbuffer.ColorRGB32(b, g, r, 255)
+        end
+        return Blitbuffer.ColorRGB32(r, g, b, 255)
+    end
+
     local cb = self.calibration_blocks
-    bb:paintRectRGB32(x + cb.red.x, y + cb.red.y, cb.red.w, cb.red.h, Blitbuffer.ColorRGB32(230, 20, 20, 255))
-    bb:paintRectRGB32(x + cb.green.x, y + cb.green.y, cb.green.w, cb.green.h, Blitbuffer.ColorRGB32(20, 210, 20, 255))
-    bb:paintRectRGB32(x + cb.blue.x, y + cb.blue.y, cb.blue.w, cb.blue.h, Blitbuffer.ColorRGB32(20, 20, 230, 255))
+    bb:paintRectRGB32(x + cb.red.x, y + cb.red.y, cb.red.w, cb.red.h, makeColor(230, 20, 20))
+    bb:paintRectRGB32(x + cb.green.x, y + cb.green.y, cb.green.w, cb.green.h, makeColor(20, 210, 20))
+    bb:paintRectRGB32(x + cb.blue.x, y + cb.blue.y, cb.blue.w, cb.blue.h, makeColor(20, 20, 230))
     bb:paintRect(x + cb.black.x, y + cb.black.y, cb.black.w, cb.black.h, Blitbuffer.COLOR_BLACK)
 
     local base_pt = math.max(12, math.min(22, math.floor(sw / 48)))

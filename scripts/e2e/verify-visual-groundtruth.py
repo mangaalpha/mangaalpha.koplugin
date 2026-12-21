@@ -833,6 +833,23 @@ def verify_directory(
         if strict:
             global_errors.append(msg)
 
+    # P0-1 Fail-Closed guard: in --strict mode, EVERY directory containing PNG screenshots
+    # MUST also contain a valid journey_groundtruth.json so metadata/expected_texts/color checks
+    # can never silently degrade to empty {}.
+    if strict:
+        png_dirs = sorted({p.parent.resolve() for p in png_files})
+        for pdir in png_dirs:
+            rel_dir = pdir.relative_to(input_dir).as_posix() if pdir != input_dir else "."
+            jt_path = pdir / "journey_groundtruth.json"
+            if not jt_path.is_file():
+                global_errors.append(
+                    f"{rel_dir}: missing required journey_groundtruth.json alongside PNG screenshots"
+                )
+            elif pdir not in dir_gt_map:
+                global_errors.append(
+                    f"{rel_dir}: journey_groundtruth.json failed to parse or load"
+                )
+
     screenshot_entries: list[dict[str, Any]] = []
     decoded_for_sheet: list[tuple[str, DecodedPng]] = []
     selftest_text_checked_count = 0
@@ -937,6 +954,12 @@ def verify_directory(
                             f"(dark_px={dark_px}, ratio={dark_ratio:.6f})"
                         )
 
+        raw_expected_texts = shot_meta.get("expected_texts")
+        if not isinstance(raw_expected_texts, list) or len(raw_expected_texts) == 0:
+            dir_texts = dir_meta.get("expected_texts")
+            raw_expected_texts = dir_texts if isinstance(dir_texts, list) else []
+        expected_texts_list = [str(t) for t in raw_expected_texts if isinstance(t, str) and t != ""]
+
         global_errors.extend(shot_errors)
         entry: dict[str, Any] = {
             "path": rel_png,
@@ -952,6 +975,7 @@ def verify_directory(
             "platform": shot_meta.get("platform") or dir_meta.get("platform") or "unknown",
             "profile": shot_meta.get("profile") or dir_meta.get("profile") or "unknown",
             "step": shot_meta.get("step") or png_path.stem,
+            "expected_texts": expected_texts_list,
             "color_calibration_checked": color_cal_checked,
             "color_calibration_ok": color_cal_ok,
             "checks_ok": len(shot_errors) == 0,

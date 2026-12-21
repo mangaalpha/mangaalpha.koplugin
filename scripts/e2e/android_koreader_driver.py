@@ -350,8 +350,88 @@ def deploy_plugin_and_config(
                 timeout=120,
                 check=True,
             )
+            # P0-3: Place fresh one-shot settings/mangaalpha.autolaunch marker (Launcher.AUTOLAUNCH_MAX_AGE_SEC=120)
+            # so official KOReader APK launches straight into MangaAlpha bookshelf instead of stopping at FileManager.
+            run_adb(adb_bin, serial, ["shell", "mkdir", "-p", "/sdcard/koreader/settings"], check=True)
+            autolaunch_file = tmp_stage / "mangaalpha.autolaunch"
+            autolaunch_file.write_text(f"{int(time.time())}\n", encoding="utf-8")
+            run_adb(
+                adb_bin,
+                serial,
+                ["push", str(autolaunch_file), "/sdcard/koreader/settings/mangaalpha.autolaunch"],
+                check=True,
+            )
     finally:
         shutil.rmtree(tmp_stage, ignore_errors=True)
+
+
+def fetch_dynamic_series_expected_texts(port: int, api_key: str) -> tuple[list[str], list[str]]:
+    """Query local tunnel /api/v1/series?size=5 on host side for real dynamic groundtruth texts."""
+    import urllib.request
+
+    shelf_texts: list[str] = []
+    detail_texts: list[str] = []
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v1/series?size=5",
+            headers={"X-API-Key": api_key, "Accept": "application/json"},
+        )
+        with opener.open(req, timeout=10) as resp:
+            if resp.status != 200:
+                return shelf_texts, detail_texts
+            data = json.loads(resp.read().decode("utf-8"))
+        items = data.get("content") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        for idx, item in enumerate(items[:5]):
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            title = (meta.get("title") or item.get("name") or "").strip()
+            if title and title not in shelf_texts:
+                shelf_texts.append(title)
+            if idx == 0:
+                if title:
+                    detail_texts.append(title)
+                summary = (meta.get("summary") or "").strip()
+                if summary:
+                    detail_texts.append(summary)
+                    for line in summary.splitlines():
+                        ln = line.strip()
+                        if ln and ln not in detail_texts:
+                            detail_texts.append(ln)
+    except Exception:
+        pass
+    return shelf_texts, detail_texts
+
+
+def verify_synthetic_server_saw_series_request(port: int) -> bool:
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/_test/state", timeout=8) as resp:
+            if resp.status != 200:
+                return False
+            state = json.loads(resp.read().decode("utf-8"))
+        reqs = state.get("requests") or state.get("request_log") or []
+        if isinstance(reqs, list):
+            for r in reqs:
+                path = r.get("path", "") if isinstance(r, dict) else str(r)
+                if "/series" in path or "/bookshelf/series" in path or "/libraries" in path:
+                    return True
+        return int(state.get("request_count", 0)) > 0
+    except Exception:
+        return False
+
+
+def send_real_tap(adb_bin: str, serial: str, x: int, y: int) -> None:
+    run_adb(
+        adb_bin,
+        serial,
+        ["shell", "input", "swipe", str(int(x)), str(int(y)), str(int(x)), str(int(y)), "80"],
+        timeout=15,
+        check=True,
+    )
 
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -374,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slot-name", default="api30", help="Emulator slot name (e.g. api23, api30, api34)")
     parser.add_argument("--inject-crash", action="store_true", help="Fault injection: trigger canary crash")
     parser.add_argument("--inject-missing-char", action="store_true", help="Fault injection: blank/corrupted canary render")
+    parser.add_argument("--is-synthetic", action="store_true", help="Target server is synthetic_ma_server.py (enables /_test/state checks)")
     parser.add_argument("--timeout", type=int, default=90, help="Overall readiness timeout in seconds")
     args = parser.parse_args(argv)
 
@@ -465,31 +546,23 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError("KOReader crashed during startup (detected by logcat watchdog)")
             raise TimeoutError(f"KOReader did not reach foreground within {args.timeout}s")
 
-        # 6. Capture boot screenshot and drive real touch/key interactions
-        boot_png = out_dir / "01_android_boot.png"
-        if not capture_screencap(adb_bin, serial, boot_png):
-            raise RuntimeError("adb exec-out screencap failed on 01_android_boot.png")
-        groundtruth["screenshots"].append({
-            "filename": boot_png.name,
-            "step": "android_boot",
-            "platform": "android",
-            "profile": args.slot_name,
-            "expected_texts": (
-                ["MANGAALPHA HARNESS SELFTEST CANARY OK", "TAPS: 0"] if args.harness_selftest else []
-            ),
-            "rendered_text_mismatch": bool(args.inject_missing_char),
-        })
-
-        # Send real center tap (80ms touch press/release so eventTime > downTime across Android APIs)
-        cx, cy = sw // 2, sh // 2
-        run_adb(
-            adb_bin,
-            serial,
-            ["shell", "input", "swipe", str(cx), str(cy), str(cx), str(cy), "80"],
-            timeout=15,
-            check=True,
-        )
+        # 6. Capture screenshots and drive real touch/key interactions
         if args.harness_selftest:
+            boot_png = out_dir / "01_android_boot.png"
+            if not capture_screencap(adb_bin, serial, boot_png):
+                raise RuntimeError("adb exec-out screencap failed on 01_android_boot.png")
+            groundtruth["screenshots"].append({
+                "filename": boot_png.name,
+                "step": "android_boot",
+                "platform": "android",
+                "profile": args.slot_name,
+                "expected_texts": ["MANGAALPHA HARNESS SELFTEST CANARY OK", "TAPS: 0"],
+                "rendered_text_mismatch": bool(args.inject_missing_char),
+            })
+
+            # Send real center tap (80ms touch press/release so eventTime > downTime across Android APIs)
+            cx, cy = sw // 2, sh // 2
+            send_real_tap(adb_bin, serial, cx, cy)
             tap_confirmed = False
             tap_deadline = time.monotonic() + 12.0
             while time.monotonic() < tap_deadline:
@@ -510,39 +583,111 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.5)
             if not tap_confirmed and not args.inject_crash:
                 raise RuntimeError("selftest_canary did not register taps=1 after real Android touch tap")
+
+            if watchdog.has_crash():
+                raise RuntimeError("KOReader crashed after center tap (detected by logcat watchdog)")
+
+            tap_png = out_dir / "02_android_after_tap.png"
+            if not capture_screencap(adb_bin, serial, tap_png):
+                raise RuntimeError("adb exec-out screencap failed on 02_android_after_tap.png")
+            groundtruth["screenshots"].append({
+                "filename": tap_png.name,
+                "step": "android_after_tap",
+                "platform": "android",
+                "profile": args.slot_name,
+                "expected_texts": ["MANGAALPHA HARNESS SELFTEST CANARY OK", "TAPS: 1"],
+                "rendered_text_mismatch": bool(args.inject_missing_char),
+            })
         else:
+            # P0-3 Full-mode real plugin journey driven via settings/mangaalpha.autolaunch
+            shelf_expected, detail_expected = fetch_dynamic_series_expected_texts(args.server_port, args.api_key)
+            # Wait up to 15s for MangaAlpha plugin to consume /sdcard/mangaalpha.txt & autolaunch bookshelf
+            burned = False
+            burn_deadline = time.monotonic() + 15.0
+            while time.monotonic() < burn_deadline:
+                if watchdog.has_crash():
+                    raise RuntimeError("KOReader crashed during MangaAlpha autolaunch")
+                chk = run_adb(adb_bin, serial, ["shell", "test -f /sdcard/mangaalpha.txt && echo EXISTS || echo BURNED"], check=False)
+                if "BURNED" in (chk.stdout or ""):
+                    burned = True
+                    break
+                time.sleep(1.0)
+            groundtruth["auth_txt_burned"] = burned
+            if not burned:
+                raise RuntimeError("full mode: /sdcard/mangaalpha.txt was NOT burned by MangaAlpha plugin on autolaunch")
+            time.sleep(4.5)
+
+            if args.is_synthetic:
+                saw_series = verify_synthetic_server_saw_series_request(args.server_port)
+                groundtruth["synthetic_server_saw_plugin_series_req"] = saw_series
+                if not saw_series:
+                    raise RuntimeError("full mode: synthetic server received no series/library request from Android plugin")
+
+            # Shot 1: Bookshelf grid
+            shelf_png = out_dir / "01_android_bookshelf.png"
+            if not capture_screencap(adb_bin, serial, shelf_png):
+                raise RuntimeError("adb exec-out screencap failed on 01_android_bookshelf.png")
+            groundtruth["screenshots"].append({
+                "filename": shelf_png.name,
+                "step": "android_bookshelf",
+                "platform": "android",
+                "profile": args.slot_name,
+                "expected_texts": shelf_expected,
+            })
+
+            # Shot 2: Tap first shelf card -> Series Detail view
+            send_real_tap(adb_bin, serial, int(sw * 0.22), int(sh * 0.28))
+            time.sleep(3.5)
+            if watchdog.has_crash():
+                raise RuntimeError("KOReader crashed entering Series Detail view")
+            detail_png = out_dir / "02_android_detail.png"
+            if not capture_screencap(adb_bin, serial, detail_png):
+                raise RuntimeError("adb exec-out screencap failed on 02_android_detail.png")
+            groundtruth["screenshots"].append({
+                "filename": detail_png.name,
+                "step": "android_detail",
+                "platform": "android",
+                "profile": args.slot_name,
+                "expected_texts": detail_expected,
+            })
+
+            # Shot 3: Tap primary "继续阅读/开始阅读" / first volume row -> Manga Reader + center tap for chrome
+            send_real_tap(adb_bin, serial, int(sw * 0.50), int(sh * 0.48))
+            time.sleep(4.0)
+            send_real_tap(adb_bin, serial, sw // 2, sh // 2)
+            time.sleep(1.5)
+            if watchdog.has_crash():
+                raise RuntimeError("KOReader crashed in Manga Reader view")
+            reader_png = out_dir / "03_android_reader.png"
+            if not capture_screencap(adb_bin, serial, reader_png):
+                raise RuntimeError("adb exec-out screencap failed on 03_android_reader.png")
+            groundtruth["screenshots"].append({
+                "filename": reader_png.name,
+                "step": "android_reader",
+                "platform": "android",
+                "profile": args.slot_name,
+                "expected_texts": [],
+            })
+
+            # Shot 4: Back to bookshelf -> tap top-right settings button -> Bookshelf 3-Tab Settings view
+            run_adb(adb_bin, serial, ["shell", "input", "keyevent", "4"], timeout=15, check=False)
+            time.sleep(1.5)
+            run_adb(adb_bin, serial, ["shell", "input", "keyevent", "4"], timeout=15, check=False)
+            time.sleep(1.5)
+            send_real_tap(adb_bin, serial, int(sw * 0.93), int(sh * 0.035))
             time.sleep(2.5)
-
-        if watchdog.has_crash():
-            raise RuntimeError("KOReader crashed after center tap (detected by logcat watchdog)")
-
-        tap_png = out_dir / "02_android_after_tap.png"
-        if not capture_screencap(adb_bin, serial, tap_png):
-            raise RuntimeError("adb exec-out screencap failed on 02_android_after_tap.png")
-        groundtruth["screenshots"].append({
-            "filename": tap_png.name,
-            "step": "android_after_tap",
-            "platform": "android",
-            "profile": args.slot_name,
-            "expected_texts": (
-                ["MANGAALPHA HARNESS SELFTEST CANARY OK", "TAPS: 1"] if args.harness_selftest else []
-            ),
-            "rendered_text_mismatch": bool(args.inject_missing_char),
-        })
-
-        if not args.harness_selftest:
-            # In full mode, send menu tap (top bar) and capture navigation view for audit
-            run_adb(adb_bin, serial, ["shell", "input", "tap", str(sw // 2), str(max(24, sh // 20))], timeout=15, check=False)
-            time.sleep(2.0)
-            menu_png = out_dir / "03_android_menu.png"
-            if capture_screencap(adb_bin, serial, menu_png):
-                groundtruth["screenshots"].append({
-                    "filename": menu_png.name,
-                    "step": "android_menu",
-                    "platform": "android",
-                    "profile": args.slot_name,
-                    "expected_texts": [],
-                })
+            if watchdog.has_crash():
+                raise RuntimeError("KOReader crashed opening Bookshelf Settings view")
+            settings_png = out_dir / "04_android_settings.png"
+            if not capture_screencap(adb_bin, serial, settings_png):
+                raise RuntimeError("adb exec-out screencap failed on 04_android_settings.png")
+            groundtruth["screenshots"].append({
+                "filename": settings_png.name,
+                "step": "android_settings",
+                "platform": "android",
+                "profile": args.slot_name,
+                "expected_texts": [],
+            })
 
         if watchdog.has_crash():
             raise RuntimeError("Fatal error detected in logcat watchdog")

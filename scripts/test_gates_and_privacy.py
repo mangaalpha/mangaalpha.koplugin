@@ -968,5 +968,115 @@ class TestPrePushHookEndToEnd(unittest.TestCase):
         self.assertEqual(res_attempt1.returncode, 0, f"STDOUT:\n{res_attempt1.stdout}\nSTDERR:\n{res_attempt1.stderr}")
 
 
+class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
+    def test_authoritative_command_paths_exist_and_match_ops_wrappers(self) -> None:
+        self.assertEqual(
+            ga.GATE_AUTHORITATIVE_COMMANDS["lua_ffi_fuzz_soak"],
+            "bash scripts/fuzz/run-fuzz-and-soak.sh --record-receipt",
+        )
+        self.assertEqual(
+            ga.GATE_AUTHORITATIVE_COMMANDS["eink_3platform_real_visual"],
+            "verify-koplugin-real-e2e",
+        )
+        self.assertEqual(
+            ga.GATE_AUTHORITATIVE_COMMANDS["gcp_arm64_heavy"],
+            "run-koplugin-heavy-verify --auto",
+        )
+        self.assertTrue((REPO_ROOT / "scripts/fuzz/run-fuzz-and-soak.sh").is_file())
+
+    def test_visual_verifier_strict_requires_groundtruth_and_preserves_expected_texts(self) -> None:
+        verifier = REPO_ROOT / "scripts/e2e/verify-visual-groundtruth.py"
+        if not verifier.is_file():
+            self.skipTest("verify-visual-groundtruth.py not present")
+
+        import struct
+        import zlib
+
+        def make_png_rgb(w: int, h: int) -> bytes:
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)  # filter None
+                for x in range(w):
+                    if 20 <= x < 120 and 20 <= y < 120:
+                        raw.extend((0, 0, 0))
+                    else:
+                        raw.extend((255, 255, 255))
+
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw)))
+                + chunk(b"IEND", b"")
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sub = root / "desktop_kobo-aura-one-78"
+            sub.mkdir()
+            (sub / "01_shot.png").write_bytes(make_png_rgb(360, 360))
+            manifest_out = root / "visual_manifest.json"
+
+            # Without journey_groundtruth.json, --strict MUST fail closed (P0-1).
+            res_missing = subprocess.run(
+                [
+                    sys.executable,
+                    str(verifier),
+                    "--input-dir",
+                    str(root),
+                    "--manifest-out",
+                    str(manifest_out),
+                    "--strict",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn("missing required journey_groundtruth.json", res_missing.stdout + res_missing.stderr)
+
+            # With journey_groundtruth.json, --strict passes AND preserves expected_texts in visual_manifest.json.
+            gt = {
+                "schema_version": 2,
+                "mode": "full",
+                "platform": "desktop",
+                "profile": "kobo-aura-one-78",
+                "crash_count": 0,
+                "screenshots": [
+                    {
+                        "filename": "01_shot.png",
+                        "step": "series_detail",
+                        "platform": "desktop",
+                        "profile": "kobo-aura-one-78",
+                        "expected_texts": ["Sample Title", "Line 1 summary", "Line 2 summary"],
+                    }
+                ],
+            }
+            (sub / "journey_groundtruth.json").write_text(json.dumps(gt), encoding="utf-8")
+            res_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(verifier),
+                    "--input-dir",
+                    str(root),
+                    "--manifest-out",
+                    str(manifest_out),
+                    "--strict",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
+            manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["screenshots"]), 1)
+            self.assertEqual(
+                manifest["screenshots"][0]["expected_texts"],
+                ["Sample Title", "Line 1 summary", "Line 2 summary"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
