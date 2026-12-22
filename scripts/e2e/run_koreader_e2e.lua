@@ -449,6 +449,13 @@ local function isEpubBookItem(book)
 end
 
 local function decodeJsonSafe(raw)
+    local ok_r, rj = pcall(require, "rapidjson")
+    if ok_r and type(rj) == "table" and type(rj.decode) == "function" then
+        local ok_d, parsed = pcall(rj.decode, raw)
+        if ok_d then
+            return parsed
+        end
+    end
     local ok_j, json_mod = pcall(require, "json")
     if not ok_j or type(json_mod) ~= "table" or type(json_mod.decode) ~= "function" then
         return nil
@@ -572,11 +579,25 @@ local function runFullMode()
     local shell = plugin:openBookshelf()
     assert(type(shell) == "table", "plugin:openBookshelf() returned nil")
 
-    -- Wait for real subprocess HTTP requests to populate the bookshelf grid.
+    -- Wait for real subprocess HTTP requests to populate the bookshelf grid AND decode covers.
     local shelf_ready = pumpUiLoop(function()
         return shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1
     end, 12.0)
     assert(shelf_ready, "bookshelf grid failed to load items over real HTTP")
+    -- Allow async cover thumbnails to arrive, decode, and flush coalesced dirty rects.
+    pumpUiLoop(function()
+        if not (shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1) then
+            return false
+        end
+        local loaded = 0
+        for i = 1, #shell.grid.cards do
+            if shell.grid.cards[i].cover_bb ~= nil then
+                loaded = loaded + 1
+            end
+        end
+        return loaded == #shell.grid.cards
+    end, 5.0)
+    pumpUiLoop(function() return false end, 0.35)
 
     -- P0-2: Dynamically extract real displayed shelf titles (never hardcode synthetic strings on real DB!).
     local shelf_expected = {}
@@ -614,6 +635,20 @@ local function runFullMode()
     assert(detail_ready, "series detail view failed to open and load books over real HTTP")
 
     local detail_widget = UIManager:getTopmostVisibleWidget()
+    -- Allow async book cover thumbnails and series detail/versions metadata to finish loading.
+    pumpUiLoop(function()
+        if not (detail_widget.grid and type(detail_widget.grid.cards) == "table" and #detail_widget.grid.cards >= 1) then
+            return false
+        end
+        local loaded = 0
+        for i = 1, #detail_widget.grid.cards do
+            if detail_widget.grid.cards[i].cover_bb ~= nil then
+                loaded = loaded + 1
+            end
+        end
+        return loaded == #detail_widget.grid.cards
+    end, 5.0)
+    pumpUiLoop(function() return false end, 0.35)
     -- P0-2: Dynamically extract real series title + full multi-line summary from live detail/API payload.
     local detail_expected = extractDynamicTextsFromSeries(detail_widget.series or detail_widget.item)
     local sid = (type(detail_widget.series) == "table" and detail_widget.series.id)
@@ -649,22 +684,37 @@ local function runFullMode()
 
     local reader_ready = pumpUiLoop(function()
         local top = UIManager:getTopmostVisibleWidget()
-        return top ~= nil and top ~= detail_widget and top ~= shell and top._current_bb ~= nil
+        if top == nil or top == detail_widget or top == shell then
+            return false
+        end
+        if type(top.isCurrentSlotReady) == "function" then
+            return top:isCurrentSlotReady()
+        end
+        if type(top.getDecodedStashCount) == "function" then
+            return top:getDecodedStashCount() >= 1
+        end
+        return top._current_bb ~= nil
     end, 15.0)
     assert(reader_ready, "StreamReader failed to fetch and decode page 1 over real HTTP")
+    pumpUiLoop(function() return false end, 0.25)
 
     local reader_widget = UIManager:getTopmostVisibleWidget()
     captureScreen("03_reader_page.png", {
         step = "reader_page",
         expected_texts = {},
     })
+    assert(reader_widget._last_paint_layout ~= nil, "StreamReader did not paint decoded page onto Screen.bb")
+
+    local function getReaderChrome(rw)
+        return rw.chrome or rw._chrome
+    end
 
     -- Center tap opens reader chrome overlay.
     UIManager:sendEvent(makeTapEvent(sw / 2, sh / 2))
     pumpUiLoop(function()
+        local ch = getReaderChrome(reader_widget)
         return reader_widget.chrome_visible == true
-            or (reader_widget._chrome and type(reader_widget._chrome.isBarsVisible) == "function"
-                and reader_widget._chrome:isBarsVisible())
+            or (ch and type(ch.isBarsVisible) == "function" and ch:isBarsVisible())
     end, 2.0)
     captureScreen("04_reader_chrome.png", {
         step = "reader_chrome",
@@ -672,24 +722,34 @@ local function runFullMode()
     })
 
     -- P0-3: Advance to next page/slot & open 3-Tab reader settings drawer.
-    if reader_widget._chrome and type(reader_widget._chrome.hideBars) == "function" then
-        reader_widget._chrome:hideBars()
+    local ch_now = getReaderChrome(reader_widget)
+    if ch_now and type(ch_now.hideBars) == "function" then
+        ch_now:hideBars()
     elseif reader_widget.chrome_visible and type(reader_widget.hideChrome) == "function" then
         reader_widget:hideChrome()
     end
     if type(reader_widget.nextSlot) == "function" then
         pcall(reader_widget.nextSlot, reader_widget)
-        pumpUiLoop(function() return reader_widget._current_bb ~= nil end, 6.0)
+        pumpUiLoop(function()
+            if type(reader_widget.isCurrentSlotReady) == "function" then
+                return reader_widget:isCurrentSlotReady()
+            end
+            return (type(reader_widget.getDecodedStashCount) == "function" and reader_widget:getDecodedStashCount() >= 1)
+                or reader_widget._current_bb ~= nil
+        end, 6.0)
+        pumpUiLoop(function() return false end, 0.35)
     end
-    if reader_widget._chrome and type(reader_widget._chrome.openSettingsDrawer) == "function" then
-        pcall(reader_widget._chrome.openSettingsDrawer, reader_widget._chrome)
-        pumpUiLoop(function() return true end, 0.3)
+
+    ch_now = getReaderChrome(reader_widget)
+    if ch_now and type(ch_now.openSettingsDrawer) == "function" then
+        pcall(ch_now.openSettingsDrawer, ch_now)
+        pumpUiLoop(function() return false end, 0.3)
         captureScreen("05_reader_settings_drawer.png", {
             step = "reader_settings_drawer",
             expected_texts = {},
         })
-        if type(reader_widget._chrome.dismissTopLayer) == "function" then
-            pcall(reader_widget._chrome.dismissTopLayer, reader_widget._chrome)
+        if type(ch_now.dismissTopLayer) == "function" then
+            pcall(ch_now.dismissTopLayer, ch_now)
         end
     end
 
@@ -697,7 +757,7 @@ local function runFullMode()
     if type(reader_widget.enterQuadrantZoom) == "function" then
         pcall(reader_widget.enterQuadrantZoom, reader_widget)
     end
-    pumpUiLoop(function() return true end, 0.2)
+    pumpUiLoop(function() return false end, 0.25)
     captureScreen("06_reader_lut_zoom.png", {
         step = "reader_lut_zoom",
         expected_texts = {},

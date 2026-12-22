@@ -43,7 +43,7 @@ if type(_) ~= "function" then
     end
 end
 
-local lfs = H.safeRequire("lfs")
+local lfs = H.safeRequire("libs/libkoreader-lfs") or H.safeRequire("lfs")
 
 local function resolveBaseClass()
     local fm = H.safeRequire("ui/widget/focusmanager")
@@ -906,7 +906,26 @@ function EinkShell:_resolveDeviceId()
     return "default"
 end
 
+local function isLoopbackServerUrl(url)
+    if type(url) ~= "string" or url == "" then
+        return false
+    end
+    local authority = url:match("^[A-Za-z][A-Za-z0-9+.-]*://([^/?#]+)")
+    if not authority then
+        return false
+    end
+    local hostport = authority:match("@(.+)$") or authority
+    local host = hostport:match("^%[([^%]]+)%]") or hostport:match("^([^:]+)") or ""
+    host = string.lower(host)
+    return host == "127.0.0.1" or host == "localhost" or host == "::1"
+end
+
 function EinkShell:_isNetworkConnected()
+    -- Loopback servers (127.0.0.1 / localhost / ::1 — e.g. Android adb reverse, Termux,
+    -- USB-tethered Kobo tunnels) are kernel-local and reachable regardless of Wi-Fi state.
+    if isLoopbackServerUrl(self.auth and self.auth.server_url) then
+        return true
+    end
     -- INVARIANT(§1.3): Passive connectivity check ONLY on shell open; NEVER trigger runWhenOnline.
     local net_mgr = self:_getNetworkMgr()
     if type(net_mgr) == "table" and type(net_mgr.isConnected) == "function" then
@@ -1260,7 +1279,17 @@ function EinkShell:_setDirty(mode, region)
     local ui_mgr = self:_getUIManager()
     if ui_mgr and type(ui_mgr.setDirty) == "function" then
         if region ~= nil then
-            ui_mgr:setDirty(self, effective_mode, region)
+            local dirty_region = region
+            if type(dirty_region) == "table" and type(dirty_region.openIntersectWith) ~= "function"
+                and self._theme and type(self._theme.newGeom) == "function" then
+                dirty_region = self._theme.newGeom(
+                    dirty_region.x or 0,
+                    dirty_region.y or 0,
+                    dirty_region.w or 0,
+                    dirty_region.h or 0
+                )
+            end
+            ui_mgr:setDirty(self, effective_mode, dirty_region)
         else
             ui_mgr:setDirty(self, effective_mode)
         end

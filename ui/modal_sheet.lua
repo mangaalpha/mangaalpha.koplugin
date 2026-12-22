@@ -394,7 +394,7 @@ function MonoDialog:_measureMessageHeight(inner_w)
         return 0
     end
     local msg_pt = Theme.scaleFont(15, self.text_scale)
-    local line_h = math.ceil(msg_pt * 1.45)
+    local line_h = Theme.lineHeight(msg_pt, false)
     local est_w = Theme.measureText(self.message, msg_pt, false)
     local lines = math.max(1, math.ceil(est_w / math.max(1, inner_w)))
     local explicit_newlines = 0
@@ -413,7 +413,7 @@ function MonoDialog:_recomputeSize()
 
     if type(self.title) == "string" and self.title ~= "" then
         local title_pt = Theme.scaleFont(18, self.text_scale)
-        self._title_h = math.ceil(title_pt * 1.55) + 10
+        self._title_h = Theme.lineHeight(title_pt, true) + 12
         total_h = total_h + self._title_h + 8
     else
         self._title_h = 0
@@ -801,7 +801,11 @@ function ModalSheet.showChoiceDialog(opts)
         selected_val = options.selected_key
     end
     local choice_buttons = {}
-    local choice_h = math.max(38, math.floor(42 * text_scale + 0.5))
+    local choice_h = math.max(
+        38,
+        math.floor(42 * text_scale + 0.5),
+        Theme.lineHeight(Theme.scaleFont(16, text_scale), false) + 18
+    )
 
     for i = 1, #choices do
         local entry = choices[i]
@@ -1558,7 +1562,7 @@ function MonoBottomSheet:_computeChromeHeights()
     local title_h = 0
     if type(self.title) == "string" and self.title ~= "" then
         local title_pt = Theme.scaleFont(18, self.text_scale)
-        title_h = math.ceil(title_pt * 1.5) + 14
+        title_h = Theme.lineHeight(title_pt, true) + 16
     end
 
     local pinned_h = 0

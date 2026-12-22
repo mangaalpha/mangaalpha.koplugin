@@ -318,6 +318,15 @@ function ImagePipeline.sniffFormat(bytes)
             return "gif"
         end
     end
+    if #bytes >= 26 and b1 == 0x42 and b2 == 0x4D then
+        return "bmp"
+    end
+    if #bytes >= 8 then
+        local sig4 = bytes:sub(1, 4)
+        if sig4 == "II\042\000" or sig4 == "MM\000\042" then
+            return "tiff"
+        end
+    end
     return "unknown"
 end
 
@@ -1468,25 +1477,30 @@ function DEC.decodeJpegTurbo(bytes, opts)
     local BB = UTIL.getBlitbuffer()
     local tj, tj_init = ensureTurboJpeg()
     if not BB or not tj or not tj_init or not ffi then
-        return nil, nil, "turbojpeg unavailable"
+        return nil, nil, "turbojpeg unavailable", false
     end
 
     local TJINIT_DECOMPRESS = 1
     local TJPF_RGB = 0
     local TJPF_BGR = 1
     local TJPF_GRAY = 6
+    local TJPF_CMYK = 11
     local TJPARAM_SUBSAMP = 4
     local TJPARAM_JPEGWIDTH = 5
     local TJPARAM_JPEGHEIGHT = 6
+    local TJPARAM_COLORSPACE = 8
     local TJPARAM_SCANLIMIT = 13
     local TJPARAM_MAXMEMORY = 23
+    local TJCS_CMYK = 3
+    local TJCS_YCCK = 4
 
     local handle = tj_init(TJINIT_DECOMPRESS)
     if handle == nil then
-        return nil, nil, "tj3Init failed"
+        return nil, nil, "tj3Init failed", false
     end
 
     local out_bb = nil
+    local cmyk_ptr = nil
     local ok, res_bb, res_meta, res_err = pcall(function()
         -- Memory & progressive scan bomb protection (32 MiB ceiling, 100 scans max).
         tj.tj3Set(handle, TJPARAM_MAXMEMORY, 32)
@@ -1501,9 +1515,16 @@ function DEC.decodeJpegTurbo(bytes, opts)
         local orig_w = tonumber(tj.tj3Get(handle, TJPARAM_JPEGWIDTH)) or 0
         local orig_h = tonumber(tj.tj3Get(handle, TJPARAM_JPEGHEIGHT)) or 0
         local subsamp = tonumber(tj.tj3Get(handle, TJPARAM_SUBSAMP)) or 2
+        local colorspace = tonumber(tj.tj3Get(handle, TJPARAM_COLORSPACE)) or 0
         if orig_w <= 0 or orig_h <= 0 then
-            return nil, nil, "invalid JPEG dimensions"
+            return nil, nil, "invalid JPEG dimensions", true
         end
+        -- Raw CMYK JPEGs (without YCCK) may carry non-Adobe ICC transforms; let MuPDF handle them safely
+        -- since tj3DecompressHeader already proved the JPEG header is structurally valid.
+        if colorspace == TJCS_CMYK then
+            return nil, nil, "cmyk_fallback_to_mupdf", false
+        end
+        local is_ycck = (colorspace == TJCS_YCCK)
 
         local want_color = (opts.want_color == true)
         local has_bgr = (opts.has_bgr == true)
@@ -1627,10 +1648,74 @@ function DEC.decodeJpegTurbo(bytes, opts)
         end
 
         out_bb = BB.new(dec_w, dec_h, bb_type)
-        if tj.tj3Decompress8(handle, src_ptr, src_len, ffi.cast("unsigned char *", out_bb.data), out_bb.stride, pixel_fmt) < 0 then
+        if is_ycck then
+            -- Japanese print-scan manga frequently uses YCCK JPEGs (TJCS_YCCK=4): TurboJPEG cannot
+            -- directly convert YCCK->RGB/GRAY, so decode DCT-scaled TJPF_CMYK (4 Bpp) and convert
+            -- libjpeg-turbo's YCCK output (C,M,Y=ink, K=255-K_ink) into target RGB/BGR/GRAY.
+            -- INVARIANT(§1.1): Allocate C-heap scratch buffer via malloc and explicitly free in all
+            -- branches rather than pinning multi-MiB arrays in LuaJIT's 32-bit ARMv7 GC arena.
+            local cmyk_stride = dec_w * 4
+            local cmyk_bytes = cmyk_stride * dec_h
+            if cmyk_bytes <= 0 or cmyk_bytes > ImagePipeline.LOWMEM_WORK_MAX_BYTES then
+                UTIL.safeFree(out_bb)
+                out_bb = nil
+                return nil, nil, "ycck scratch buffer exceeds work memory cap", false
+            end
+            pcall(ffi.cdef, "void *malloc(size_t size); void free(void *ptr);")
+            cmyk_ptr = ffi.C.malloc(cmyk_bytes)
+            if cmyk_ptr == nil then
+                UTIL.safeFree(out_bb)
+                out_bb = nil
+                return nil, nil, "ycck scratch malloc failed", false
+            end
+            local cmyk_buf = ffi.cast("uint8_t *", cmyk_ptr)
+            if tj.tj3Decompress8(handle, src_ptr, src_len, cmyk_buf, cmyk_stride, TJPF_CMYK) < 0 then
+                ffi.C.free(cmyk_ptr)
+                cmyk_ptr = nil
+                UTIL.safeFree(out_bb)
+                out_bb = nil
+                return nil, nil, "tj3Decompress8 (YCCK) failed", false
+            end
+            local dst_base = ffi.cast("uint8_t *", out_bb.data)
+            local dst_stride = out_bb.stride
+            if want_color then
+                local r_off = has_bgr and 2 or 0
+                local b_off = has_bgr and 0 or 2
+                for y = 0, dec_h - 1 do
+                    local srow = cmyk_buf + y * cmyk_stride
+                    local drow = dst_base + y * dst_stride
+                    for x = 0, dec_w - 1 do
+                        local so = x * 4
+                        local k = srow[so + 3]
+                        local r = math.floor((255 - srow[so]) * k / 255)
+                        local g = math.floor((255 - srow[so + 1]) * k / 255)
+                        local b = math.floor((255 - srow[so + 2]) * k / 255)
+                        local doff = x * 3
+                        drow[doff + r_off] = r
+                        drow[doff + 1] = g
+                        drow[doff + b_off] = b
+                    end
+                end
+            else
+                for y = 0, dec_h - 1 do
+                    local srow = cmyk_buf + y * cmyk_stride
+                    local drow = dst_base + y * dst_stride
+                    for x = 0, dec_w - 1 do
+                        local so = x * 4
+                        local k = srow[so + 3]
+                        local r = math.floor((255 - srow[so]) * k / 255)
+                        local g = math.floor((255 - srow[so + 1]) * k / 255)
+                        local b = math.floor((255 - srow[so + 2]) * k / 255)
+                        drow[x] = math.floor((77 * r + 150 * g + 29 * b) / 256)
+                    end
+                end
+            end
+            ffi.C.free(cmyk_ptr)
+            cmyk_ptr = nil
+        elseif tj.tj3Decompress8(handle, src_ptr, src_len, ffi.cast("unsigned char *", out_bb.data), out_bb.stride, pixel_fmt) < 0 then
             UTIL.safeFree(out_bb)
             out_bb = nil
-            return nil, nil, "tj3Decompress8 failed"
+            return nil, nil, "tj3Decompress8 failed", true
         end
 
         if trim_x > 0 or dec_w ~= want_w then
@@ -1648,16 +1733,25 @@ function DEC.decodeJpegTurbo(bytes, opts)
         }, nil
     end)
 
-    -- INVARIANT(§1.1): Always destroy TurboJPEG handle and any uncommitted Blitbuffer.
+    -- INVARIANT(§1.1): Always destroy TurboJPEG handle, C scratch buffer, and any uncommitted Blitbuffer.
+    if cmyk_ptr ~= nil then
+        ffi.C.free(cmyk_ptr)
+        cmyk_ptr = nil
+    end
     tj.tj3Destroy(handle)
     if out_bb ~= nil then
         UTIL.safeFree(out_bb)
     end
 
     if not ok then
-        return nil, nil, tostring(res_bb)
+        return nil, nil, tostring(res_bb), true
     end
-    return res_bb, res_meta, res_err
+    local attempted = (res_meta ~= nil)
+        or (res_err ~= "cmyk_fallback_to_mupdf"
+            and res_err ~= "tj3Decompress8 (YCCK) failed"
+            and res_err ~= "ycck scratch buffer exceeds work memory cap"
+            and res_err ~= "ycck scratch malloc failed")
+    return res_bb, res_meta, res_err, attempted
 end
 
 function DEC.decodeJpegKoFallback(bytes, opts)
@@ -2212,7 +2306,7 @@ function DEC.decodeWebpDirect(bytes, opts)
     local BB = UTIL.getBlitbuffer()
     local webp = ensureLibWebp()
     if not BB or not webp or not ffi then
-        return nil, nil, "libwebp.so.7 unavailable"
+        return nil, nil, "libwebp.so.7 unavailable", false
     end
 
     local WEBP_DECODER_ABI_VERSION = 0x0209
@@ -2225,7 +2319,7 @@ function DEC.decodeWebpDirect(bytes, opts)
 
     local cfg = ffi.new("ma_WebPDecoderConfig[1]")
     if webp.WebPInitDecoderConfigInternal(cfg, WEBP_DECODER_ABI_VERSION) == 0 then
-        return nil, nil, "WebPInitDecoderConfigInternal failed"
+        return nil, nil, "WebPInitDecoderConfigInternal failed", false
     end
 
     local out_bb = nil
@@ -2384,9 +2478,9 @@ function DEC.decodeWebpDirect(bytes, opts)
     end
 
     if not ok then
-        return nil, nil, tostring(res_bb)
+        return nil, nil, tostring(res_bb), true
     end
-    return res_bb, res_meta, res_err
+    return res_bb, res_meta, res_err, true
 end
 
 -- ============================================================================
@@ -2590,9 +2684,9 @@ function DEC.decodeMupdfIsolated(bytes, opts)
     end
 
     if not ok then
-        return nil, nil, tostring(res_bb)
+        return nil, nil, tostring(res_bb), true
     end
-    return res_bb, res_meta, res_err
+    return res_bb, res_meta, res_err, true
 end
 
 -- ============================================================================
@@ -2619,24 +2713,32 @@ local function dispatchDecode(bytes, fmt, dec_opts, custom_decoders)
         end
     end
 
-    local bb, meta, err
+    local bb, meta, err, attempted
     if fmt == "jpeg" then
-        bb, meta, err = DEC.decodeJpegTurbo(bytes, dec_opts)
-        if not bb then
+        bb, meta, err, attempted = DEC.decodeJpegTurbo(bytes, dec_opts)
+        if not bb and not attempted then
             bb, meta, err = DEC.decodeJpegKoFallback(bytes, dec_opts)
-        end
-        if not bb then
-            bb, meta, err = DEC.decodeMupdfIsolated(bytes, dec_opts)
+            if not bb then
+                bb, meta, err = DEC.decodeMupdfIsolated(bytes, dec_opts)
+            end
         end
     elseif fmt == "png" then
         bb, meta, err = DEC.decodePngSafe(bytes, dec_opts)
     elseif fmt == "webp" then
+        -- Never fall back to MuPDF on WebP: MuPDF 1.27.2's WebP loader SIGSEGVs on malformed bitstreams.
         bb, meta, err = DEC.decodeWebpDirect(bytes, dec_opts)
-        if not bb then
+    elseif fmt == "gif" then
+        local gw, gh = probeGifDimensions(bytes)
+        if gw and gh and #bytes >= 14 then
             bb, meta, err = DEC.decodeMupdfIsolated(bytes, dec_opts)
+        else
+            err = "malformed GIF header"
         end
-    else
+    elseif fmt == "bmp" or fmt == "tiff" then
         bb, meta, err = DEC.decodeMupdfIsolated(bytes, dec_opts)
+    else
+        -- Reject unknown/non-image magic payloads in Lua before touching native C decoders.
+        err = "unsupported or unknown image format"
     end
 
     return bb, meta, err

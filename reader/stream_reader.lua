@@ -1394,6 +1394,17 @@ function MangaReader:getDecodedStashCount()
     return n
 end
 
+function MangaReader:isCurrentSlotReady()
+    if self._closed then
+        return false
+    end
+    local slot = self:getCurrentSlot()
+    if not slot then
+        return false
+    end
+    return self:_isSlotFullyDecoded(self:getBookId(), slot, self:getRenderProfileGen())
+end
+
 -- ============================================================================
 -- Manifest Loading, Lazy Wide-Page Probe & Slot Rendering Pipeline
 -- ============================================================================

@@ -113,8 +113,9 @@ function Widgets.computeGridLayout(metrics, grid_density, opts)
     -- Reserve 2 lines for bold centered book/series title scaled by DPI & text_scale.
     local dpi_scale = dpi / 160
     local title_pt = Theme.scaleFont(14, text_scale)
-    local line_h = math.max(14, math.ceil(title_pt * dpi_scale * 1.28))
-    local title_h = 2 * line_h + math.max(4, math.floor(4 * dpi_scale + 0.5))
+    local measured_lh = type(Theme.lineHeight) == "function" and Theme.lineHeight(title_pt, true) or 0
+    local line_h = math.max(14, math.ceil(title_pt * dpi_scale * 1.28), measured_lh)
+    local title_h = 2 * line_h + math.max(4, math.floor(6 * dpi_scale + 0.5))
 
     -- Guarantee zero vertical overflow even on very short viewports while preserving exact 7:10 ratio.
     local max_card_h = math.max(2, content_h - 2 * pad_y)
@@ -341,13 +342,17 @@ end
 
 function CoverRefreshCoalescer:flushNow()
     self:_unschedule()
-    local rect = self.dirty_rect
+    local raw_rect = self.dirty_rect
     self.dirty_rect = nil
     self.first_dirty_ts = nil
-    if rect ~= nil and type(self.on_flush) == "function" then
-        self.on_flush(rect)
+    if raw_rect ~= nil then
+        local geom_rect = Theme.newGeom(raw_rect.x, raw_rect.y, raw_rect.w, raw_rect.h)
+        if type(self.on_flush) == "function" then
+            self.on_flush(geom_rect)
+        end
+        return geom_rect
     end
-    return rect
+    return nil
 end
 
 function CoverRefreshCoalescer:cancel()

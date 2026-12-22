@@ -981,16 +981,39 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
         assert.is_true(opened_opts2[1].direct_launch)
         assert.are.equal("direct_launch", opened_opts2[1].launch_context.reason)
 
-        -- Case 3: ReaderUI must NOT consume direct launch or return_to_bookshelf.
+        -- Case 3: ReaderUI must NOT consume FileManager-only return_to_bookshelf,
+        -- while still honoring explicit one-shot direct launch (e.g. Android/Kobo/Kindle QuickStart boot).
         installMocks()
         env.launcher_return_state = { direct_launch = true }
+        env.launcher_direct_state = nil
         local MangaAlpha3 = require("main")
         MangaAlpha3:new{
             path = "/plugins/mangaalpha.koplugin",
             ui = { document = { file = "/cache/online.epub" } },
         }
-        assert.are.same({}, env.launcher_calls)
+        assert.are.same({ "consumeDirectLaunch" }, env.launcher_calls)
         assert.are.equal(0, #env.next_ticks)
+
+        -- Case 4: ReaderUI honors explicit one-shot direct launch trigger when present.
+        installMocks()
+        env.launcher_return_state = { direct_launch = true }
+        env.launcher_direct_state = { source = "flag_file" }
+        local opened_opts4 = {}
+        local MangaAlpha4 = require("main")
+        MangaAlpha4:new{
+            path = "/plugins/mangaalpha.koplugin",
+            ui = { document = { file = "/cache/quickstart.epub" } },
+            shell_factory = function(opts)
+                opened_opts4[#opened_opts4 + 1] = opts
+                return { _kind = "MockShell4" }
+            end,
+        }
+        assert.are.same({ "consumeDirectLaunch" }, env.launcher_calls)
+        assert.are.equal(1, #env.next_ticks)
+        env.next_ticks[1]()
+        assert.are.equal(1, #opened_opts4)
+        assert.is_true(opened_opts4[1].direct_launch)
+        assert.are.equal("direct_launch", opened_opts4[1].launch_context.reason)
     end)
 
     it("opens bookshelf offline without NetworkMgr gating, supports ui/eink_shell and placeholder fallback", function()

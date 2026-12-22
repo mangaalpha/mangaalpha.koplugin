@@ -2,10 +2,9 @@
 -- Cross-platform direct-launch trigger (Kobo NickelMenu / Kindle KUAL),
 -- process-lifetime session state, exit routing, and safe file-shortcut provider spec.
 
-local ok_lfs, lfs = pcall(require, "lfs")
-if not ok_lfs then
-    lfs = nil
-end
+local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
+local ok_std_lfs, std_lfs = pcall(require, "lfs")
+local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
 
 local Storage = require("storage")
 
@@ -163,10 +162,11 @@ function Launcher.consumeDirectLaunch(opts)
                 pcall(ffi_util.fsyncDirectory, parentDir(flag_path))
             end
 
-            if type(mtime) ~= "number" or mtime > now then
+            -- Allow up to 5s clock/FAT32 2-second mtime rounding skew, while still rejecting genuine future timestamps.
+            if type(mtime) ~= "number" or mtime > (now + 5) then
                 return false, "future_flag"
             end
-            local age = now - mtime
+            local age = math.max(0, now - mtime)
             if age <= max_age then
                 Launcher.state.direct_launch = true
                 return true, "flag_file"

@@ -360,15 +360,16 @@ function MangaAlpha:addToMainMenu(menu_items)
     }
 end
 
-function MangaAlpha:_checkPendingAutoLaunch()
+function MangaAlpha:_checkPendingAutoLaunch(opts)
     local launcher = self:_getLauncher()
     if not launcher then
         return false
     end
     local diag = self:_getDiag()
+    local check_return = not (type(opts) == "table" and opts.direct_only == true)
 
-    -- 1. Prefer returning to bookshelf after finishing an online EPUB in ReaderUI (preserving direct_launch).
-    if type(launcher.consumeReturnToBookshelf) == "function" then
+    -- 1. Prefer returning to bookshelf after finishing an online EPUB in ReaderUI (FileManager only).
+    if check_return and type(launcher.consumeReturnToBookshelf) == "function" then
         local ok_ret, ret_state, ret_extra = diag:xpcall("launcher.consume_return", function()
             return launcher.consumeReturnToBookshelf()
         end)
@@ -387,7 +388,8 @@ function MangaAlpha:_checkPendingAutoLaunch()
         end
     end
 
-    -- 2. Check one-shot Kobo NickelMenu / Kindle KUAL direct-launch trigger.
+    -- 2. Check one-shot Kobo NickelMenu / Kindle KUAL / Android direct-launch trigger.
+    -- Runs even if KOReader booted into ReaderUI (e.g. default start_with="last" or QuickStart Guide).
     if type(launcher.consumeDirectLaunch) == "function" then
         local ok_direct, direct_state = diag:xpcall("launcher.consume_direct", function()
             return launcher.consumeDirectLaunch()
@@ -440,9 +442,13 @@ function MangaAlpha:init()
     -- 4. First-start USB/MTP credential scan & import (guarded by diag:xpcall).
     self:_scanUsbAuth("usb_auth.init")
 
-    -- 5. In FileManager only, inspect EPUB return-to-bookshelf and NickelMenu/KUAL direct-launch triggers.
+    -- 5. Check pending auto-launch triggers:
+    --    - In FileManager: check both EPUB return-to-bookshelf and one-shot direct-launch.
+    --    - In ReaderUI (e.g. default start_with="last" / QuickStart): still honor explicit one-shot direct-launch.
     if is_filemanager then
-        self:_checkPendingAutoLaunch()
+        self:_checkPendingAutoLaunch({ direct_only = false })
+    else
+        self:_checkPendingAutoLaunch({ direct_only = true })
     end
 end
 

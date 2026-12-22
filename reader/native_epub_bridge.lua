@@ -12,10 +12,9 @@ continuation hook, anti-400 progress mapper, 10s debounced outbox/API push,
 and Android onCloseDocument/onSuspend recursion guard (UD-05, AT-11).
 --]]--
 
-local ok_lfs, lfs = pcall(require, "lfs")
-if not ok_lfs then
-    lfs = nil
-end
+local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
+local ok_std_lfs, std_lfs = pcall(require, "lfs")
+local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
 
 local Launcher = require("launcher")
 local Storage = require("storage")

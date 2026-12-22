@@ -22,10 +22,9 @@ INVARIANT §1.4, §1.5, §1.6):
   cache/ vs downloads/ usage breakdown, and manual redacted diagnostic upload.
 --]]--
 
-local ok_lfs, lfs = pcall(require, "lfs")
-if not ok_lfs then
-    lfs = nil
-end
+local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
+local ok_std_lfs, std_lfs = pcall(require, "lfs")
+local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
 
 local Storage = require("storage")
 local UsbAuth = require("usb_auth")
@@ -357,6 +356,8 @@ function Util.resolveTheme(injected)
         BORDER_THICK = mod.BORDER_THICK ~= nil and mod.BORDER_THICK or 2,
         clampTextScale = type(mod.clampTextScale) == "function" and mod.clampTextScale or Fallback.clampTextScale,
         scaleFont = type(mod.scaleFont) == "function" and mod.scaleFont or Fallback.scaleFont,
+        lineHeight = type(mod.lineHeight) == "function" and mod.lineHeight or nil,
+        newGeom = type(mod.newGeom) == "function" and mod.newGeom or nil,
         getScreenMetrics = type(mod.getScreenMetrics) == "function" and mod.getScreenMetrics or Fallback.getScreenMetrics,
         MonoButton = type(mod.MonoButton) == "table" and mod.MonoButton or Fallback.MonoButton,
         MonoChip = type(mod.MonoChip) == "table" and mod.MonoChip or Fallback.MonoChip,
@@ -865,6 +866,10 @@ end
 function SettingsView:_formatAccountDisplay()
     local name = self.account and self.account.username
     if type(name) ~= "string" or name == "" then
+        local auth = type(self.config) == "table" and type(self.config.auth) == "table" and self.config.auth or nil
+        if auth and type(auth.api_key) == "string" and auth.api_key ~= "" then
+            return "已连接（API 密钥）"
+        end
         return "未登录"
     end
     if self.account.is_admin == true then
@@ -1328,6 +1333,12 @@ function SettingsView:_paginateBlocks(blocks, body_h)
     for i = 1, #blocks do
         local blk = blocks[i]
         local h = tonumber(blk.estimated_h) or 64
+        if type(blk.widget) == "table" and type(blk.widget.getSize) == "function" then
+            local ok_sz, wsz = pcall(blk.widget.getSize, blk.widget)
+            if ok_sz and type(wsz) == "table" and tonumber(wsz.h) and wsz.h > h then
+                h = math.ceil(wsz.h)
+            end
+        end
         if #cur_page > 0 and (cur_h + h) > budget then
             pages[#pages + 1] = cur_page
             cur_page = { blk }

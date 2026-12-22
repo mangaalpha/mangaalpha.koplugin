@@ -424,6 +424,27 @@ function Theme.measureText(text, pt, bold, max_width)
     return est_w, est_h
 end
 
+local LINE_HEIGHT_CACHE = {}
+
+function Theme.lineHeight(pt, bold)
+    local font_pt = math.max(10, math.floor(tonumber(pt) or 16))
+    local dpi = 0
+    local KoFont = safeRequire("ui/font")
+    if type(KoFont) == "table" then
+        local m = Theme.getScreenMetrics()
+        dpi = math.floor(tonumber(m and m.dpi) or 0)
+    end
+    local cache_key = tostring(dpi) .. ":" .. tostring(font_pt) .. ":" .. (bold and "b" or "n")
+    local cached = LINE_HEIGHT_CACHE[cache_key]
+    if cached then
+        return cached
+    end
+    local _, h = Theme.measureText("汉Ag", font_pt, bold)
+    local resolved = math.max(math.ceil(font_pt * 1.35), math.floor(tonumber(h) or 0))
+    LINE_HEIGHT_CACHE[cache_key] = resolved
+    return resolved
+end
+
 function Theme.paintText(bb, x, y, w, h, text, pt, opts)
     local s = tostring(text or "")
     if not bb or s == "" or (w or 0) <= 0 or (h or 0) <= 0 then
@@ -809,14 +830,16 @@ function MonoButton:_applyStyle()
     elseif self.selected == true then
         self.bg = Theme.BLACK
         self.fg = Theme.WHITE
-        self.border = Theme.BORDER_THICK
+        self.border = (self.bordersize ~= nil) and math.max(0, math.floor(tonumber(self.bordersize) or 0))
+            or Theme.BORDER_THICK
         self.bold = true
         self.is_focusable = true
         self.focusable = true
     else
         self.bg = Theme.WHITE
         self.fg = Theme.BLACK
-        self.border = Theme.BORDER_THIN
+        self.border = (self.bordersize ~= nil) and math.max(0, math.floor(tonumber(self.bordersize) or 0))
+            or Theme.BORDER_THIN
         self.bold = self._explicit_bold
         self.is_focusable = true
         self.focusable = true
@@ -826,8 +849,10 @@ end
 function MonoButton:_recomputeSize()
     local pt = Theme.scaleFont(self.font_size or 16, self.text_scale)
     local tw, th = Theme.measureText(self.text, pt, self.bold)
+    local lines = (self.multiline == true) and math.max(1, math.floor(tonumber(self.max_lines) or 2)) or 1
+    local content_h = (lines > 1) and math.ceil(th * lines * 1.18) or th
     local w = self.width or (tw + 2 * self.padding_h + 2 * self.border)
-    local h = self.height or (th + 2 * self.padding_v + 2 * self.border)
+    local h = self.height or (content_h + 2 * self.padding_v + 2 * self.border)
     self._size = Theme.newGeom(0, 0, math.max(24, math.floor(w)), math.max(24, math.floor(h)))
     if not self.dimen then
         self.dimen = self._size:copy()
@@ -918,13 +943,15 @@ function MonoButton:paintTo(bb, x, y)
     end
 
     local pt = Theme.scaleFont(self.font_size or 16, self.text_scale)
-    local inner_w = math.max(1, sz.w - 2 * (bw + 2))
+    local pad_x = (bw > 0) and (bw + 2) or 0
+    local inner_w = math.max(1, sz.w - 2 * pad_x)
     local inner_h = math.max(1, sz.h - 2 * bw)
-    Theme.paintText(bb, rx + bw + 2, ry + bw, inner_w, inner_h, self.text, pt, {
+    Theme.paintText(bb, rx + pad_x, ry + bw, inner_w, inner_h, self.text, pt, {
         fg = self.fg,
         bg = self.bg,
         bold = self.bold,
-        align = "center",
+        align = self.align or "center",
+        multiline = self.multiline == true,
     })
 end
 
@@ -995,13 +1022,17 @@ end
 function MonoToggleRow:_recomputeSize()
     local title_pt = Theme.scaleFont(16, self.text_scale)
     local sub_pt = Theme.scaleFont(13, self.text_scale)
+    local badge_pt = Theme.scaleFont(14, self.text_scale)
     local pad_v = math.floor(10 * self.text_scale + 0.5)
     local h = self.height
     if not h then
-        h = math.ceil(title_pt * 1.45) + 2 * pad_v + 2
+        local title_h = Theme.lineHeight(title_pt, true)
+        local text_h = title_h + 2 * pad_v + 2
         if type(self.subtitle) == "string" and self.subtitle ~= "" then
-            h = h + math.ceil(sub_pt * 1.35) + 4
+            text_h = text_h + Theme.lineHeight(sub_pt, false) + 6
         end
+        local badge_h = Theme.lineHeight(badge_pt, true) + 12
+        h = math.max(text_h, badge_h + 2 * pad_v)
     end
     local w = math.max(120, math.floor(self.width or 480))
     self._size = Theme.newGeom(0, 0, w, math.max(36, math.floor(h)))
@@ -1089,8 +1120,10 @@ function MonoToggleRow:paintTo(bb, x, y)
 
     local pad_x = math.floor(12 * self.text_scale + 0.5)
     local badge_pt = Theme.scaleFont(14, self.text_scale)
-    local badge_w = math.max(44, math.floor(52 * self.text_scale + 0.5))
-    local badge_h = math.min(sz.h - 8, math.max(26, math.floor(30 * self.text_scale + 0.5)))
+    local badge_txt = self:getIndicatorText()
+    local badge_tw, badge_th = Theme.measureText(badge_txt, badge_pt, true)
+    local badge_w = math.max(44, math.floor(52 * self.text_scale + 0.5), math.floor((badge_tw or 0) + 20))
+    local badge_h = math.min(sz.h - 8, math.max(26, math.floor((badge_th or 0) + 10)))
     local badge_x = rx + sz.w - pad_x - badge_w
     local badge_y = ry + math.floor((sz.h - badge_h) / 2)
 
@@ -1099,7 +1132,7 @@ function MonoToggleRow:paintTo(bb, x, y)
     local box_bw = (self.value and self.enabled) and Theme.BORDER_THICK or Theme.BORDER_THIN
     Theme.paintRect(bb, badge_x, badge_y, badge_w, badge_h, box_bg)
     Theme.paintBorder(bb, badge_x, badge_y, badge_w, badge_h, box_bw, Theme.BLACK)
-    Theme.paintText(bb, badge_x, badge_y, badge_w, badge_h, self:getIndicatorText(), badge_pt, {
+    Theme.paintText(bb, badge_x, badge_y, badge_w, badge_h, badge_txt, badge_pt, {
         fg = box_fg,
         bg = box_bg,
         bold = self.value and self.enabled,
@@ -1109,17 +1142,18 @@ function MonoToggleRow:paintTo(bb, x, y)
     local text_w = math.max(1, badge_x - (rx + pad_x) - 8)
     local title_pt = Theme.scaleFont(16, self.text_scale)
     if type(self.subtitle) == "string" and self.subtitle ~= "" then
-        local title_h = math.ceil(title_pt * 1.4)
+        local title_h = Theme.lineHeight(title_pt, true)
         local sub_pt = Theme.scaleFont(13, self.text_scale)
-        local sub_h = math.ceil(sub_pt * 1.35)
-        local top_y = ry + math.max(4, math.floor((sz.h - (title_h + sub_h + 2)) / 2))
+        local sub_h = Theme.lineHeight(sub_pt, false)
+        local gap_y = 4
+        local top_y = ry + math.max(4, math.floor((sz.h - (title_h + sub_h + gap_y)) / 2))
         Theme.paintText(bb, rx + pad_x, top_y, text_w, title_h, self.title, title_pt, {
             fg = Theme.BLACK,
             bg = Theme.WHITE,
             bold = true,
             align = "left",
         })
-        Theme.paintText(bb, rx + pad_x, top_y + title_h + 2, text_w, sub_h, self.subtitle, sub_pt, {
+        Theme.paintText(bb, rx + pad_x, top_y + title_h + gap_y, text_w, sub_h, self.subtitle, sub_pt, {
             fg = Theme.BLACK,
             bg = Theme.WHITE,
             bold = false,
@@ -1175,8 +1209,8 @@ function MonoStepper:init()
     self.unit = tostring(self.unit or "")
     self.value = self:_clamp(tonumber(self.value) or self.min)
 
-    local btn_w = math.max(36, math.floor(40 * self.text_scale + 0.5))
-    local btn_h = math.max(32, math.floor(34 * self.text_scale + 0.5))
+    local btn_h = math.max(32, math.floor(34 * self.text_scale + 0.5), Theme.lineHeight(Theme.scaleFont(16, self.text_scale), true) + 12)
+    local btn_w = math.max(36, math.floor(40 * self.text_scale + 0.5), btn_h)
     local this = self
     self.dec_button = MonoButton:new{
         text = "-",
@@ -1334,7 +1368,9 @@ function MonoStepper:paintTo(bb, x, y)
     local inc_sz = self.inc_button:getSize()
     local dec_sz = self.dec_button:getSize()
     local val_pt = Theme.scaleFont(15, self.text_scale)
-    local val_w = math.max(56, math.floor(72 * self.text_scale + 0.5))
+    local val_txt = self:getValueText()
+    local val_tw = Theme.measureText(val_txt, val_pt, true)
+    local val_w = math.max(56, math.floor(72 * self.text_scale + 0.5), math.floor((val_tw or 0) + 20))
     local ctrl_y = ry + math.floor((sz.h - inc_sz.h) / 2)
 
     local inc_x = rx + sz.w - pad_x - inc_sz.w
@@ -1424,9 +1460,9 @@ end
 function MonoHeader:_recomputeSize()
     local title_pt = Theme.scaleFont(18, self.text_scale)
     local sub_pt = Theme.scaleFont(13, self.text_scale)
-    local min_h = math.ceil(title_pt * 1.5) + math.floor(16 * self.text_scale + 0.5)
+    local min_h = Theme.lineHeight(title_pt, true) + math.floor(16 * self.text_scale + 0.5)
     if type(self.subtitle) == "string" and self.subtitle ~= "" then
-        min_h = min_h + math.ceil(sub_pt * 1.3) + 2
+        min_h = min_h + Theme.lineHeight(sub_pt, false) + 4
     end
     for i = 1, #self.left_widgets do
         local btn = self.left_widgets[i]
@@ -1680,17 +1716,17 @@ function MonoHeader:paintTo(bb, x, y)
     if title_w > 4 and type(self.title) == "string" and self.title ~= "" then
         local title_pt = Theme.scaleFont(18, self.text_scale)
         if type(self.subtitle) == "string" and self.subtitle ~= "" then
-            local title_h = math.ceil(title_pt * 1.4)
+            local title_h = Theme.lineHeight(title_pt, true)
             local sub_pt = Theme.scaleFont(13, self.text_scale)
-            local sub_h = math.ceil(sub_pt * 1.3)
-            local top_y = ry + math.max(2, math.floor((sz.h - 1 - (title_h + sub_h)) / 2))
+            local sub_h = Theme.lineHeight(sub_pt, false)
+            local top_y = ry + math.max(2, math.floor((sz.h - 1 - (title_h + sub_h + 2)) / 2))
             Theme.paintText(bb, left_edge, top_y, title_w, title_h, self.title, title_pt, {
                 fg = Theme.BLACK,
                 bg = Theme.WHITE,
                 bold = true,
                 align = "left",
             })
-            Theme.paintText(bb, left_edge, top_y + title_h, title_w, sub_h, self.subtitle, sub_pt, {
+            Theme.paintText(bb, left_edge, top_y + title_h + 2, title_w, sub_h, self.subtitle, sub_pt, {
                 fg = Theme.BLACK,
                 bg = Theme.WHITE,
                 bold = false,

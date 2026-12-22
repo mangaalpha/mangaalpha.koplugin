@@ -298,6 +298,7 @@ def deploy_plugin_and_config(
             "return {\n"
             "    [\"color_rendering\"] = true,\n"
             "    [\"quickstart_shown_version\"] = 20990101,\n"
+            "    [\"start_with\"] = \"filemanager\",\n"
             "    [\"last_migration_date\"] = 20260623,\n"
             "}\n",
             encoding="utf-8",
@@ -361,6 +362,13 @@ def deploy_plugin_and_config(
                 ["push", str(autolaunch_file), "/sdcard/koreader/settings/mangaalpha.autolaunch"],
                 check=True,
             )
+            # Touch on-device so mtime matches emulator clock (avoiding host-vs-AVD clock skew).
+            run_adb(
+                adb_bin,
+                serial,
+                ["shell", "touch", "/sdcard/koreader/settings/mangaalpha.autolaunch"],
+                check=False,
+            )
     finally:
         shutil.rmtree(tmp_stage, ignore_errors=True)
 
@@ -404,7 +412,21 @@ def fetch_dynamic_series_expected_texts(port: int, api_key: str) -> tuple[list[s
     return shelf_texts, detail_texts
 
 
-def verify_synthetic_server_saw_series_request(port: int) -> bool:
+def get_synthetic_server_request_count(port: int) -> int:
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/_test/state", timeout=8) as resp:
+            if resp.status != 200:
+                return 0
+            state = json.loads(resp.read().decode("utf-8"))
+        return int(state.get("request_count", 0))
+    except Exception:
+        return 0
+
+
+def verify_synthetic_server_saw_series_request(port: int, min_delta_from: int = 0) -> bool:
     import urllib.request
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -413,13 +435,16 @@ def verify_synthetic_server_saw_series_request(port: int) -> bool:
             if resp.status != 200:
                 return False
             state = json.loads(resp.read().decode("utf-8"))
+        total = int(state.get("request_count", 0))
+        if total <= min_delta_from:
+            return False
         reqs = state.get("requests") or state.get("request_log") or []
         if isinstance(reqs, list):
             for r in reqs:
                 path = r.get("path", "") if isinstance(r, dict) else str(r)
                 if "/series" in path or "/bookshelf/series" in path or "/libraries" in path:
                     return True
-        return int(state.get("request_count", 0)) > 0
+        return total > min_delta_from
     except Exception:
         return False
 
@@ -535,7 +560,10 @@ def main(argv: list[str] | None = None) -> int:
             inject_missing_char=args.inject_missing_char,
         )
 
-        # 5. Launch real KOReader APK
+        # 5. Launch real KOReader APK (snapshot synthetic server request count first to prove Android's own traffic)
+        req_count_before_launch = (
+            get_synthetic_server_request_count(args.server_port) if (not args.harness_selftest and args.is_synthetic) else 0
+        )
         run_adb(adb_bin, serial, ["shell", "am", "start", "-W", "-n", KOREADER_ACTIVITY], timeout=45, check=True)
 
         ready = wait_for_koreader_ready(
@@ -618,7 +646,9 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(4.5)
 
             if args.is_synthetic:
-                saw_series = verify_synthetic_server_saw_series_request(args.server_port)
+                saw_series = verify_synthetic_server_saw_series_request(
+                    args.server_port, min_delta_from=req_count_before_launch
+                )
                 groundtruth["synthetic_server_saw_plugin_series_req"] = saw_series
                 if not saw_series:
                     raise RuntimeError("full mode: synthetic server received no series/library request from Android plugin")
@@ -635,9 +665,9 @@ def main(argv: list[str] | None = None) -> int:
                 "expected_texts": shelf_expected,
             })
 
-            # Shot 2: Tap first shelf card -> Series Detail view
-            send_real_tap(adb_bin, serial, int(sw * 0.22), int(sh * 0.28))
-            time.sleep(3.5)
+            # Shot 2: Tap first shelf card (x=17%, y=25% on 3-col 1404x1872 layout) -> Series Detail view
+            send_real_tap(adb_bin, serial, int(sw * 0.17), int(sh * 0.25))
+            time.sleep(4.5)
             if watchdog.has_crash():
                 raise RuntimeError("KOReader crashed entering Series Detail view")
             detail_png = out_dir / "02_android_detail.png"
@@ -651,9 +681,9 @@ def main(argv: list[str] | None = None) -> int:
                 "expected_texts": detail_expected,
             })
 
-            # Shot 3: Tap primary "继续阅读/开始阅读" / first volume row -> Manga Reader + center tap for chrome
-            send_real_tap(adb_bin, serial, int(sw * 0.50), int(sh * 0.48))
-            time.sleep(4.0)
+            # Shot 3: Tap first volume card (x=17%, y=42%) -> Manga Reader + center tap for chrome
+            send_real_tap(adb_bin, serial, int(sw * 0.17), int(sh * 0.42))
+            time.sleep(5.0)
             send_real_tap(adb_bin, serial, sw // 2, sh // 2)
             time.sleep(1.5)
             if watchdog.has_crash():
@@ -669,12 +699,11 @@ def main(argv: list[str] | None = None) -> int:
                 "expected_texts": [],
             })
 
-            # Shot 4: Back to bookshelf -> tap top-right settings button -> Bookshelf 3-Tab Settings view
-            run_adb(adb_bin, serial, ["shell", "input", "keyevent", "4"], timeout=15, check=False)
-            time.sleep(1.5)
-            run_adb(adb_bin, serial, ["shell", "input", "keyevent", "4"], timeout=15, check=False)
-            time.sleep(1.5)
-            send_real_tap(adb_bin, serial, int(sw * 0.93), int(sh * 0.035))
+            # Shot 4: Back (dismiss chrome) -> Back (close reader) -> Back (close detail) -> tap [设置] (x=86.5%, y=2.4%)
+            for _ in range(3):
+                run_adb(adb_bin, serial, ["shell", "input", "keyevent", "4"], timeout=15, check=False)
+                time.sleep(1.2)
+            send_real_tap(adb_bin, serial, int(sw * 0.865), int(sh * 0.024))
             time.sleep(2.5)
             if watchdog.has_crash():
                 raise RuntimeError("KOReader crashed opening Bookshelf Settings view")

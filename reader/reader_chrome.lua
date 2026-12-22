@@ -413,7 +413,8 @@ function SettingOptionBlock:init()
     H.ensureInputContainerInit(self)
     self.text_scale = Theme.clampTextScale(self.text_scale)
     local this = self
-    local btn_h = math.max(32, math.floor(34 * self.text_scale + 0.5))
+    local val_pt = Theme.scaleFont(14, self.text_scale)
+    local btn_h = math.max(32, math.floor(34 * self.text_scale + 0.5), Theme.lineHeight(val_pt, true) + 14)
     self.value_button = Theme.MonoButton:new{
         text = tostring(self.value_label or ""),
         height = btn_h,
@@ -444,14 +445,14 @@ function SettingOptionBlock:init()
 end
 
 function SettingOptionBlock:_recomputeSize()
-    local title_pt = Theme.scaleFont(16, self.text_scale)
+    local title_pt = Theme.scaleFont(15, self.text_scale)
     local sub_pt = Theme.scaleFont(12, self.text_scale)
     local pad_v = math.floor(8 * self.text_scale + 0.5)
-    local text_h = math.ceil(title_pt * 1.4)
+    local text_h = Theme.lineHeight(title_pt, true)
     if type(self.subtitle) == "string" and self.subtitle ~= "" then
-        text_h = text_h + math.ceil(sub_pt * 1.3) + 2
+        text_h = text_h + Theme.lineHeight(sub_pt, false) + 4
     end
-    local h = math.max(self.value_button:getSize().h + 2 * pad_v, text_h + 2 * pad_v)
+    local h = math.max(self.value_button:getSize().h + 2 * pad_v, text_h + 2 * pad_v + 2)
     self._size = Theme.newGeom(0, 0, math.max(180, math.floor(self.width or 600)), math.max(44, h))
     self.dimen = self._size:copy()
 end
@@ -537,14 +538,15 @@ function SettingOptionBlock:paintTo(bb, x, y)
     local text_w = math.max(1, right_edge - (rx + pad_x) - 8)
     local title_pt = Theme.scaleFont(15, self.text_scale)
     if type(self.subtitle) == "string" and self.subtitle ~= "" then
-        local th = math.ceil(title_pt * 1.35)
+        local th = Theme.lineHeight(title_pt, true)
         local sub_pt = Theme.scaleFont(12, self.text_scale)
-        local sh = math.ceil(sub_pt * 1.3)
-        local top_y = ry + math.max(2, math.floor((sz.h - (th + sh + 2)) / 2))
+        local sh = Theme.lineHeight(sub_pt, false)
+        local gap_y = 4
+        local top_y = ry + math.max(2, math.floor((sz.h - (th + sh + gap_y)) / 2))
         Theme.paintText(bb, rx + pad_x, top_y, text_w, th, self.title, title_pt, {
             fg = Theme.BLACK, bg = Theme.WHITE, bold = true, align = "left",
         })
-        Theme.paintText(bb, rx + pad_x, top_y + th + 2, text_w, sh, self.subtitle, sub_pt, {
+        Theme.paintText(bb, rx + pad_x, top_y + th + gap_y, text_w, sh, self.subtitle, sub_pt, {
             fg = Theme.BLACK, bg = Theme.WHITE, bold = false, align = "left",
         })
     else
@@ -572,7 +574,10 @@ function SettingToggleBlock:init()
     H.ensureInputContainerInit(self)
     self.text_scale = Theme.clampTextScale(self.text_scale)
     local this = self
-    local reset_w = self.show_reset and math.max(56, math.floor(62 * self.text_scale + 0.5)) or 0
+    local reset_pt = Theme.scaleFont(13, self.text_scale)
+    local reset_tw = Theme.measureText(_("恢复"), reset_pt, false)
+    local reset_w = self.show_reset and math.max(56, math.floor(62 * self.text_scale + 0.5), math.floor((reset_tw or 0) + 24)) or 0
+    local reset_h = math.max(30, math.floor(32 * self.text_scale + 0.5), Theme.lineHeight(reset_pt, false) + 12)
     local gap = self.show_reset and 6 or 0
     local toggle_w = math.max(140, math.floor(self.width or 600) - reset_w - gap)
     self.toggle = Theme.MonoToggleRow:new{
@@ -591,7 +596,7 @@ function SettingToggleBlock:init()
         self.reset_button = Theme.MonoButton:new{
             text = _("恢复"),
             width = reset_w,
-            height = math.max(30, math.floor(32 * self.text_scale + 0.5)),
+            height = reset_h,
             font_size = 13,
             text_scale = self.text_scale,
             callback = function()

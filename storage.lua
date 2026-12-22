@@ -2,10 +2,9 @@
 -- Hidden 3-zone storage root, true atomic persistence, 3-subtree config tree,
 -- bounded 32 MiB disk cover LRU cache, and persistent offline progress outbox.
 
-local ok_lfs, lfs = pcall(require, "lfs")
-if not ok_lfs then
-    lfs = nil
-end
+local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
+local ok_std_lfs, std_lfs = pcall(require, "lfs")
+local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
 
 local Storage = {}
 

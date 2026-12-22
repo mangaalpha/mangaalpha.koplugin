@@ -18,10 +18,9 @@ the Free Software Foundation, either version 3 of the License, or
 - Bottom EinkPagerBar with prev/next/jump controls and zero-empty-row FocusManager layout.
 --]]--
 
-local ok_lfs, lfs = pcall(require, "lfs")
-if not ok_lfs then
-    lfs = nil
-end
+local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
+local ok_std_lfs, std_lfs = pcall(require, "lfs")
+local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
 
 local Storage = require("storage")
 local HttpWorker = require("http_worker")
@@ -100,7 +99,7 @@ function Util.normalizeWhitespace(str)
     if type(str) ~= "string" then
         return ""
     end
-    return Util.trim((str:gsub("[%r%n%t]+", " "):gsub("  +", " ")))
+    return Util.trim((str:gsub("[\r\n\t]+", " "):gsub("  +", " ")))
 end
 
 function Util.utf8CharLen(byte)
@@ -787,6 +786,8 @@ function Util.resolveTheme(injected)
         BORDER_THICK = mod.BORDER_THICK ~= nil and mod.BORDER_THICK or 2,
         clampTextScale = type(mod.clampTextScale) == "function" and mod.clampTextScale or Fallback.clampTextScale,
         scaleFont = type(mod.scaleFont) == "function" and mod.scaleFont or Fallback.scaleFont,
+        lineHeight = type(mod.lineHeight) == "function" and mod.lineHeight or nil,
+        newGeom = type(mod.newGeom) == "function" and mod.newGeom or nil,
         getScreenMetrics = type(mod.getScreenMetrics) == "function" and mod.getScreenMetrics or Fallback.getScreenMetrics,
         formatItemBadge = type(mod.formatItemBadge) == "function" and mod.formatItemBadge or Fallback.formatItemBadge,
         MonoButton = type(mod.MonoButton) == "table" and mod.MonoButton or Fallback.MonoButton,
@@ -1185,6 +1186,15 @@ function DetailView:_cancelInFlightTasks(opts)
         cancelled = cancelled + 1
     end
 
+    if type(self._cover_retry_timers) == "table" then
+        for timer_cb in pairs(self._cover_retry_timers) do
+            self._cover_retry_timers[timer_cb] = nil
+            if self.ui_manager and type(self.ui_manager.unschedule) == "function" then
+                pcall(self.ui_manager.unschedule, self.ui_manager, timer_cb)
+            end
+        end
+    end
+
     if not covers_only then
         for task_id in pairs(self._api_tasks) do
             self._api_tasks[task_id] = nil
@@ -1253,13 +1263,105 @@ function DetailView:_attachCover(book_id, bb, gen)
     return true
 end
 
--- INVARIANT(§1.4): Cold covers stream into hidden cache/covers/ and trigger bounded LRU prune.
-function DetailView:_loadCoversForCurrentBooks(gen)
+function DetailView:_scheduleCoverRetry(book, cache_path, gen, attempt)
+    if self._closed or gen ~= self._req_gen then
+        return false
+    end
+    local max_retries = 3
+    if attempt >= max_retries then
+        return false
+    end
+    local delays = { 0.8, 1.5, 2.5 }
+    local delay = delays[attempt + 1] or delays[#delays]
+    if self.ui_manager and type(self.ui_manager.scheduleIn) == "function" then
+        self._cover_retry_timers = self._cover_retry_timers or {}
+        local timer_cb
+        timer_cb = function()
+            if self._cover_retry_timers then
+                self._cover_retry_timers[timer_cb] = nil
+            end
+            if self._closed or gen ~= self._req_gen then
+                return
+            end
+            self:_fetchBookCover(book, cache_path, gen, attempt + 1)
+        end
+        self._cover_retry_timers[timer_cb] = true
+        self.ui_manager:scheduleIn(delay, timer_cb)
+        return true
+    end
+    return false
+end
+
+function DetailView:_fetchBookCover(book, cache_path, gen, attempt)
     if self._closed or gen ~= self._req_gen then
         return
     end
     local pool = self:_getPool()
     local api = self.api_client
+    if not (pool and type(pool.enqueue) == "function" and api and type(api.buildThumbnailUrl) == "function") then
+        return
+    end
+    local thumb_url = api:buildThumbnailUrl("book", book.id)
+    if type(thumb_url) ~= "string" or thumb_url == "" then
+        return
+    end
+    local headers
+    if type(api._buildHeaders) == "function" then
+        headers = api:_buildHeaders({ Accept = "image/*" })
+    else
+        headers = self.http_worker.stripForbiddenHeaders({
+            Accept = "image/*",
+            ["X-API-Key"] = api.api_key,
+        })
+    end
+    local done = false
+    local task_id
+    task_id = pool:enqueue({
+        url = thumb_url,
+        method = "GET",
+        headers = headers,
+        lane = self.http_worker.LANE_PREFETCH,
+        sink_path = cache_path,
+        insecure_tls = api.insecure_tls == true,
+        custom_cafile = api.custom_cafile,
+    }, function(res)
+        done = true
+        if task_id ~= nil then
+            self._cover_tasks[task_id] = nil
+        end
+        if self._closed or gen ~= self._req_gen then
+            return
+        end
+        if type(res) == "table" and res.status == 503 then
+            os.remove(cache_path)
+            self:_scheduleCoverRetry(book, cache_path, gen, attempt or 0)
+            return
+        end
+        if type(res) ~= "table" or not res.ok then
+            return
+        end
+        if not Util.fileNonEmpty(cache_path) and type(res.body) == "string" and #res.body > 0 then
+            pcall(self.storage.atomicWriteFile, cache_path, res.body, self.storage_opts)
+        end
+        if not Util.fileNonEmpty(cache_path) then
+            os.remove(cache_path)
+            self:_scheduleCoverRetry(book, cache_path, gen, attempt or 0)
+            return
+        end
+        pcall(self.storage.pruneCoverCache, self.storage_opts)
+        local bb = self:_decodeCoverFile(cache_path)
+        self:_attachCover(book.id, bb, gen)
+    end)
+    if not done and task_id ~= nil then
+        self._cover_tasks[task_id] = true
+    end
+end
+
+-- INVARIANT(§1.4): Cold covers stream into hidden cache/covers/ and trigger bounded LRU prune.
+function DetailView:_loadCoversForCurrentBooks(gen)
+    if self._closed or gen ~= self._req_gen then
+        return
+    end
     pcall(self.storage.ensureZones, self.storage_opts)
 
     for i = 1, #self.books do
@@ -1270,53 +1372,8 @@ function DetailView:_loadCoversForCurrentBooks(gen)
                 if Util.fileNonEmpty(cache_path) then
                     local bb = self:_decodeCoverFile(cache_path)
                     self:_attachCover(book.id, bb, gen)
-                elseif pool and type(pool.enqueue) == "function"
-                    and api and type(api.buildThumbnailUrl) == "function" then
-                    local thumb_url = api:buildThumbnailUrl("book", book.id)
-                    if type(thumb_url) == "string" and thumb_url ~= "" then
-                        local headers
-                        if type(api._buildHeaders) == "function" then
-                            headers = api:_buildHeaders({ Accept = "image/*" })
-                        else
-                            headers = self.http_worker.stripForbiddenHeaders({
-                                Accept = "image/*",
-                                ["X-API-Key"] = api.api_key,
-                            })
-                        end
-                        local done = false
-                        local task_id
-                        task_id = pool:enqueue({
-                            url = thumb_url,
-                            method = "GET",
-                            headers = headers,
-                            lane = self.http_worker.LANE_PREFETCH,
-                            sink_path = cache_path,
-                            insecure_tls = api.insecure_tls == true,
-                            custom_cafile = api.custom_cafile,
-                        }, function(res)
-                            done = true
-                            if task_id ~= nil then
-                                self._cover_tasks[task_id] = nil
-                            end
-                            if self._closed or gen ~= self._req_gen then
-                                return
-                            end
-                            if type(res) ~= "table" or not res.ok then
-                                return
-                            end
-                            if not Util.fileNonEmpty(cache_path) and type(res.body) == "string" and #res.body > 0 then
-                                pcall(self.storage.atomicWriteFile, cache_path, res.body, self.storage_opts)
-                            end
-                            pcall(self.storage.pruneCoverCache, self.storage_opts)
-                            if Util.fileNonEmpty(cache_path) then
-                                local bb = self:_decodeCoverFile(cache_path)
-                                self:_attachCover(book.id, bb, gen)
-                            end
-                        end)
-                        if not done and task_id ~= nil then
-                            self._cover_tasks[task_id] = true
-                        end
-                    end
+                else
+                    self:_fetchBookCover(book, cache_path, gen, 0)
                 end
             end
         end
@@ -1450,6 +1507,11 @@ function DetailView:rebuild()
             width = left_col_w,
             bordersize = 0,
             align = "left",
+            font_size = 13,
+            multiline = true,
+            max_lines = 2,
+            padding_h = 0,
+            padding_v = 2,
             text_scale = self.text_scale,
             show_parent = self,
             callback = function()
@@ -1521,6 +1583,9 @@ function DetailView:rebuild()
             or self._last_grid_page_size ~= self.grid_layout.page_size
         if self._last_grid_books ~= self.books or layout_changed then
             self.grid:setItems(self.books, self.grid_layout)
+            if layout_changed and self._last_grid_books == self.books and #self.books > 0 then
+                self:_loadCoversForCurrentBooks(self._req_gen)
+            end
         end
     end
     self._last_grid_books = self.books
@@ -1550,7 +1615,21 @@ end
 
 function DetailView:_markDirty(refresh_mode, region)
     if self.ui_manager and type(self.ui_manager.setDirty) == "function" then
-        self.ui_manager:setDirty(self, refresh_mode or "ui", region)
+        local dirty_region = region
+        if type(dirty_region) == "table" and type(dirty_region.openIntersectWith) ~= "function"
+            and self.theme and type(self.theme.newGeom) == "function" then
+            dirty_region = self.theme.newGeom(
+                dirty_region.x or 0,
+                dirty_region.y or 0,
+                dirty_region.w or 0,
+                dirty_region.h or 0
+            )
+        end
+        if dirty_region ~= nil then
+            self.ui_manager:setDirty(self, refresh_mode or "ui", dirty_region)
+        else
+            self.ui_manager:setDirty(self, refresh_mode or "ui")
+        end
     end
 end
 

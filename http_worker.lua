@@ -367,6 +367,10 @@ function Posix.load()
         end
     end
 
+    -- Pre-load KOReader's official POSIX FFI declarations when running inside KOReader
+    -- so `struct pollfd` matches `int poll(struct pollfd *, nfds_t, int)` on all ABIs.
+    pcall(require, "ffi/posix_h")
+
     ensure_cdef("pipe", "int pipe(int pipefd[2]);")
     ensure_cdef("fork", "int fork(void);")
     ensure_cdef("read", "long read(int fd, void *buf, unsigned long count);")
@@ -380,14 +384,17 @@ function Posix.load()
     ensure_cdef("fcntl", "int fcntl(int fd, int cmd, ...);")
     ensure_cdef("prctl", "int prctl(int option, ...);")
     ensure_cdef("_exit", "void _exit(int status);")
-    pcall(ffi.cdef, [[
-        struct ma_pollfd {
-            int fd;
-            short events;
-            short revents;
-        };
-    ]])
-    ensure_cdef("poll", "int poll(void *fds, unsigned long nfds, int timeout);")
+    local has_pollfd = pcall(ffi.typeof, "struct pollfd")
+    if not has_pollfd then
+        pcall(ffi.cdef, [[
+            struct pollfd {
+                int fd;
+                short events;
+                short revents;
+            };
+        ]])
+    end
+    ensure_cdef("poll", "int poll(struct pollfd *fds, unsigned long nfds, int timeout);")
 
     local o_nonblock = 2048
     if ffi.os == "OSX" then
@@ -397,7 +404,7 @@ function Posix.load()
     end
     local ulong_t = ffi.typeof("unsigned long")
     local read_buf = ffi.new("uint8_t[?]", PIPE_READ_SLICE_BYTES)
-    local poll_arr = ffi.new("struct ma_pollfd[1]")
+    local poll_arr = ffi.new("struct pollfd[1]")
 
     local adapter = {
         is_linux = (ffi.os == "Linux"),
