@@ -3400,7 +3400,11 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
         -- Step 6: Viewport aspect-preserving display scale (allows scale > 1.0 upscaling after
         -- auto-crop while staying within AT-03 byte budgets; skipped when applied_ops.fitted/dithered),
         -- THEN rotate_deg.
-        local target_bpp = want_color and 3 or 1
+        -- Account for real 32-bit TYPE_BBRGB32 stride (4 bytes/px) on color buffers so Low-RAM
+        -- AT-03 byte budgets are strictly respected after upscaling.
+        local bb_bpp_bytes = (type(bb.getBpp) == "function" and math.max(1, math.ceil((tonumber(bb:getBpp()) or 8) / 8)))
+            or 1
+        local target_bpp = want_color and math.max(4, bb_bpp_bytes) or math.max(1, bb_bpp_bytes)
         local used_lowmem = (dec_meta and dec_meta.used_lowmem == true) or false
         local display_scaled = false
         if not skip_fit then
