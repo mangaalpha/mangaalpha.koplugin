@@ -89,7 +89,30 @@ local function makeWebpVP8XHeader(w, h)
 end
 
 local function makeGifHeader(w, h, ver)
-    return (ver or "GIF89a") .. u16le(w) .. u16le(h) .. "\0\0\0"
+    return (ver or "GIF89a") .. u16le(w) .. u16le(h) .. "\0\0\0\0"
+end
+
+local function i32le(n)
+    local u = n < 0 and (n + 4294967296) or n
+    return u32le(u)
+end
+
+local function makeBmpHeader(w, h, dib_size)
+    local dsz = dib_size or 40
+    if dsz == 12 then
+        return "BM" .. u32le(26) .. u32le(0) .. u32le(26) .. u32le(12) .. u16le(w) .. u16le(h) .. u16le(1) .. u16le(24)
+    end
+    return "BM" .. u32le(54) .. u32le(0) .. u32le(54) .. u32le(dsz)
+        .. i32le(w) .. i32le(h) .. u16le(1) .. u16le(24) .. string.rep("\0", 24)
+end
+
+local function makeTiffHeader(w, h, big_endian)
+    local r16 = big_endian and u16be or u16le
+    local r32 = big_endian and u32be or u32le
+    local sig = big_endian and "MM\000\042" or "II\042\000"
+    local e_w = r16(256) .. r16(4) .. r32(1) .. r32(w)
+    local e_h = r16(257) .. r16(4) .. r32(1) .. r32(h)
+    return sig .. r32(8) .. r16(2) .. e_w .. e_h .. r32(0)
 end
 
 -- ============================================================================
@@ -1040,6 +1063,255 @@ describe("reader/image_pipeline.lua", function()
             bb:free()
         end)
     end)
+
+    describe("AT-03 64 MiB workspace cap & BMP/TIFF probing (zero fallback OOM)", function()
+        it("probes BMP (32-bit positive, top-down negative, 12-byte core) and TIFF headers without allocation", function()
+            local cases = {
+                { makeBmpHeader(1200, 1800, 40), 1200, 1800, "bmp" },
+                { makeBmpHeader(1600, -2400, 40), 1600, 2400, "bmp" },
+                { makeBmpHeader(640, 480, 12), 640, 480, "bmp" },
+                { makeBmpHeader(-100, 200, 40), nil, nil, "bmp" },
+                { makeBmpHeader(100, -2147483648, 40), nil, nil, "bmp" },
+                { makeTiffHeader(10000, 10000, false), 10000, 10000, "tiff" },
+                { makeTiffHeader(4500, 5000, true), 4500, 5000, "tiff" },
+            }
+            for i = 1, #cases do
+                local w, h, fmt = ImagePipeline.probeDimensions(cases[i][1])
+                assert.are.equal(cases[i][2], w)
+                assert.are.equal(cases[i][3], h)
+                assert.are.equal(cases[i][4], fmt)
+            end
+        end)
+
+        it("blocks oversized PNG, BMP, GIF, TIFF, WebP & JPEG before any ffi/jpeg, ffi/mupdf or ffi/webp fallback", function()
+            local saved_mods = {}
+            local keys = { "ffi/jpeg", "ffi/mupdf", "ffi/webp", "reader.image_pipeline", "reader/image_pipeline" }
+            for i = 1, #keys do saved_mods[keys[i]] = package.loaded[keys[i]] end
+            local jpeg_calls, mupdf_calls, webp_calls = 0, 0, 0
+            package.loaded["ffi/jpeg"] = { openDocumentFromMem = function() jpeg_calls = jpeg_calls + 1; error("no fallback") end }
+            package.loaded["ffi/mupdf"] = { renderImage = function() mupdf_calls = mupdf_calls + 1; error("no fallback") end }
+            package.loaded["ffi/webp"] = { fromData = function() webp_calls = webp_calls + 1; error("no fallback") end }
+            package.loaded["reader.image_pipeline"] = nil
+            package.loaded["reader/image_pipeline"] = nil
+
+            local ok_test, err_test = pcall(function()
+                local FreshPipeline = require("reader.image_pipeline")
+                local cases = {
+                    { "10k PNG", makePngHeader(10000, 10000), {} },
+                    { "10k BMP", makeBmpHeader(10000, 10000, 40), {} },
+                    { "top-down 5k BMP", makeBmpHeader(5000, -5000, 40), {} },
+                    { "5k GIF", makeGifHeader(5000, 5000, "GIF89a"), {} },
+                    { "10k TIFF", makeTiffHeader(10000, 10000, false), {} },
+                    { "10k WebP fitted", makeWebpVP8XHeader(10000, 10000), { applied_ops = { fitted = true } } },
+                    { "40k JPEG", makeJpegHeader(40000, 40000), {} },
+                    { "5k JPEG fitted", makeJpegHeader(5000, 5000), { applied_ops = { fitted = true } } },
+                }
+                for i = 1, #cases do
+                    local bb, meta, err = FreshPipeline.decodeAndTransform(cases[i][2], cases[i][3])
+                    assert.is_nil(bb, cases[i][1])
+                    assert.is_nil(meta, cases[i][1])
+                    assert.are.equal("image_exceeds_work_memory_cap", err, cases[i][1])
+                end
+                assert.are.equal(0, jpeg_calls)
+                assert.are.equal(0, mupdf_calls)
+                assert.are.equal(0, webp_calls)
+            end)
+            for i = 1, #keys do package.loaded[keys[i]] = saved_mods[keys[i]] end
+            assert.is_true(ok_test, tostring(err_test))
+        end)
+
+        it("stops decodeJpegTurbo cap-overflow fallback, gates CMYK fallback by 64 MiB, and frees buffers on error", function()
+            local ok_ffi, ffi_mod = pcall(require, "ffi")
+            if not ok_ffi or not ffi_mod then return end
+            local ImageDecoders = require("reader.image_decoders")
+            local tracker = makeBufferTracker()
+            local destroyed, decomp_rc = 0, 0
+            local mock_w, mock_h, mock_cs = 5000, 5000, 0
+
+            local fake_tj = {
+                tj3Set = function() return 0 end,
+                tj3DecompressHeader = function() return 0 end,
+                tj3Get = function(_h, p) return (p == 5 and mock_w) or (p == 6 and mock_h) or (p == 8 and mock_cs) or 2 end,
+                tj3Decompress8 = function() return decomp_rc end,
+                tj3Destroy = function() destroyed = destroyed + 1 end,
+            }
+            local fake_bb_mod = {
+                TYPE_BB8 = "BB8",
+                TYPE_BBRGB24 = "BBRGB24",
+                new = function(w, h, t)
+                    local bpp = (t == "BBRGB24") and 3 or 1
+                    local b = tracker.newBuffer(w, h, bpp, 0)
+                    b._cdata_owner = ffi_mod.new("uint8_t[?]", math.max(1, w * h * bpp))
+                    b.data = b._cdata_owner
+                    return b
+                end,
+            }
+            local host = {
+                tj_checked = true, tj_lib = fake_tj, tj_init_fn = function() return {} end,
+                tj_has_scale = false, tj_has_crop = false,
+                ko_webp_checked = true, ko_webp_mod = { fromData = function() error("ffi/webp must NOT run") end },
+                ffi_jpeg_checked = true,
+                ffi_jpeg_mod = { openDocumentFromMem = function() return tracker.newBuffer(64, 64, 1, 100), 64, 64 end },
+            }
+            local dec = ImageDecoders.create({
+                pipeline = ImagePipeline, host = host,
+                safeRequire = function() return nil end, loadSharedLib = function() return nil end,
+                getBlitbuffer = function() return fake_bb_mod end,
+                safeFree = function(b) if b and b.free then b:free() end end,
+                clampInt = function(v, lo, hi) return math.max(lo, math.min(hi, math.floor(v))) end,
+                inspectBlitbuffer = function() return nil end,
+                cropBlitbuffer = function() error("simulated crop boom") end,
+                checkWorkMemoryCap = function(bytes, opts)
+                    local pw, ph = (opts and opts.probed_w), (opts and opts.probed_h)
+                    if not pw or not ph then pw, ph = ImagePipeline.probeDimensions(bytes) end
+                    if pw and ph and (pw * ph * 4) > ImagePipeline.LOWMEM_WORK_MAX_BYTES then
+                        return false, "image_exceeds_work_memory_cap"
+                    end
+                    return true, nil
+                end,
+            })
+
+            -- 1) Non-CMYK 5000x5000 without DCT scaling -> attempted=true (blocks fallback)
+            local b1, m1, e1, att1 = dec.decodeJpegTurbo(makeJpegHeader(5000, 5000), { want_color = false })
+            assert.is_nil(b1); assert.is_nil(m1); assert.are.equal("image_exceeds_work_memory_cap", e1); assert.is_true(att1)
+
+            -- 2) Oversized CMYK 5000x5000 (small region 64x64) tj3Decompress8 failure -> attempted=true & freed
+            mock_w, mock_h, mock_cs, decomp_rc = 5000, 5000, 4, -1
+            host.tj_has_crop = true
+            fake_tj.tj3SetCroppingRegion = function() return 0 end
+            local before_cnt = #tracker.all
+            local b2, m2, e2, att2 = dec.decodeJpegTurbo(makeJpegHeader(5000, 5000), {
+                want_color = false, region = { x = 0, y = 0, w = 64, h = 64 },
+            })
+            assert.is_nil(b2); assert.is_nil(m2); assert.are.equal("image_exceeds_work_memory_cap", e2); assert.is_true(att2)
+            assert.are.equal(1, tracker.all[before_cnt + 1].free_count)
+
+            -- 3) Small CMYK 64x64 tj3Decompress8 failure -> safe MuPDF fallback allowed (attempted=false) & freed
+            mock_w, mock_h, mock_cs, decomp_rc = 64, 64, 4, -1
+            before_cnt = #tracker.all
+            local b3, m3, e3, att3 = dec.decodeJpegTurbo(makeJpegHeader(64, 64), { want_color = false })
+            assert.is_nil(b3); assert.is_nil(m3); assert.are.equal("tj3Decompress8 (YCCK) failed", e3); assert.is_false(att3)
+            assert.are.equal(1, tracker.all[before_cnt + 1].free_count)
+
+            -- 4) Non-CMYK 64x64 tj3Decompress8 failure -> frees out_bb & attempted=true
+            mock_w, mock_h, mock_cs, decomp_rc = 64, 64, 0, -1
+            before_cnt = #tracker.all
+            local b4, m4, e4, att4 = dec.decodeJpegTurbo(makeJpegHeader(64, 64), { want_color = false })
+            assert.is_nil(b4); assert.is_nil(m4); assert.are.equal("tj3Decompress8 failed", e4); assert.is_true(att4)
+            assert.are.equal(1, tracker.all[before_cnt + 1].free_count); assert.is_true(destroyed >= 3)
+
+            -- 5) All non-hardware-scaled decoder entrypoints block >64 MiB upfront before native calls
+            local bw, mw, ew, attw = dec.decodeWebpKoDemux(makeWebpVP8XHeader(10000, 10000), {})
+            assert.is_nil(bw); assert.is_nil(mw); assert.are.equal("image_exceeds_work_memory_cap", ew); assert.is_true(attw)
+            local bp, mp, ep, attp = dec.decodeViaKoMupdf(makePngHeader(10000, 10000), {})
+            assert.is_nil(bp); assert.is_nil(mp); assert.are.equal("image_exceeds_work_memory_cap", ep); assert.is_true(attp)
+            local bi, mi, ei = dec.decodeMupdfIsolated(makeBmpHeader(10000, 10000, 40), {})
+            assert.is_nil(bi); assert.is_nil(mi); assert.are.equal("image_exceeds_work_memory_cap", ei)
+            local bjk, mjk, ejk, attjk = dec.decodeJpegKoFallback(makeJpegHeader(5000, 5000), {})
+            assert.is_nil(bjk); assert.is_nil(mjk); assert.are.equal("image_exceeds_work_memory_cap", ejk); assert.is_true(attjk)
+
+            -- 6) decodeJpegKoFallback frees bb when post-open crop throws (zero leak)
+            before_cnt = #tracker.all
+            local bk, mk, ek, attk = dec.decodeJpegKoFallback(makeJpegHeader(64, 64), {
+                want_color = false, region = { x = 0, y = 0, w = 32, h = 32 },
+            })
+            assert.is_nil(bk); assert.is_nil(mk)
+            assert.is_truthy(tostring(ek):find("simulated crop boom", 1, true)); assert.is_true(attk)
+            assert.are.equal(1, tracker.all[before_cnt + 1].free_count)
+        end)
+    end)
+
+    describe("85% tall vertical strip crop_rect sharpness & subregion alignment", function()
+        it("promotes crop_rect to dec_opts.region on 800x8000 strips to preserve horizontal sharpness", function()
+            local tracker = makeBufferTracker()
+            local captured = nil
+            local bb, meta, err = ImagePipeline.decodeAndTransform(makeJpegHeader(800, 8000), {
+                max_w = 1404, max_h = 1872, fit_max_w = 1404, fit_max_h = 1872,
+                scale_type = "fit_screen", want_color = false,
+                crop_rect = { x = 0, y = 0.2, w = 1, h = 0.25, normalized = true },
+                _decoders = {
+                    jpeg = function(_b, d_opts)
+                        captured = d_opts
+                        local r = d_opts.region
+                        local out = tracker.newBuffer(r.w, r.h, 1, 210)
+                        out:fillRect(100, 100, 200, 200, 30)
+                        return out, {
+                            orig_w = 800, orig_h = 8000, decoder = "mock-hw-region",
+                            region_applied = true, applied_region = { x = r.x, y = r.y, w = r.w, h = r.h },
+                        }
+                    end,
+                },
+            })
+            assert.is_nil(err); assert.is_not_nil(bb)
+            assert.are.same({ x = 0, y = 1600, w = 800, h = 2000 }, captured.region)
+            assert.is_true(meta.hardware_crop_applied)
+            assert.are.same({ x = 0, y = 1600, w = 800, h = 2000 }, meta.orig_crop_rect)
+            assert.are.same({ x = 0, y = 1600, w = 800, h = 2000 }, meta.crop_rect)
+            assert.is_true(bb:getWidth() >= 740 and bb:getWidth() <= 760)
+            assert.are.equal(1872, bb:getHeight())
+            assert.are.equal(30, bb:getGray(150, 150))
+            for i = 1, #tracker.all do assert.are.equal(tracker.all[i] == bb and 0 or 1, tracker.all[i].free_count) end
+            bb:free()
+        end)
+
+        it("intersects half_rect + crop_rect, trims MCU-aligned residual offset only, and maps orig_crop_rect", function()
+            local tracker = makeBufferTracker()
+            local captured = nil
+            local bb, meta, err = ImagePipeline.decodeAndTransform(makeJpegHeader(800, 8000), {
+                scale_type = "original", want_color = false,
+                half_rect = { x = 0.5, y = 0, w = 0.5, h = 1, normalized = true },
+                crop_rect = { x = 0.05, y = 0.2, w = 0.9, h = 0.25, normalized = true },
+                _decoders = {
+                    jpeg = function(_b, d_opts)
+                        captured = d_opts
+                        local out = tracker.newBuffer(376, 2000, 1, 240)
+                        out:fillRect(16, 0, 360, 2000, 42)
+                        return out, {
+                            orig_w = 800, orig_h = 8000, decoder = "mock-mcu-aligned",
+                            region_applied = true, applied_region = { x = 384, y = 1600, w = 376, h = 2000 },
+                        }
+                    end,
+                },
+            })
+            assert.is_nil(err)
+            assert.are.same({ x = 400, y = 1600, w = 360, h = 2000 }, captured.region)
+            assert.are.equal(360, bb:getWidth()); assert.are.equal(2000, bb:getHeight())
+            assert.are.equal(42, bb:getGray(0, 0))
+            assert.are.same({ x = 400, y = 1600, w = 360, h = 2000 }, meta.orig_crop_rect)
+            for i = 1, #tracker.all do assert.are.equal(tracker.all[i] == bb and 0 or 1, tracker.all[i].free_count) end
+            bb:free()
+        end)
+
+        it("relaxes dec_max_h on fallback paths (rotate_deg ~= 0 or supports_region=false) within AT-03 budget", function()
+            for _idx, cfg in ipairs({ { rotate_deg = 180, supports_region = true }, { rotate_deg = 0, supports_region = false } }) do
+                local tracker = makeBufferTracker()
+                local captured, decoded_w = nil, 0
+                local bb, meta, err = ImagePipeline.decodeAndTransform(makeJpegHeader(800, 8000), {
+                    max_w = 1404, max_h = 1872, fit_max_w = 1404, fit_max_h = 1872,
+                    scale_type = "fit_screen", rotate_deg = cfg.rotate_deg, want_color = false,
+                    crop_rect = { x = 0, y = 0.2, w = 1, h = 0.25, normalized = true },
+                    _decoders = {
+                        supports_region = cfg.supports_region,
+                        jpeg = function(_b, d_opts)
+                            captured = d_opts
+                            local dw, dh = ImagePipeline.computeBudgetedTarget(800, 8000, 1, false, d_opts.max_w, d_opts.max_h)
+                            decoded_w = dw
+                            local full = tracker.newBuffer(dw, dh, 1, 220)
+                            full:fillRect(0, math.floor(dh * 0.2 + 0.5), dw, math.floor(dh * 0.25 + 0.5), 55)
+                            return full, { orig_w = 800, orig_h = 8000, decoder = "mock-fallback" }
+                        end,
+                    },
+                })
+                assert.is_nil(err); assert.is_nil(captured.region)
+                assert.are.equal(math.ceil(1872 / 0.25), captured.max_h)
+                assert.is_true(decoded_w >= 740, "expected >=740px width, got " .. tostring(decoded_w))
+                assert.is_true(bb:getWidth() >= 740 and bb:getWidth() <= 760); assert.are.equal(1872, bb:getHeight())
+                assert.are.equal(55, bb:getGray(math.floor(bb:getWidth() / 2), math.floor(bb:getHeight() / 2)))
+                assert.are.same({ x = 0, y = 1600, w = 800, h = 2000 }, meta.orig_crop_rect)
+                bb:free()
+            end
+        end)
+    end)
 end)
 
 -- ============================================================================
@@ -1563,6 +1835,85 @@ if ok_live_ffi and live_ffi and (ok_live_bb or has_live_libs) then
             assert.are.equal(2, bb:getWidth())
             assert.are.equal(2, bb:getHeight())
             bb:free()
+        end)
+
+        it("decodes real 600x4800 JPEG & WebP tall strip crop_rect at full horizontal sharpness via hardware region", function()
+            local tj = loadTestLib(
+                { "turbojpeg", "0.5.0", "turbojpeg", "0.4.0", "turbojpeg", "0.3.0", "turbojpeg" },
+                "libturbojpeg.so.0.5.0"
+            )
+            local webp = loadTestLib({ "webp", "7", "webp" }, "libwebp.so.7")
+            local sw, sh = 600, 4800
+            local rgb = live_ffi.new("unsigned char[?]", sw * sh * 3)
+            for y = 0, sh - 1 do
+                local in_band = (y >= 960 and y < 2160)
+                for x = 0, sw - 1 do
+                    local off = (y * sw + x) * 3
+                    local v = 128
+                    if in_band then
+                        v = (math.floor(x / 4) % 2 == 0) and 10 or 245
+                    end
+                    rgb[off], rgb[off + 1], rgb[off + 2] = v, v, v
+                end
+            end
+
+            local enc = tj.tj3Init(0)
+            tj.tj3Set(enc, 4, 2)
+            tj.tj3Set(enc, 3, 95)
+            local jout = live_ffi.new("unsigned char *[1]")
+            local jsz = live_ffi.new("size_t[1]")
+            assert.are.equal(0, tj.tj3Compress8(enc, rgb, sw, sw * 3, sh, 0, jout, jsz))
+            local strip_jpg = live_ffi.string(jout[0], jsz[0])
+            tj.tj3Free(jout[0])
+            tj.tj3Destroy(enc)
+
+            local wout = live_ffi.new("uint8_t *[1]")
+            local wsz = webp.WebPEncodeLosslessRGB(rgb, sw, sh, sw * 3, wout)
+            local strip_webp = live_ffi.string(wout[0], wsz)
+            webp.WebPFree(wout[0])
+
+            for _i, item in ipairs({
+                { bytes = strip_jpg, decoder = "libturbojpeg" },
+                { bytes = strip_webp, decoder = "libwebp" },
+            }) do
+                local bb, meta, err = ImagePipeline.decodeAndTransform(item.bytes, {
+                    max_w = 600,
+                    max_h = 1200,
+                    fit_max_w = 600,
+                    fit_max_h = 1200,
+                    scale_type = "fit_screen",
+                    want_color = false,
+                    crop_rect = { x = 0, y = 0.2, w = 1, h = 0.25, normalized = true },
+                })
+                assert.is_nil(err)
+                assert.are.equal(item.decoder, meta.decoder)
+                assert.is_true(meta.hardware_crop_applied)
+                assert.are.same({ x = 0, y = 960, w = 600, h = 1200 }, meta.orig_crop_rect)
+                assert.are.equal(600, bb:getWidth())
+                assert.are.equal(1200, bb:getHeight())
+                -- 4px alternating dark/bright columns survive sharply (blurred out if downscaled to 150px first!).
+                local px = live_ffi.cast("uint8_t *", bb.data)
+                local row_off = 600 * bb.stride
+                assert.is_true(px[row_off + 1] < 45, "expected crisp dark stripe, got " .. tostring(px[row_off + 1]))
+                assert.is_true(px[row_off + 5] > 210, "expected crisp bright stripe, got " .. tostring(px[row_off + 5]))
+                bb:free()
+            end
+        end)
+
+        it("enforces AT-03 64 MiB workspace cap on live FFI decoders without crashing or allocating", function()
+            local cases = {
+                { bytes = makeJpegHeader(40000, 40000), opts = {} },
+                { bytes = makeJpegHeader(5000, 5000), opts = { applied_ops = { fitted = true } } },
+                { bytes = makePngHeader(10000, 10000), opts = {} },
+                { bytes = makeBmpHeader(10000, 10000, 40), opts = {} },
+                { bytes = makeWebpVP8XHeader(10000, 10000), opts = { applied_ops = { fitted = true } } },
+            }
+            for i = 1, #cases do
+                local bb, meta, err = ImagePipeline.decodeAndTransform(cases[i].bytes, cases[i].opts)
+                assert.is_nil(bb)
+                assert.is_nil(meta)
+                assert.are.equal("image_exceeds_work_memory_cap", err)
+            end
         end)
     end)
 end

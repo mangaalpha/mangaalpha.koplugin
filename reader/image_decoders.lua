@@ -202,6 +202,31 @@ local function decodeJpegTurbo(deps, bytes, opts)
     local host = deps.host
     local pipeline = deps.pipeline
 
+    -- Fast zero-allocation AT-03 64 MiB workspace pre-check before touching libturbojpeg:
+    -- when no region crop is requested and either scaling is unavailable/disabled OR even
+    -- JPEG's theoretical minimum 1/8 DCT scaling still exceeds 64 MiB, refuse deterministically
+    -- with attempted=true so dispatchDecode never falls back to uncapped ffi/jpeg or MuPDF.
+    if type(opts.region) ~= "table" then
+        local pw = tonumber(opts.probed_w)
+        local ph = tonumber(opts.probed_h)
+        if (not pw or not ph or pw <= 0 or ph <= 0) and type(pipeline.probeDimensions) == "function" then
+            pw, ph = pipeline.probeDimensions(bytes)
+        end
+        if pw and ph and pw > 0 and ph > 0 then
+            if opts.skip_scale or not host.tj_has_scale then
+                if (pw * ph * 4) > pipeline.LOWMEM_WORK_MAX_BYTES then
+                    return nil, nil, "image_exceeds_work_memory_cap", true
+                end
+            else
+                local min_sw = math.floor((pw + 7) / 8)
+                local min_sh = math.floor((ph + 7) / 8)
+                if (min_sw * min_sh * 4) > pipeline.LOWMEM_WORK_MAX_BYTES then
+                    return nil, nil, "image_exceeds_work_memory_cap", true
+                end
+            end
+        end
+    end
+
     local TJINIT_DECOMPRESS = 1
     local TJPF_RGB = 0
     local TJPF_BGR = 1
@@ -223,7 +248,7 @@ local function decodeJpegTurbo(deps, bytes, opts)
 
     local out_bb = nil
     local cmyk_ptr = nil
-    local ok, res_bb, res_meta, res_err = pcall(function()
+    local ok, res_bb, res_meta, res_err, res_attempted = pcall(function()
         -- Memory & progressive scan bomb protection (32 MiB ceiling, 100 scans max).
         tj.tj3Set(handle, TJPARAM_MAXMEMORY, 32)
         tj.tj3Set(handle, TJPARAM_SCANLIMIT, 100)
@@ -231,7 +256,7 @@ local function decodeJpegTurbo(deps, bytes, opts)
         local src_ptr = ffi.cast("const unsigned char *", bytes)
         local src_len = #bytes
         if tj.tj3DecompressHeader(handle, src_ptr, src_len) < 0 then
-            return nil, nil, "tj3DecompressHeader failed"
+            return nil, nil, "tj3DecompressHeader failed", true
         end
 
         local orig_w = tonumber(tj.tj3Get(handle, TJPARAM_JPEGWIDTH)) or 0
@@ -264,16 +289,21 @@ local function decodeJpegTurbo(deps, bytes, opts)
         -- or host TurboJPEG lacks tj3GetScalingFactors (Android libkoreader-monolibtic.so).
         local region_exceeds_budget = false
         if type(opts.region) == "table" then
-            local rrw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
-            local rrh = math.max(1, math.floor(tonumber(opts.region.h) or orig_h))
-            region_exceeds_budget = (rrw * rrh * bpp > budget_bytes)
-                or (rrw * rrh * 4 > pipeline.LOWMEM_WORK_MAX_BYTES)
+            if host.tj_has_crop then
+                local rrw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
+                local rrh = math.max(1, math.floor(tonumber(opts.region.h) or orig_h))
+                region_exceeds_budget = (rrw * rrh * bpp > budget_bytes)
+                    or (rrw * rrh * 4 > pipeline.LOWMEM_WORK_MAX_BYTES)
+            else
+                region_exceeds_budget = (orig_w * orig_h * bpp > budget_bytes)
+                    or (orig_w * orig_h * 4 > pipeline.LOWMEM_WORK_MAX_BYTES)
+            end
         end
         if host.tj_has_scale and not opts.skip_scale
             and ((not opts.region and (dst_w < orig_w or dst_h < orig_h or needs_lowmem))
                 or region_exceeds_budget) then
             local target_w, target_h = dst_w, dst_h
-            if region_exceeds_budget and type(opts.region) == "table" then
+            if region_exceeds_budget and host.tj_has_crop and type(opts.region) == "table" then
                 local rrw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
                 local rrh = math.max(1, math.floor(tonumber(opts.region.h) or orig_h))
                 local rdw, rdh = pipeline.computeBudgetedTarget(
@@ -298,7 +328,7 @@ local function decodeJpegTurbo(deps, bytes, opts)
                     local sh = tjScaledDim(orig_h, n, d)
                     local eff_out = sw * sh * bpp
                     local eff_work = sw * sh * 4
-                    if region_exceeds_budget and type(opts.region) == "table" then
+                    if region_exceeds_budget and host.tj_has_crop and type(opts.region) == "table" then
                         local crw = tjScaledDim(math.max(1, math.floor(tonumber(opts.region.w) or orig_w)), n, d)
                         local crh = tjScaledDim(math.max(1, math.floor(tonumber(opts.region.h) or orig_h)), n, d)
                         eff_out = crw * crh * bpp
@@ -340,13 +370,19 @@ local function decodeJpegTurbo(deps, bytes, opts)
 
         local trim_x = 0
         local post_crop_rect = nil
+        local applied_region = nil
         local want_w, want_h = dec_w, dec_h
 
         if type(opts.region) == "table" then
-            local raw_rx = math.max(0, math.floor(tonumber(opts.region.x) or 0))
-            local raw_ry = math.max(0, math.floor(tonumber(opts.region.y) or 0))
-            local raw_rw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
-            local raw_rh = math.max(1, math.floor(tonumber(opts.region.h) or orig_h))
+            local raw_rx = deps.clampInt(math.floor(tonumber(opts.region.x) or 0), 0, orig_w - 1)
+            local raw_ry = deps.clampInt(math.floor(tonumber(opts.region.y) or 0), 0, orig_h - 1)
+            local raw_rw = deps.clampInt(
+                math.max(1, math.floor(tonumber(opts.region.w) or (orig_w - raw_rx))), 1, orig_w - raw_rx
+            )
+            local raw_rh = deps.clampInt(
+                math.max(1, math.floor(tonumber(opts.region.h) or (orig_h - raw_ry))), 1, orig_h - raw_ry
+            )
+            applied_region = { x = raw_rx, y = raw_ry, w = raw_rw, h = raw_rh }
             local rx = deps.clampInt(math.floor(raw_rx * dec_w / orig_w), 0, dec_w - 1)
             local ry = deps.clampInt(math.floor(raw_ry * dec_h / orig_h), 0, dec_h - 1)
             local rw = deps.clampInt(math.max(1, math.floor(raw_rw * dec_w / orig_w + 0.5)), 1, dec_w - rx)
@@ -361,7 +397,7 @@ local function decodeJpegTurbo(deps, bytes, opts)
 
                 local crop_struct = ffi.new("ma_tjregion", { aligned_x, ry, aligned_w, rh })
                 if tj.tj3SetCroppingRegion(handle, crop_struct) < 0 then
-                    return nil, nil, "tj3SetCroppingRegion failed"
+                    return nil, nil, "tj3SetCroppingRegion failed", true
                 end
                 dec_w = aligned_w
                 dec_h = rh
@@ -375,11 +411,15 @@ local function decodeJpegTurbo(deps, bytes, opts)
             end
         end
 
-        -- Guard against OOM when host TurboJPEG lacks DCT scaling (e.g. Android monolibtic).
-        local est_work = dec_w * dec_h * (is_cmyk_family and 4 or bpp)
-        if est_work <= 0 or est_work > pipeline.LOWMEM_WORK_MAX_BYTES then
-            return nil, nil, "ycck scratch buffer exceeds work memory cap", false
+        -- Hard AT-03 64 MiB workspace cap: NEVER return attempted=false on overflow (prevents
+        -- self-defeating fallback to uncapped ffi/jpeg or full-frame MuPDF!).
+        local est_work = dec_w * dec_h * 4
+        if dec_w <= 0 or dec_h <= 0 or est_work > pipeline.LOWMEM_WORK_MAX_BYTES then
+            return nil, nil, "image_exceeds_work_memory_cap", true
         end
+
+        -- Only allow CMYK/YCCK fallback to MuPDF when full original image fits AT-03 64 MiB cap.
+        local can_cmyk_fallback = (orig_w * orig_h * 4) <= pipeline.LOWMEM_WORK_MAX_BYTES
 
         out_bb = BB.new(dec_w, dec_h, bb_type)
         if is_cmyk_family then
@@ -397,7 +437,10 @@ local function decodeJpegTurbo(deps, bytes, opts)
             if cmyk_ptr == nil then
                 deps.safeFree(out_bb)
                 out_bb = nil
-                return nil, nil, "ycck scratch malloc failed", false
+                if can_cmyk_fallback then
+                    return nil, nil, "ycck scratch malloc failed", false
+                end
+                return nil, nil, "image_exceeds_work_memory_cap", true
             end
             local cmyk_buf = ffi.cast("uint8_t *", cmyk_ptr)
             if tj.tj3Decompress8(handle, src_ptr, src_len, cmyk_buf, cmyk_stride, TJPF_CMYK) < 0 then
@@ -405,7 +448,10 @@ local function decodeJpegTurbo(deps, bytes, opts)
                 cmyk_ptr = nil
                 deps.safeFree(out_bb)
                 out_bb = nil
-                return nil, nil, "tj3Decompress8 (YCCK) failed", false
+                if can_cmyk_fallback then
+                    return nil, nil, "tj3Decompress8 (YCCK) failed", false
+                end
+                return nil, nil, "image_exceeds_work_memory_cap", true
             end
             local dst_base = ffi.cast("uint8_t *", out_bb.data)
             local dst_stride = out_bb.stride
@@ -482,7 +528,9 @@ local function decodeJpegTurbo(deps, bytes, opts)
             orig_h = orig_h,
             used_lowmem = used_lowmem,
             decoder = "libturbojpeg",
-        }, nil
+            region_applied = (applied_region ~= nil),
+            applied_region = applied_region,
+        }, nil, true
     end)
 
     -- Always destroy TurboJPEG handle, C scratch buffer, and any uncommitted Blitbuffer.
@@ -493,20 +541,21 @@ local function decodeJpegTurbo(deps, bytes, opts)
     tj.tj3Destroy(handle)
     if type(out_bb) ~= "nil" then
         deps.safeFree(out_bb)
+        out_bb = nil
     end
 
     if not ok then
         return nil, nil, tostring(res_bb), true
     end
-    local attempted = (res_meta ~= nil)
-        or (res_err ~= "cmyk_fallback_to_mupdf"
-            and res_err ~= "tj3Decompress8 (YCCK) failed"
-            and res_err ~= "ycck scratch buffer exceeds work memory cap"
-            and res_err ~= "ycck scratch malloc failed")
+    local attempted = (res_attempted ~= nil) and (res_attempted == true) or (res_meta ~= nil)
     return res_bb, res_meta, res_err, attempted
 end
 
 local function decodeJpegKoFallback(deps, bytes, opts)
+    local cap_ok, cap_err = deps.checkWorkMemoryCap(bytes, opts)
+    if not cap_ok then
+        return nil, nil, cap_err, true
+    end
     local host = deps.host
     if not host.ffi_jpeg_checked then
         host.ffi_jpeg_checked = true
@@ -514,21 +563,40 @@ local function decodeJpegKoFallback(deps, bytes, opts)
     end
     local ko_jpeg = host.ffi_jpeg_mod
     if type(ko_jpeg) ~= "table" or type(ko_jpeg.openDocumentFromMem) ~= "function" then
-        return nil, nil, "ffi/jpeg unavailable"
+        return nil, nil, "ffi/jpeg unavailable", false
     end
     local ok, bb, orig_w, orig_h = pcall(ko_jpeg.openDocumentFromMem, bytes, opts.want_color == true, #bytes)
     if not ok or type(bb) == "nil" then
-        return nil, nil, tostring(bb)
+        return nil, nil, tostring(bb), false
     end
-    if type(opts.region) == "table" then
-        bb = deps.cropBlitbuffer(bb, opts.region)
+    local ok_post, final_bb, final_meta = pcall(function()
+        local ow = orig_w or bb:getWidth()
+        local oh = orig_h or bb:getHeight()
+        local applied_region = nil
+        if type(opts.region) == "table" then
+            local bw = bb:getWidth()
+            local bh = bb:getHeight()
+            local rx = deps.clampInt(opts.region.x or 0, 0, math.max(0, bw - 1))
+            local ry = deps.clampInt(opts.region.y or 0, 0, math.max(0, bh - 1))
+            local rw = deps.clampInt(opts.region.w or (bw - rx), 1, math.max(1, bw - rx))
+            local rh = deps.clampInt(opts.region.h or (bh - ry), 1, math.max(1, bh - ry))
+            applied_region = { x = rx, y = ry, w = rw, h = rh }
+            bb = deps.cropBlitbuffer(bb, applied_region)
+        end
+        return bb, {
+            orig_w = ow,
+            orig_h = oh,
+            used_lowmem = (applied_region ~= nil),
+            decoder = "ffi/jpeg",
+            region_applied = (applied_region ~= nil),
+            applied_region = applied_region,
+        }
+    end)
+    if not ok_post then
+        deps.safeFree(bb)
+        return nil, nil, tostring(final_bb), true
     end
-    return bb, {
-        orig_w = orig_w or bb:getWidth(),
-        orig_h = orig_h or bb:getHeight(),
-        used_lowmem = false,
-        decoder = "ffi/jpeg",
-    }, nil
+    return final_bb, final_meta, nil, true
 end
 
 -- ============================================================================
@@ -857,6 +925,10 @@ end
 --- Invokes renderImage with 2 args ONLY (no width/height) so unprotected fz_scale_pixmap is NEVER called,
 --- then composites alpha over white, crops/scales into AT-03 byte budget, and explicitly frees raw_bb (§1.1).
 local function decodeViaKoMupdf(deps, bytes, opts)
+    local cap_ok, cap_err = deps.checkWorkMemoryCap(bytes, opts)
+    if not cap_ok then
+        return nil, nil, cap_err, true
+    end
     local BB = deps.getBlitbuffer()
     local ko_mupdf = ensureKoMupdf(deps)
     if not BB or not ko_mupdf or not ffi then
@@ -901,6 +973,9 @@ local function decodeViaKoMupdf(deps, bytes, opts)
         end
         local used_lowmem = (type(opts.region) == "table") or needs_lowmem or (dst_w < slice_w) or (dst_h < slice_h)
 
+        local applied_region = (type(opts.region) == "table")
+            and { x = slice_x, y = slice_y, w = slice_w, h = slice_h } or nil
+
         -- Zero-copy fast path when raw_bb already matches exact opaque output geometry & pixel order.
         if slice_x == 0 and slice_y == 0 and slice_w == pw and slice_h == ph
             and dst_w == pw and dst_h == ph
@@ -913,6 +988,8 @@ local function decodeViaKoMupdf(deps, bytes, opts)
                 orig_h = ph,
                 used_lowmem = used_lowmem,
                 decoder = "mupdf-safe",
+                region_applied = (applied_region ~= nil),
+                applied_region = applied_region,
             }, nil
         end
 
@@ -929,6 +1006,8 @@ local function decodeViaKoMupdf(deps, bytes, opts)
             orig_h = ph,
             used_lowmem = used_lowmem,
             decoder = "mupdf-safe",
+            region_applied = (applied_region ~= nil),
+            applied_region = applied_region,
         }, nil
     end)
 
@@ -1085,6 +1164,10 @@ end
 --- Safe WebP fallback via KOReader's built-in ffi/webp (WebPAnimDecoder*, available in Android
 --- libkoreader-monolibtic.so). Explicitly calls webp:close() on all normal & error paths (§1.1).
 local function decodeWebpKoDemux(deps, bytes, opts)
+    local cap_ok, cap_err = deps.checkWorkMemoryCap(bytes, opts)
+    if not cap_ok then
+        return nil, nil, cap_err, true
+    end
     local BB = deps.getBlitbuffer()
     local ko_webp = ensureKoWebp(deps)
     if not BB or not ko_webp or not ffi then
@@ -1130,6 +1213,8 @@ local function decodeWebpKoDemux(deps, bytes, opts)
             slice_x, slice_y, slice_w, slice_h,
             dst_w, dst_h, want_color, has_bgr, BB
         )
+        local applied_region = (type(opts.region) == "table")
+            and { x = slice_x, y = slice_y, w = slice_w, h = slice_h } or nil
         local final_bb = out_bb
         out_bb = nil
         return final_bb, {
@@ -1137,6 +1222,8 @@ local function decodeWebpKoDemux(deps, bytes, opts)
             orig_h = ph,
             used_lowmem = used_lowmem,
             decoder = "ffi/webp",
+            region_applied = (applied_region ~= nil),
+            applied_region = applied_region,
         }, nil
     end)
 
@@ -1157,6 +1244,15 @@ local function decodeWebpDirect(deps, bytes, opts)
     local webp = ensureLibWebp(deps)
     if not BB or not webp or not ffi then
         return nil, nil, "libwebp.so.7 unavailable", false
+    end
+
+    -- When scaling is disabled and no hardware crop region is provided, enforce AT-03 64 MiB
+    -- workspace cap upfront so oversized WebP frames never fall back to ffi/webp WebPAnimDecoder.
+    if opts.skip_scale and type(opts.region) ~= "table" then
+        local cap_ok, cap_err = deps.checkWorkMemoryCap(bytes, opts)
+        if not cap_ok then
+            return nil, nil, cap_err, true
+        end
     end
 
     local pipeline = deps.pipeline
@@ -1197,6 +1293,7 @@ local function decodeWebpDirect(deps, bytes, opts)
         local used_lowmem = false
 
         local eff_w, eff_h = orig_w, orig_h
+        local applied_region = nil
         if type(opts.region) == "table" then
             local rx = deps.clampInt(opts.region.x or 0, 0, orig_w - 1)
             local ry = deps.clampInt(opts.region.y or 0, 0, orig_h - 1)
@@ -1208,6 +1305,7 @@ local function decodeWebpDirect(deps, bytes, opts)
             cfg[0].options.crop_width = rw
             cfg[0].options.crop_height = rh
             eff_w, eff_h = rw, rh
+            applied_region = { x = rx, y = ry, w = rw, h = rh }
             used_lowmem = true
         end
 
@@ -1221,6 +1319,13 @@ local function decodeWebpDirect(deps, bytes, opts)
             used_lowmem = true
         elseif needs_lowmem then
             used_lowmem = true
+        end
+
+        local final_dec_w = (cfg[0].options.use_scaling == 1) and dst_w or eff_w
+        local final_dec_h = (cfg[0].options.use_scaling == 1) and dst_h or eff_h
+        if final_dec_w <= 0 or final_dec_h <= 0
+            or (final_dec_w * final_dec_h * 4) > pipeline.LOWMEM_WORK_MAX_BYTES then
+            return nil, nil, "image_exceeds_work_memory_cap"
         end
 
         if not want_color then
@@ -1317,6 +1422,8 @@ local function decodeWebpDirect(deps, bytes, opts)
             orig_h = orig_h,
             used_lowmem = used_lowmem,
             decoder = "libwebp",
+            region_applied = (applied_region ~= nil),
+            applied_region = applied_region,
         }, nil
     end)
 
@@ -1413,6 +1520,10 @@ local function ensureIsolatedMupdf(deps)
 end
 
 decodeMupdfIsolated = function(deps, bytes, opts)
+    local cap_ok, cap_err = deps.checkWorkMemoryCap(bytes, opts)
+    if not cap_ok then
+        return nil, nil, cap_err
+    end
     local BB = deps.getBlitbuffer()
     local M, ver = ensureIsolatedMupdf(deps)
     if not BB or not M or not ver or not ffi then
@@ -1511,6 +1622,15 @@ decodeMupdfIsolated = function(deps, bytes, opts)
             dst_w, dst_h, want_color, has_bgr, BB
         )
 
+        local applied_region = nil
+        if type(opts.region) == "table" then
+            local ax = deps.clampInt(opts.region.x or 0, 0, math.max(0, orig_w - 1))
+            local ay = deps.clampInt(opts.region.y or 0, 0, math.max(0, orig_h - 1))
+            local aw = deps.clampInt(opts.region.w or (orig_w - ax), 1, math.max(1, orig_w - ax))
+            local ah = deps.clampInt(opts.region.h or (orig_h - ay), 1, math.max(1, orig_h - ay))
+            applied_region = { x = ax, y = ay, w = aw, h = ah }
+        end
+
         local final_bb = out_bb
         out_bb = nil
         return final_bb, {
@@ -1518,6 +1638,8 @@ decodeMupdfIsolated = function(deps, bytes, opts)
             orig_h = orig_h,
             used_lowmem = used_lowmem,
             decoder = "mupdf-32m-isolated",
+            region_applied = (applied_region ~= nil),
+            applied_region = applied_region,
         }, nil
     end)
 
