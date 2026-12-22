@@ -849,7 +849,28 @@ end
 function MonoButton:_recomputeSize()
     local pt = Theme.scaleFont(self.font_size or 16, self.text_scale)
     local tw, th = Theme.measureText(self.text, pt, self.bold)
-    local lines = (self.multiline == true) and math.max(1, math.floor(tonumber(self.max_lines) or 2)) or 1
+    local lines = 1
+    if self.multiline == true then
+        local max_lines = math.max(1, math.floor(tonumber(self.max_lines) or 2))
+        local raw_text = tostring(self.text or "")
+        local explicit_lines = 1
+        for _nl in raw_text:gmatch("\n") do
+            explicit_lines = explicit_lines + 1
+        end
+        local wrap_lines = 1
+        if type(self.width) == "number" and self.width > 0 then
+            local pad_x = (self.border > 0) and (self.border + 2) or 0
+            local inner_w = math.max(1, self.width - 2 * pad_x)
+            if tw > inner_w then
+                wrap_lines = math.ceil(tw / inner_w)
+            end
+        elseif raw_text == "" then
+            wrap_lines = 1
+        else
+            wrap_lines = max_lines
+        end
+        lines = math.min(max_lines, math.max(1, explicit_lines, wrap_lines))
+    end
     local content_h = (lines > 1) and math.ceil(th * lines * 1.18) or th
     local w = self.width or (tw + 2 * self.padding_h + 2 * self.border)
     local h = self.height or (content_h + 2 * self.padding_v + 2 * self.border)

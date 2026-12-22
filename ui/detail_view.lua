@@ -1857,6 +1857,7 @@ function DetailView:_fetchBooksPage(gen)
         return nil
     end
     local page_size = math.max(1, (self.grid_layout and self.grid_layout.page_size) or 9)
+    self._loaded_page_size = page_size
     local done = false
     local task_id
     task_id = self.api_client:listSeriesBooks(self.series_id, {
@@ -1881,6 +1882,30 @@ function DetailView:_fetchBooksPage(gen)
         self:_trackApiTask(task_id)
     end
     return task_id
+end
+
+function DetailView:_maybeRefetchForPageSizeChange(gen)
+    if self._closed or gen ~= self._req_gen then
+        return false
+    end
+    local cur_ps = self.grid_layout and tonumber(self.grid_layout.page_size)
+    local loaded_ps = tonumber(self._loaded_page_size)
+    if not cur_ps or cur_ps < 1 or not loaded_ps or cur_ps == loaded_ps then
+        return false
+    end
+    local total = math.max(tonumber(self.total_elements) or 0, #self.books)
+    if total <= math.min(cur_ps, loaded_ps) and #self.books <= cur_ps then
+        return false
+    end
+    -- Header grew/shrank after async series/versions load; re-sync pagination so no volumes are clipped off-screen.
+    self.total_pages = math.max(1, math.ceil(total / cur_ps))
+    if self.page > self.total_pages then
+        self.page = self.total_pages
+    end
+    self:_cancelInFlightTasks({ covers_only = true })
+    self:_freeAllCovers()
+    self:_fetchBooksPage(gen)
+    return true
 end
 
 function DetailView:load(opts)
@@ -1914,6 +1939,7 @@ function DetailView:load(opts)
             if ok and type(data) == "table" then
                 self.series = data
                 self:rebuild()
+                self:_maybeRefetchForPageSizeChange(gen)
                 self:_markDirty("ui")
             end
         end)
@@ -1934,6 +1960,7 @@ function DetailView:load(opts)
             if ok then
                 self.versions = Util.normalizeVersionsList(data)
                 self:rebuild()
+                self:_maybeRefetchForPageSizeChange(gen)
                 self:_markDirty("ui")
             end
         end)

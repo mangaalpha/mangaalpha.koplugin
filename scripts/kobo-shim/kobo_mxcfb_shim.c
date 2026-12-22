@@ -103,6 +103,7 @@ typedef int   (*fn_close_t)(int);
 typedef int   (*fn_ioctl_t)(int, unsigned long, ...);
 typedef void *(*fn_mmap_t)(void *, size_t, int, int, int, off_t);
 typedef int   (*fn_munmap_t)(void *, size_t);
+typedef void *(*fn_mremap_t)(void *, size_t, size_t, int, ...);
 #if defined(__GLIBC__)
 typedef void *(*fn_mmap64_t)(void *, size_t, int, int, int, off64_t);
 #endif
@@ -113,6 +114,7 @@ static fn_close_t  g_real_close  = NULL;
 static fn_ioctl_t  g_real_ioctl  = NULL;
 static fn_mmap_t   g_real_mmap   = NULL;
 static fn_munmap_t g_real_munmap = NULL;
+static fn_mremap_t g_real_mremap = NULL;
 #if defined(__GLIBC__)
 static fn_mmap64_t g_real_mmap64 = NULL;
 #endif
@@ -124,6 +126,7 @@ static void resolve_real_syms_once(void) {
     g_real_ioctl  = ioctl;
     g_real_mmap   = mmap;
     g_real_munmap = munmap;
+    g_real_mremap = mremap;
 #if defined(__GLIBC__)
     g_real_open64 = open64;
     g_real_mmap64 = mmap64;
@@ -146,6 +149,8 @@ static void resolve_real_syms_once(void) {
 #endif
     sym = dlsym(RTLD_NEXT, "munmap");
     memcpy(&g_real_munmap, &sym, sizeof(g_real_munmap));
+    sym = dlsym(RTLD_NEXT, "mremap");
+    memcpy(&g_real_mremap, &sym, sizeof(g_real_mremap));
 #endif
 }
 
@@ -878,6 +883,42 @@ static int shim_munmap_impl(void *addr, size_t length) {
     return g_real_munmap(addr, length);
 }
 
+/*
+ * Work around QEMU 7.2 linux-user target_mremap() shrink over-unmap bug:
+ * when LuaJIT's lj_alloc shrinks a heap segment via mremap(old, old_sz, new_sz < old_sz, 0),
+ * QEMU 7.2 marks [old + new_sz, old + new_sz + old_sz) PROT_NONE, silently clobbering
+ * unrelated adjacent live mmap allocations (e.g. BlitBuffer canvases) with SEGV_ACCERR.
+ * Faithful Linux kernel shrink semantics (mm/mremap.c do_mremap) is exact tail munmap().
+ */
+static void *shim_mremap_impl(void *old_address, size_t old_size, size_t new_size,
+                              int flags, void *new_address) {
+    resolve_real_syms();
+    long ps_raw = sysconf(_SC_PAGESIZE);
+    size_t ps = (ps_raw > 0) ? (size_t)ps_raw : 4096U;
+    if (old_address != NULL && old_address != MAP_FAILED &&
+        ((uintptr_t)old_address & (ps - 1U)) == 0U &&
+        new_size > 0U && new_size < old_size &&
+        (flags & MREMAP_FIXED) == 0 &&
+        old_size <= SIZE_MAX - (ps - 1U)) {
+        size_t old_aligned = (old_size + (ps - 1U)) & ~(ps - 1U);
+        size_t new_aligned = (new_size + (ps - 1U)) & ~(ps - 1U);
+        if (old_aligned > new_aligned) {
+            if (g_real_munmap((uint8_t *)old_address + new_aligned, old_aligned - new_aligned) != 0) {
+                return MAP_FAILED;
+            }
+        }
+        return old_address;
+    }
+    if (!g_real_mremap) {
+        errno = ENOSYS;
+        return MAP_FAILED;
+    }
+    if ((flags & MREMAP_FIXED) != 0) {
+        return g_real_mremap(old_address, old_size, new_size, flags, new_address);
+    }
+    return g_real_mremap(old_address, old_size, new_size, flags);
+}
+
 /* ---- Exported LD_PRELOAD interposers ---- */
 
 #ifndef KOBO_SHIM_SELFTEST_MAIN
@@ -944,6 +985,17 @@ void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t off
 
 int munmap(void *addr, size_t length) {
     return shim_munmap_impl(addr, length);
+}
+
+void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...) {
+    void *new_address = NULL;
+    if ((flags & MREMAP_FIXED) != 0) {
+        va_list ap;
+        va_start(ap, flags);
+        new_address = va_arg(ap, void *);
+        va_end(ap);
+    }
+    return shim_mremap_impl(old_address, old_size, new_size, flags, new_address);
 }
 
 #else /* KOBO_SHIM_SELFTEST_MAIN */
@@ -1312,7 +1364,35 @@ int main(void) {
         }
     }
 
-    /* 5. Verify JSONL log was populated */
+    /* 5. Verify mremap() shrink preserves adjacent live mmap (QEMU 7.2 target_mremap regression) */
+    {
+        size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+        if (ps == 0U) {
+            ps = 4096U;
+        }
+        size_t seg_a_sz = 16U * ps;
+        size_t seg_b_sz = 8U * ps;
+        uint8_t *base = (uint8_t *)mmap(NULL, seg_a_sz + seg_b_sz, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) {
+            fprintf(stderr, "FAIL: mremap test reserve mmap\n");
+            return 1;
+        }
+        uint8_t *seg_a = base;
+        uint8_t *seg_b = base + seg_a_sz;
+        seg_a[0] = 0xAA;
+        seg_b[0] = 0x5A;
+        seg_b[seg_b_sz - 1U] = 0xA5;
+        void *shrunk = shim_mremap_impl(seg_a, seg_a_sz, 4U * ps, 0, NULL);
+        if (shrunk != seg_a || seg_a[0] != 0xAA || seg_b[0] != 0x5A || seg_b[seg_b_sz - 1U] != 0xA5) {
+            fprintf(stderr, "FAIL: shim_mremap_impl shrink corrupted adjacent mapping\n");
+            return 1;
+        }
+        munmap(seg_a, 4U * ps);
+        munmap(seg_b, seg_b_sz);
+    }
+
+    /* 6. Verify JSONL log was populated */
     FILE *lfp = fopen(log_path, "r");
     if (!lfp) {
         fprintf(stderr, "FAIL: missing JSONL log\n");

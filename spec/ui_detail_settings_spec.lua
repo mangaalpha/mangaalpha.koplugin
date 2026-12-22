@@ -1218,4 +1218,89 @@ describe("ui/settings_view.lua", function()
         assert.is_true(cover_bb.freed)
         assert.are.equal(detail, closed_widgets[#closed_widgets])
     end)
+
+    it("fits 1-line multiline MonoButton tightly and re-paginates DetailView if async metadata shrinks page_size", function()
+        local Theme = require("ui.theme")
+        local Widgets = require("ui.widgets")
+
+        -- 1. Single-line multiline MonoButton should not reserve blank extra rows
+        local btn1 = Theme.MonoButton:new{
+            text = "短简介",
+            width = 800,
+            bordersize = 0,
+            font_size = 13,
+            multiline = true,
+            max_lines = 2,
+            padding_h = 0,
+            padding_v = 2,
+        }
+        local btn2 = Theme.MonoButton:new{
+            text = "第一行简介\n第二行简介",
+            width = 800,
+            bordersize = 0,
+            font_size = 13,
+            multiline = true,
+            max_lines = 2,
+            padding_h = 0,
+            padding_v = 2,
+        }
+        assert.is_true(btn1:getSize().h < btn2:getSize().h)
+
+        -- 2. Async versions arrival shrinking grid page_size triggers clean re-fetch so no volumes are orphaned
+        local list_calls = {}
+        local pending_versions_cb = nil
+        local api = {
+            getSeriesDetail = function(_self, _sid, cb)
+                cb(true, { id = "s-shrink", name = "测试漫画", booksCount = 6 })
+            end,
+            getSeriesVersions = function(_self, _sid, cb)
+                pending_versions_cb = cb
+            end,
+            listSeriesBooks = function(_self, _sid, params, cb)
+                list_calls[#list_calls + 1] = { page = params.page, size = params.size }
+                local sz = params.size or 6
+                local items = {}
+                for i = 1, math.min(sz, 6) do
+                    items[i] = { id = "b-" .. i, name = "Vol.0" .. i, number = i, media = { pagesCount = 10 } }
+                end
+                cb(true, {
+                    content = items,
+                    totalElements = 6,
+                    totalPages = math.ceil(6 / sz),
+                })
+            end,
+            getBookCoverUrl = function(_self, bid) return "http://127.0.0.1/books/" .. bid .. "/thumbnail" end,
+        }
+        -- Craft a viewport where header without version chips fits 2 rows (6 cards) and with version chips shrinks to 1 row (3 cards)
+        local screen = makeMockScreen(1404, 1960, 300)
+        local detail = DetailView:new{
+            series_id = "s-shrink",
+            api_client = api,
+            storage_opts = storage_opts,
+            theme = Theme,
+            widgets = Widgets,
+            screen = screen,
+            auto_load = true,
+        }
+        assert.are.equal(1, #list_calls)
+        local initial_ps = detail.grid_layout.page_size
+        -- Simulate version chips arriving asynchronously, increasing header height -> shrinking page_size
+        assert.is_function(pending_versions_cb)
+        -- Force header reserved height jump via versions + verify refetch when page_size changes
+        local orig_reserved = detail._computeHeaderReservedHeight
+        detail._computeHeaderReservedHeight = function(self_d)
+            if self_d.version_bar_mode == "chips" then
+                return 600
+            end
+            return orig_reserved(self_d)
+        end
+        pending_versions_cb(true, {
+            { seriesId = "s-shrink", libraryName = "联合库", booksCount = 6 },
+            { seriesId = "s-alt", libraryName = "本地库", booksCount = 4 },
+        })
+        assert.is_true(detail.grid_layout.page_size < initial_ps)
+        assert.are.equal(2, #list_calls)
+        assert.are.equal(detail.grid_layout.page_size, list_calls[2].size)
+        assert.are.equal(math.ceil(6 / detail.grid_layout.page_size), detail.total_pages)
+    end)
 end)

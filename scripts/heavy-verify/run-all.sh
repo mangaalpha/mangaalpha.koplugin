@@ -403,14 +403,24 @@ run_stage_arm64_android14_apk() {
     local container_name="ma-redroid14-$$-$(date +%s)"
     local serial="127.0.0.1:${adb_port}"
     local server_pid=""
+    local _cleanup_done=0
 
     cleanup_android_stage() {
-        if [[ -n "$server_pid" ]] && kill -0 "$server_pid" 2>/dev/null; then
-            kill "$server_pid" 2>/dev/null || true
-            wait "$server_pid" 2>/dev/null || true
+        trap - EXIT RETURN
+        if [[ "${_cleanup_done:-0}" -eq 1 ]]; then
+            return 0
         fi
-        adb disconnect "$serial" >/dev/null 2>&1 || true
-        docker rm -f "$container_name" >/dev/null 2>&1 || true
+        _cleanup_done=1
+        if [[ -n "${server_pid:-}" ]] && kill -0 "${server_pid}" 2>/dev/null; then
+            kill "${server_pid}" 2>/dev/null || true
+            wait "${server_pid}" 2>/dev/null || true
+        fi
+        if [[ -n "${serial:-}" ]]; then
+            adb disconnect "${serial}" >/dev/null 2>&1 || true
+        fi
+        if [[ -n "${container_name:-}" ]]; then
+            docker rm -f "${container_name}" >/dev/null 2>&1 || true
+        fi
     }
     trap cleanup_android_stage EXIT RETURN
 
