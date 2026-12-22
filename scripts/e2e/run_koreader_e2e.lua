@@ -623,9 +623,9 @@ local function runFullMode()
     local st_right = type(shell._formatStatusRight) == "function" and shell:_formatStatusRight() or ""
     assert(type(st_left) == "string" and st_left ~= "", "expected top system status bar time text")
     assert(type(st_right) == "string" and st_right ~= "", "expected top system status bar Wi-Fi/battery text")
-    if sh > sw and type(shell.grid_layout) == "table" then
+    if sh > sw and sh >= 1200 and type(shell.grid_layout) == "table" then
         assert((tonumber(shell.grid_layout.rows) or 0) >= 2,
-            string.format("expected portrait bookshelf >= 2 rows (avoid half-blank shelf), got %sx%s",
+            string.format("expected >=7\" portrait bookshelf >= 2 rows (avoid half-blank shelf), got %sx%s",
                 tostring(shell.grid_layout.rows), tostring(shell.grid_layout.cols)))
     end
 
