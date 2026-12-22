@@ -1,0 +1,1175 @@
+--[[--
+MangaAlpha KOReader Plugin (AGPL-3.0)
+Copyright (C) 2026 MangaAlpha Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+1-bit e-ink settings row blocks & 3-Tab zero-scroll settings drawer builder
+for `reader/reader_chrome.lua` (UD-01, UD-06, INVARIANT §1.6):
+- Four reusable 1-bit focusable row widgets (`ButtonRowBlock`,
+  `SettingOptionBlock`, `SettingToggleBlock`, `SettingStepperBlock`) supporting
+  both direct `(ges)` and dual-arg `(arg, ges)` touch dispatch.
+- Pinned 2-row drawer header (3-Tab bar + series/global scope & reset bar).
+- 3-Tab (`阅读模式 / 常规 / 色彩滤镜`) zero-scroll paginated block assembly
+  with color-screen-only grayscale gating (`Device:hasColorScreen()`).
+- Factory-built (`DrawerBlocks.build(deps)`) receiving `Theme`, `ModalSheet`,
+  option tables, and gettext to prevent circular `require` and `loadFresh`
+  cache pollution.
+--]]--
+
+-- INVARIANT(§1.6)
+
+local DrawerBlocks = {}
+
+-- ============================================================================
+-- Internal Helper Namespace (zero module-level UI singletons, §1.6)
+-- ============================================================================
+
+local D = {}
+
+function D.getUIManager(Theme, explicit_ui)
+    if type(explicit_ui) ~= "nil" then
+        return explicit_ui
+    end
+    return Theme.safeRequire("ui/uimanager")
+end
+
+function D.getDevice(Theme, explicit_device)
+    if type(explicit_device) ~= "nil" then
+        return explicit_device
+    end
+    return Theme.safeRequire("device")
+end
+
+-- Device:hasColorScreen() MUST be called with colon + parentheses.
+function D.hasColorScreen(Theme, device)
+    local dev = D.getDevice(Theme, device)
+    local fn = Theme.getMethod(dev, "hasColorScreen")
+    if fn then
+        local ok, val = pcall(fn, dev)
+        if ok then
+            return val == true
+        end
+    end
+    return false
+end
+
+function D.findOptionLabel(options, value)
+    if type(options) == "table" then
+        for i = 1, #options do
+            if options[i].value == value then
+                return options[i].label
+            end
+        end
+        if options[1] then
+            return options[1].label
+        end
+    end
+    return tostring(value or "")
+end
+
+function D.hasAnySeriesOverride(overrides)
+    if type(overrides) ~= "table" then
+        return false
+    end
+    for _k, v in pairs(overrides) do
+        if v == true then
+            return true
+        end
+    end
+    return false
+end
+
+function D.extractGesture(arg, ges)
+    if type(ges) == "table" and type(ges.pos) == "table" then
+        return ges
+    end
+    if type(arg) == "table" and type(arg.pos) == "table" then
+        return arg
+    end
+    if type(ges) == "table" then
+        return ges
+    end
+    if type(arg) == "table" then
+        return arg
+    end
+    return nil
+end
+
+function D.ensureInputContainerInit(Theme, widget)
+    if type(widget._ordered_touch_zones) == "nil" then
+        if type(Theme.BaseWidget._init) == "function" then
+            Theme.BaseWidget._init(widget)
+        end
+        widget._zones = widget._zones or {}
+        widget._ordered_touch_zones = widget._ordered_touch_zones or {}
+    end
+end
+
+-- ============================================================================
+-- Reusable 1-Bit Paged Drawer Blocks (Guaranteed Zero-Empty-Row FocusLayout)
+-- ============================================================================
+
+-- Horizontal row of equal-width (or weighted) MonoButtons for pinned tabs, scope, presets, actions.
+local function buildButtonRowBlock(Theme)
+    local ButtonRowBlock = Theme.BaseWidget:extend{
+        buttons = nil,
+        weights = nil,
+        width = 600,
+        height = nil,
+        gap = 6,
+        text_scale = 1.0,
+        is_focusable = false,
+    }
+
+    function ButtonRowBlock:init()
+        D.ensureInputContainerInit(Theme, self)
+        self.buttons = type(self.buttons) == "table" and self.buttons or {}
+        self.text_scale = Theme.clampTextScale(self.text_scale)
+        self:_recomputeSize()
+        Theme.bindTapHoldGestures(self)
+    end
+
+    function ButtonRowBlock:_recomputeSize()
+        local h = self.height or math.max(36, math.floor(40 * self.text_scale + 0.5))
+        for i = 1, #self.buttons do
+            if type(self.buttons[i].getSize) == "function" then
+                h = math.max(h, self.buttons[i]:getSize().h)
+            end
+        end
+        self._size = Theme.newGeom(0, 0, math.max(120, math.floor(self.width or 600)), math.floor(h))
+        self.dimen = self._size:copy()
+    end
+
+    function ButtonRowBlock:getSize()
+        return self._size:copy()
+    end
+
+    function ButtonRowBlock:getFocusRow()
+        local row = {}
+        for i = 1, #self.buttons do
+            local btn = self.buttons[i]
+            if btn and btn.is_focusable == true and btn.enabled ~= false then
+                row[#row + 1] = btn
+            end
+        end
+        return row
+    end
+
+    function ButtonRowBlock:onTap(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        for i = 1, #self.buttons do
+            local btn = self.buttons[i]
+            if btn and Theme.rectContainsPoint(btn.dimen, g.pos) then
+                return btn:onTap(g)
+            end
+        end
+        return false
+    end
+
+    ButtonRowBlock.onTapSelect = ButtonRowBlock.onTap
+
+    function ButtonRowBlock:onHold(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        for i = 1, #self.buttons do
+            local btn = self.buttons[i]
+            if btn and Theme.rectContainsPoint(btn.dimen, g.pos) and type(btn.onHold) == "function" then
+                return btn:onHold(g)
+            end
+        end
+        return false
+    end
+
+    ButtonRowBlock.onHoldSelect = ButtonRowBlock.onHold
+
+    function ButtonRowBlock:paintTo(bb, x, y)
+        local rx = math.floor(x or 0)
+        local ry = math.floor(y or 0)
+        local sz = self:getSize()
+        self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
+
+        local n = #self.buttons
+        if n == 0 then
+            return
+        end
+        local gap = self.gap or 6
+        local avail = math.max(n * 24, sz.w - (n - 1) * gap)
+        local total_weight = 0
+        for i = 1, n do
+            local w = (type(self.weights) == "table" and tonumber(self.weights[i])) or 1
+            total_weight = total_weight + w
+        end
+
+        local cx = rx
+        for i = 1, n do
+            local btn = self.buttons[i]
+            local w = (type(self.weights) == "table" and tonumber(self.weights[i])) or 1
+            local bw = (i == n) and math.max(24, (rx + sz.w) - cx)
+                or math.max(24, math.floor(avail * w / total_weight))
+            btn.width = bw
+            btn.height = sz.h
+            if type(btn._recomputeSize) == "function" then
+                btn:_recomputeSize()
+            end
+            btn:paintTo(bb, cx, ry)
+            cx = cx + bw + gap
+        end
+    end
+
+    return ButtonRowBlock
+end
+
+-- Option selector row with scope status subtitle + optional per-item reset button.
+local function buildSettingOptionBlock(Theme, tr)
+    local SettingOptionBlock = Theme.BaseWidget:extend{
+        key = "",
+        title = "",
+        subtitle = nil,
+        value_label = "",
+        show_reset = false,
+        on_choose = nil,
+        on_reset = nil,
+        width = 600,
+        text_scale = 1.0,
+        is_focusable = false,
+    }
+
+    function SettingOptionBlock:init()
+        D.ensureInputContainerInit(Theme, self)
+        self.text_scale = Theme.clampTextScale(self.text_scale)
+        local this = self
+        local val_pt = Theme.scaleFont(14, self.text_scale)
+        local btn_h = math.max(32, math.floor(34 * self.text_scale + 0.5), Theme.lineHeight(val_pt, true) + 14)
+        self.value_button = Theme.MonoButton:new{
+            text = tostring(self.value_label or ""),
+            height = btn_h,
+            font_size = 14,
+            text_scale = self.text_scale,
+            bold = true,
+            callback = function()
+                if type(this.on_choose) == "function" then
+                    this.on_choose(this)
+                end
+            end,
+        }
+        if self.show_reset == true then
+            self.reset_button = Theme.MonoButton:new{
+                text = tr("恢复"),
+                height = btn_h,
+                font_size = 13,
+                text_scale = self.text_scale,
+                callback = function()
+                    if type(this.on_reset) == "function" then
+                        this.on_reset(this)
+                    end
+                end,
+            }
+        end
+        self:_recomputeSize()
+        Theme.bindTapHoldGestures(self)
+    end
+
+    function SettingOptionBlock:_recomputeSize()
+        local title_pt = Theme.scaleFont(15, self.text_scale)
+        local sub_pt = Theme.scaleFont(12, self.text_scale)
+        local pad_v = math.floor(8 * self.text_scale + 0.5)
+        local text_h = Theme.lineHeight(title_pt, true)
+        if type(self.subtitle) == "string" and self.subtitle ~= "" then
+            text_h = text_h + Theme.lineHeight(sub_pt, false) + 4
+        end
+        local h = math.max(self.value_button:getSize().h + 2 * pad_v, text_h + 2 * pad_v + 2)
+        self._size = Theme.newGeom(0, 0, math.max(180, math.floor(self.width or 600)), math.max(44, h))
+        self.dimen = self._size:copy()
+    end
+
+    function SettingOptionBlock:getSize()
+        return self._size:copy()
+    end
+
+    function SettingOptionBlock:getFocusRow()
+        local row = {}
+        if self.value_button and self.value_button.is_focusable then
+            row[#row + 1] = self.value_button
+        end
+        if self.reset_button and self.reset_button.is_focusable then
+            row[#row + 1] = self.reset_button
+        end
+        return row
+    end
+
+    function SettingOptionBlock:onTap(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos) then
+            return self.reset_button:onTap(g)
+        end
+        if Theme.rectContainsPoint(self.dimen, g.pos) then
+            return self.value_button:onTap(g)
+        end
+        return false
+    end
+
+    SettingOptionBlock.onTapSelect = SettingOptionBlock.onTap
+
+    function SettingOptionBlock:onHold(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos)
+            and type(self.reset_button.onHold) == "function" then
+            return self.reset_button:onHold(g)
+        end
+        if Theme.rectContainsPoint(self.dimen, g.pos)
+            and self.value_button and type(self.value_button.onHold) == "function" then
+            return self.value_button:onHold(g)
+        end
+        return false
+    end
+
+    SettingOptionBlock.onHoldSelect = SettingOptionBlock.onHold
+
+    function SettingOptionBlock:paintTo(bb, x, y)
+        local rx = math.floor(x or 0)
+        local ry = math.floor(y or 0)
+        local sz = self:getSize()
+        self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
+
+        Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.WHITE)
+        Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, Theme.BLACK)
+
+        local pad_x = math.floor(10 * self.text_scale + 0.5)
+        local gap = 6
+        local right_edge = rx + sz.w - pad_x
+
+        if self.reset_button then
+            local rsz = self.reset_button:getSize()
+            right_edge = right_edge - rsz.w
+            local by = ry + math.floor((sz.h - rsz.h) / 2)
+            self.reset_button:paintTo(bb, right_edge, by)
+            right_edge = right_edge - gap
+        end
+
+        local val_w = math.min(math.floor(sz.w * 0.42), math.max(96, self.value_button:getSize().w))
+        self.value_button.width = val_w
+        self.value_button:_recomputeSize()
+        local vsz = self.value_button:getSize()
+        right_edge = right_edge - vsz.w
+        local vy = ry + math.floor((sz.h - vsz.h) / 2)
+        self.value_button:paintTo(bb, right_edge, vy)
+
+        local text_w = math.max(1, right_edge - (rx + pad_x) - 8)
+        local title_pt = Theme.scaleFont(15, self.text_scale)
+        if type(self.subtitle) == "string" and self.subtitle ~= "" then
+            local th = Theme.lineHeight(title_pt, true)
+            local sub_pt = Theme.scaleFont(12, self.text_scale)
+            local sh = Theme.lineHeight(sub_pt, false)
+            local gap_y = 4
+            local top_y = ry + math.max(2, math.floor((sz.h - (th + sh + gap_y)) / 2))
+            Theme.paintText(bb, rx + pad_x, top_y, text_w, th, self.title, title_pt, {
+                fg = Theme.BLACK, bg = Theme.WHITE, bold = true, align = "left",
+            })
+            Theme.paintText(bb, rx + pad_x, top_y + th + gap_y, text_w, sh, self.subtitle, sub_pt, {
+                fg = Theme.BLACK, bg = Theme.WHITE, bold = false, align = "left",
+            })
+        else
+            Theme.paintText(bb, rx + pad_x, ry, text_w, sz.h, self.title, title_pt, {
+                fg = Theme.BLACK, bg = Theme.WHITE, bold = true, align = "left",
+            })
+        end
+    end
+
+    return SettingOptionBlock
+end
+
+-- Wrapper for MonoToggleRow + optional series per-item reset button.
+local function buildSettingToggleBlock(Theme, tr)
+    local SettingToggleBlock = Theme.BaseWidget:extend{
+        key = "",
+        title = "",
+        subtitle = nil,
+        value = false,
+        show_reset = false,
+        on_toggle = nil,
+        on_reset = nil,
+        width = 600,
+        text_scale = 1.0,
+        is_focusable = false,
+    }
+
+    function SettingToggleBlock:init()
+        D.ensureInputContainerInit(Theme, self)
+        self.text_scale = Theme.clampTextScale(self.text_scale)
+        local this = self
+        local reset_pt = Theme.scaleFont(13, self.text_scale)
+        local reset_tw = Theme.measureText(tr("恢复"), reset_pt, false)
+        local reset_w = self.show_reset
+            and math.max(56, math.floor(62 * self.text_scale + 0.5), math.floor((reset_tw or 0) + 24)) or 0
+        local reset_h = math.max(30, math.floor(32 * self.text_scale + 0.5), Theme.lineHeight(reset_pt, false) + 12)
+        local gap = self.show_reset and 6 or 0
+        local toggle_w = math.max(140, math.floor(self.width or 600) - reset_w - gap)
+        self.toggle = Theme.MonoToggleRow:new{
+            title = self.title,
+            subtitle = self.subtitle,
+            value = self.value == true,
+            width = toggle_w,
+            text_scale = self.text_scale,
+            callback = function(val)
+                if type(this.on_toggle) == "function" then
+                    this.on_toggle(val, this)
+                end
+            end,
+        }
+        if self.show_reset == true then
+            self.reset_button = Theme.MonoButton:new{
+                text = tr("恢复"),
+                width = reset_w,
+                height = reset_h,
+                font_size = 13,
+                text_scale = self.text_scale,
+                callback = function()
+                    if type(this.on_reset) == "function" then
+                        this.on_reset(this)
+                    end
+                end,
+            }
+        end
+        self._size = Theme.newGeom(0, 0, math.max(180, math.floor(self.width or 600)), self.toggle:getSize().h)
+        self.dimen = self._size:copy()
+        Theme.bindTapHoldGestures(self)
+    end
+
+    function SettingToggleBlock:getSize()
+        return self._size:copy()
+    end
+
+    function SettingToggleBlock:getFocusRow()
+        local row = {}
+        if self.toggle and self.toggle.is_focusable then
+            row[#row + 1] = self.toggle
+        end
+        if self.reset_button and self.reset_button.is_focusable then
+            row[#row + 1] = self.reset_button
+        end
+        return row
+    end
+
+    function SettingToggleBlock:onTap(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos) then
+            return self.reset_button:onTap(g)
+        end
+        if Theme.rectContainsPoint(self.toggle.dimen, g.pos) then
+            return self.toggle:onTap(g)
+        end
+        return false
+    end
+
+    SettingToggleBlock.onTapSelect = SettingToggleBlock.onTap
+
+    function SettingToggleBlock:onHold(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos)
+            and type(self.reset_button.onHold) == "function" then
+            return self.reset_button:onHold(g)
+        end
+        if Theme.rectContainsPoint(self.toggle.dimen, g.pos)
+            and type(self.toggle.onHold) == "function" then
+            return self.toggle:onHold(g)
+        end
+        return false
+    end
+
+    SettingToggleBlock.onHoldSelect = SettingToggleBlock.onHold
+
+    function SettingToggleBlock:paintTo(bb, x, y)
+        local rx = math.floor(x or 0)
+        local ry = math.floor(y or 0)
+        local sz = self:getSize()
+        self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
+
+        if self.reset_button then
+            local rsz = self.reset_button:getSize()
+            local gap = 6
+            local tw = math.max(120, sz.w - rsz.w - gap)
+            self.toggle.width = tw
+            self.toggle:_recomputeSize()
+            self.toggle:paintTo(bb, rx, ry)
+            local by = ry + math.floor((sz.h - rsz.h) / 2)
+            self.reset_button:paintTo(bb, rx + tw + gap, by)
+        else
+            self.toggle.width = sz.w
+            self.toggle:_recomputeSize()
+            self.toggle:paintTo(bb, rx, ry)
+        end
+    end
+
+    return SettingToggleBlock
+end
+
+-- Wrapper for MonoStepper + optional series per-item reset button.
+local function buildSettingStepperBlock(Theme, tr)
+    local SettingStepperBlock = Theme.BaseWidget:extend{
+        key = "",
+        title = "",
+        value = 0,
+        min = 0,
+        max = 100,
+        step = 1,
+        unit = "%",
+        show_reset = false,
+        on_change = nil,
+        on_reset = nil,
+        width = 600,
+        text_scale = 1.0,
+        is_focusable = false,
+    }
+
+    function SettingStepperBlock:init()
+        D.ensureInputContainerInit(Theme, self)
+        self.text_scale = Theme.clampTextScale(self.text_scale)
+        local this = self
+        local reset_w = self.show_reset and math.max(56, math.floor(62 * self.text_scale + 0.5)) or 0
+        local gap = self.show_reset and 6 or 0
+        local sw = math.max(180, math.floor(self.width or 600) - reset_w - gap)
+        self.stepper = Theme.MonoStepper:new{
+            title = self.title,
+            value = self.value,
+            min = self.min,
+            max = self.max,
+            step = self.step,
+            unit = self.unit,
+            width = sw,
+            text_scale = self.text_scale,
+            on_change = function(val)
+                if type(this.on_change) == "function" then
+                    this.on_change(val, this)
+                end
+            end,
+        }
+        if self.show_reset == true then
+            self.reset_button = Theme.MonoButton:new{
+                text = tr("恢复"),
+                width = reset_w,
+                height = math.max(30, math.floor(32 * self.text_scale + 0.5)),
+                font_size = 13,
+                text_scale = self.text_scale,
+                callback = function()
+                    if type(this.on_reset) == "function" then
+                        this.on_reset(this)
+                    end
+                end,
+            }
+        end
+        self._size = Theme.newGeom(0, 0, math.max(180, math.floor(self.width or 600)), self.stepper:getSize().h)
+        self.dimen = self._size:copy()
+        Theme.bindTapHoldGestures(self)
+    end
+
+    function SettingStepperBlock:getSize()
+        return self._size:copy()
+    end
+
+    function SettingStepperBlock:getFocusRow()
+        local row = self.stepper:getFocusRow()
+        if self.reset_button and self.reset_button.is_focusable then
+            row[#row + 1] = self.reset_button
+        end
+        return row
+    end
+
+    function SettingStepperBlock:onTap(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos) then
+            return self.reset_button:onTap(g)
+        end
+        if Theme.rectContainsPoint(self.stepper.dimen, g.pos) then
+            return self.stepper:onTap(g)
+        end
+        return false
+    end
+
+    SettingStepperBlock.onTapSelect = SettingStepperBlock.onTap
+
+    function SettingStepperBlock:onHold(arg, ges)
+        local g = D.extractGesture(arg, ges)
+        if type(g) ~= "table" or type(g.pos) ~= "table" then
+            return false
+        end
+        if self.reset_button and Theme.rectContainsPoint(self.reset_button.dimen, g.pos)
+            and type(self.reset_button.onHold) == "function" then
+            return self.reset_button:onHold(g)
+        end
+        if Theme.rectContainsPoint(self.stepper.dimen, g.pos)
+            and type(self.stepper.onHold) == "function" then
+            return self.stepper:onHold(g)
+        end
+        return false
+    end
+
+    SettingStepperBlock.onHoldSelect = SettingStepperBlock.onHold
+
+    function SettingStepperBlock:paintTo(bb, x, y)
+        local rx = math.floor(x or 0)
+        local ry = math.floor(y or 0)
+        local sz = self:getSize()
+        self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
+
+        if self.reset_button then
+            local rsz = self.reset_button:getSize()
+            local gap = 6
+            local sw = math.max(180, sz.w - rsz.w - gap)
+            self.stepper.width = sw
+            self.stepper:_recomputeSize()
+            self.stepper:paintTo(bb, rx, ry)
+            local by = ry + math.floor((sz.h - rsz.h) / 2)
+            self.reset_button:paintTo(bb, rx + sw + gap, by)
+        else
+            self.stepper.width = sz.w
+            self.stepper:_recomputeSize()
+            self.stepper:paintTo(bb, rx, ry)
+        end
+    end
+
+    return SettingStepperBlock
+end
+
+-- ============================================================================
+-- 3-Tab Zero-Scroll Auto-Paginated Settings Drawer Assembler (`MonoBottomSheet`)
+-- ============================================================================
+
+local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
+    local ButtonRowBlock = blocks.ButtonRowBlock
+    local SettingOptionBlock = blocks.SettingOptionBlock
+    local SettingToggleBlock = blocks.SettingToggleBlock
+    local SettingStepperBlock = blocks.SettingStepperBlock
+
+    local TAB_READING_MODE = type(Options.TAB_READING_MODE) == "number" and Options.TAB_READING_MODE or 0
+    local TAB_GENERAL = type(Options.TAB_GENERAL) == "number" and Options.TAB_GENERAL or 1
+    local TAB_COLOR_FILTER = type(Options.TAB_COLOR_FILTER) == "number" and Options.TAB_COLOR_FILTER or 2
+
+    local function attachToChrome(Chrome)
+        function Chrome:_clearSeriesSettingKey(key, rebuild_slots)
+            local series_id = self:_getSeriesId()
+            if series_id and self.reader_settings and type(self.reader_settings.clearSeriesKey) == "function" then
+                self.reader_settings:clearSeriesKey(series_id, key)
+            end
+            self:_notifySettingsChanged(key, rebuild_slots)
+        end
+
+        function Chrome:_resetAllSeriesOverrides()
+            local series_id = self:_getSeriesId()
+            if series_id and self.reader_settings and type(self.reader_settings.resetSeriesOverrides) == "function" then
+                self.reader_settings:resetSeriesOverrides(series_id)
+            end
+            self:_notifySettingsChanged("*", true)
+        end
+
+        function Chrome:_applyLevelsPreset(scope, preset_name)
+            local series_id = self:_getSeriesId()
+            local target_scope = (scope == "series" and type(series_id) ~= "nil") and "series" or "global"
+            local handled = false
+            if self.reader_settings and type(self.reader_settings.applyLevelsPreset) == "function" then
+                local ok, res = pcall(
+                    self.reader_settings.applyLevelsPreset,
+                    self.reader_settings,
+                    target_scope,
+                    series_id,
+                    preset_name
+                )
+                if ok and res ~= false then
+                    handled = true
+                end
+            end
+            if not handled then
+                if preset_name == "eink_contrast" then
+                    self:_applySettingValue(target_scope, "levels_enabled", true, false)
+                    self:_applySettingValue(target_scope, "levels_black_point", 12, false)
+                    self:_applySettingValue(target_scope, "levels_white_point", 88, false)
+                    self:_applySettingValue(target_scope, "levels_gamma", 46, false)
+                    return
+                else
+                    self:_applySettingValue(target_scope, "levels_enabled", false, false)
+                    self:_applySettingValue(target_scope, "levels_black_point", 0, false)
+                    self:_applySettingValue(target_scope, "levels_white_point", 100, false)
+                    self:_applySettingValue(target_scope, "levels_gamma", 50, false)
+                    return
+                end
+            end
+            self:_notifySettingsChanged("levels_preset", false)
+        end
+
+        function Chrome:_makeScopeSubtitle(key, overrides)
+            if self._active_scope ~= "series" or not self:_getSeriesId() then
+                return nil
+            end
+            if type(overrides) == "table" and overrides[key] == true then
+                return tr("本系列覆盖")
+            end
+            return tr("沿用全局")
+        end
+
+        function Chrome:_isSeriesKeyOverridden(key, overrides)
+            return self._active_scope == "series" and type(self:_getSeriesId()) ~= "nil"
+                and type(overrides) == "table" and overrides[key] == true
+        end
+
+        function Chrome:_buildOptionBlock(key, title, options, eff, overrides, inner_w, rebuild_slots)
+            local this = self
+            local current_val = eff[key]
+            local show_reset = self:_isSeriesKeyOverridden(key, overrides)
+            return SettingOptionBlock:new{
+                key = key,
+                title = title,
+                subtitle = self:_makeScopeSubtitle(key, overrides),
+                value_label = D.findOptionLabel(options, current_val),
+                show_reset = show_reset,
+                width = inner_w,
+                text_scale = self.text_scale,
+                on_choose = function()
+                    local cdlg = ModalSheet.showChoiceDialog({
+                        title = title,
+                        choices = options,
+                        selected_value = current_val,
+                        text_scale = this.text_scale,
+                        ui_manager = this.ui_manager,
+                        screen = this.screen,
+                        on_select = function(val)
+                            this.active_choice_dialog = nil
+                            this:_applySettingValue(this._active_scope, key, val, rebuild_slots)
+                        end,
+                        on_close = function()
+                            this.active_choice_dialog = nil
+                        end,
+                    })
+                    this.active_choice_dialog = cdlg
+                end,
+                on_reset = function()
+                    this:_clearSeriesSettingKey(key, rebuild_slots)
+                end,
+            }
+        end
+
+        function Chrome:_buildToggleBlock(key, title, eff, overrides, inner_w, rebuild_slots, extra_cb)
+            local this = self
+            local show_reset = self:_isSeriesKeyOverridden(key, overrides)
+            return SettingToggleBlock:new{
+                key = key,
+                title = title,
+                subtitle = self:_makeScopeSubtitle(key, overrides),
+                value = eff[key] == true,
+                show_reset = show_reset,
+                width = inner_w,
+                text_scale = self.text_scale,
+                on_toggle = function(val)
+                    this:_applySettingValue(this._active_scope, key, val, rebuild_slots)
+                    if type(extra_cb) == "function" then
+                        extra_cb(val)
+                    end
+                end,
+                on_reset = function()
+                    this:_clearSeriesSettingKey(key, rebuild_slots)
+                end,
+            }
+        end
+
+        function Chrome:_buildStepperBlock(key, title, min_v, max_v, step_v, eff, overrides, inner_w)
+            local this = self
+            local show_reset = self:_isSeriesKeyOverridden(key, overrides)
+            return SettingStepperBlock:new{
+                key = key,
+                title = title,
+                value = tonumber(eff[key]) or min_v,
+                min = min_v,
+                max = max_v,
+                step = step_v,
+                unit = "%",
+                show_reset = show_reset,
+                width = inner_w,
+                text_scale = self.text_scale,
+                on_change = function(val)
+                    this:_applySettingValue(this._active_scope, key, val, false)
+                end,
+                on_reset = function()
+                    this:_clearSeriesSettingKey(key, false)
+                end,
+            }
+        end
+
+        function Chrome:_buildPinnedDrawerBlocks(inner_w, overrides)
+            local this = self
+            local tab = self._active_settings_tab
+            local has_series = type(self:_getSeriesId()) ~= "nil"
+            if not has_series then
+                self._active_scope = "global"
+            end
+
+            local tab_bar = ButtonRowBlock:new{
+                id = "settings_tabs",
+                width = inner_w,
+                text_scale = self.text_scale,
+                buttons = {
+                    Theme.MonoButton:new{
+                        id = "tab_reading_mode",
+                        text = tr("阅读模式"),
+                        selected = (tab == TAB_READING_MODE),
+                        font_size = 14,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:selectSettingsTab(TAB_READING_MODE)
+                        end,
+                    },
+                    Theme.MonoButton:new{
+                        id = "tab_general",
+                        text = tr("常规"),
+                        selected = (tab == TAB_GENERAL),
+                        font_size = 14,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:selectSettingsTab(TAB_GENERAL)
+                        end,
+                    },
+                    Theme.MonoButton:new{
+                        id = "tab_color_filter",
+                        text = tr("色彩滤镜"),
+                        selected = (tab == TAB_COLOR_FILTER),
+                        font_size = 14,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:selectSettingsTab(TAB_COLOR_FILTER)
+                        end,
+                    },
+                },
+            }
+
+            local scope_bar = ButtonRowBlock:new{
+                id = "settings_scope",
+                width = inner_w,
+                text_scale = self.text_scale,
+                weights = { 1, 1, 1.3 },
+                buttons = {
+                    Theme.MonoButton:new{
+                        id = "scope_series",
+                        text = tr("当前系列"),
+                        selected = (self._active_scope == "series" and has_series),
+                        enabled = has_series,
+                        font_size = 13,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:setSettingsScope("series")
+                        end,
+                    },
+                    Theme.MonoButton:new{
+                        id = "scope_global",
+                        text = tr("全局默认"),
+                        selected = (self._active_scope == "global" or not has_series),
+                        font_size = 13,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:setSettingsScope("global")
+                        end,
+                    },
+                    Theme.MonoButton:new{
+                        id = "reset_series_overrides",
+                        text = tr("重置本系列覆盖"),
+                        enabled = has_series and D.hasAnySeriesOverride(overrides),
+                        font_size = 13,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:_resetAllSeriesOverrides()
+                        end,
+                    },
+                },
+            }
+
+            return { tab_bar, scope_bar }
+        end
+
+        function Chrome:buildSettingsTabBlocks(tab_idx, inner_w)
+            local eff, overrides = self:_getEffectiveSettings()
+            local w = inner_w or math.max(240, self:_getScreenMetrics().w - 28)
+            local this = self
+
+            if tab_idx == TAB_READING_MODE then
+                return {
+                    self:_buildOptionBlock("reading_mode", tr("阅读模式"), Options.READING_MODE_OPTIONS, eff, overrides, w, true),
+                    self:_buildOptionBlock(
+                        "screen_rotation", tr("屏幕旋转"), Options.SCREEN_ROTATION_OPTIONS, eff, overrides, w, true
+                    ),
+                    self:_buildOptionBlock("scale_type", tr("缩放类型"), Options.SCALE_TYPE_OPTIONS, eff, overrides, w, false),
+                    self:_buildOptionBlock(
+                        "zoom_start_position", tr("缩放起始位置"), Options.ZOOM_START_OPTIONS, eff, overrides, w, false
+                    ),
+                    self:_buildToggleBlock("landscape_zoom_wide", tr("横屏自动缩放宽图"), eff, overrides, w, false),
+                    self:_buildToggleBlock("tap_pan_wide_first", tr("点击翻页优先平移宽图"), eff, overrides, w, false),
+                    self:_buildToggleBlock("auto_crop", tr("自动裁切白边"), eff, overrides, w, false),
+                    self:_buildToggleBlock("split_wide_pages", tr("宽幅双页自动拆分"), eff, overrides, w, true),
+                    self:_buildToggleBlock("reverse_split_order", tr("反转拆分顺序"), eff, overrides, w, true),
+                    self:_buildToggleBlock("rotate_wide_pages", tr("旋转宽幅双页适配屏幕"), eff, overrides, w, false),
+                    self:_buildToggleBlock("rotate_wide_reverse", tr("反向旋转 180°"), eff, overrides, w, false),
+                    self:_buildOptionBlock("dual_page_mode", tr("单页并排合并双页"), Options.DUAL_PAGE_OPTIONS, eff, overrides, w, true),
+                    self:_buildToggleBlock("cover_first", tr("双页首页单放（Cover First）"), eff, overrides, w, true),
+                    self:_buildOptionBlock(
+                        "tap_zone_scheme", tr("点击区域方案"), Options.TAP_ZONE_SCHEME_OPTIONS, eff, overrides, w, false
+                    ),
+                    self:_buildOptionBlock(
+                        "tap_zone_invert", tr("点击区翻转"), Options.TAP_ZONE_INVERT_OPTIONS, eff, overrides, w, false
+                    ),
+                }
+            elseif tab_idx == TAB_GENERAL then
+                local fl_row = ButtonRowBlock:new{
+                    key = "native_frontlight",
+                    width = w,
+                    text_scale = self.text_scale,
+                    buttons = {
+                        Theme.MonoButton:new{
+                            id = "open_frontlight_dialog",
+                            text = tr("打开设备原生前光/色温面板"),
+                            font_size = 15,
+                            bold = true,
+                            text_scale = self.text_scale,
+                            callback = function()
+                                this:triggerFrontlightDialog()
+                            end,
+                        },
+                    },
+                }
+                return {
+                    self:_buildToggleBlock("show_page_number", tr("显示底部页码"), eff, overrides, w, false),
+                    self:_buildToggleBlock("always_show_chapter_transition", tr("始终显示切卷过渡页"), eff, overrides, w, false),
+                    self:_buildToggleBlock("show_tap_zone_guide", tr("显示点击区引导"), eff, overrides, w, false, function(val)
+                        if val then
+                            this:showTapZoneGuide()
+                        end
+                    end),
+                    self:_buildToggleBlock("invert_hw_keys", tr("反转实体翻页键"), eff, overrides, w, false),
+                    self:_buildOptionBlock(
+                        "full_refresh_policy",
+                        tr("全刷消残影策略"),
+                        Options.FULL_REFRESH_POLICY_OPTIONS,
+                        eff,
+                        overrides,
+                        w,
+                        false
+                    ),
+                    self:_buildOptionBlock(
+                        "swipe_animation",
+                        tr("分段刷新"),
+                        Options.SWIPE_ANIMATION_OPTIONS,
+                        eff,
+                        overrides,
+                        w,
+                        false
+                    ),
+                    fl_row,
+                }
+            end
+
+            -- Tab 2: 色彩滤镜
+            local presets_row = ButtonRowBlock:new{
+                key = "levels_presets",
+                width = w,
+                text_scale = self.text_scale,
+                weights = { 1, 1.5 },
+                buttons = {
+                    Theme.MonoButton:new{
+                        id = "preset_original_off",
+                        text = tr("原图关闭"),
+                        selected = (eff.levels_enabled ~= true),
+                        font_size = 13,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:_applyLevelsPreset(this._active_scope, "off")
+                        end,
+                    },
+                    Theme.MonoButton:new{
+                        id = "preset_eink_contrast",
+                        text = tr("墨水屏净底强对比 12/88/46"),
+                        selected = (eff.levels_enabled == true and eff.levels_black_point == 12
+                            and eff.levels_white_point == 88 and eff.levels_gamma == 46),
+                        font_size = 13,
+                        text_scale = self.text_scale,
+                        callback = function()
+                            this:_applyLevelsPreset(this._active_scope, "eink_contrast")
+                        end,
+                    },
+                },
+            }
+
+            local color_blocks = {
+                presets_row,
+                self:_buildToggleBlock("levels_enabled", tr("净底强对比（色阶）"), eff, overrides, w, false),
+                self:_buildStepperBlock("levels_black_point", tr("输入黑场"), 0, 95, 1, eff, overrides, w),
+                self:_buildStepperBlock("levels_white_point", tr("输入白场"), 5, 100, 1, eff, overrides, w),
+                self:_buildStepperBlock("levels_gamma", tr("伽马中点"), 5, 95, 1, eff, overrides, w),
+                self:_buildToggleBlock("invert_colors", tr("反色模式"), eff, overrides, w, false),
+            }
+
+            -- Grayscale toggle ONLY shown on color e-ink screens (Device:hasColorScreen() == true).
+            if D.hasColorScreen(Theme, self.device) then
+                color_blocks[#color_blocks + 1] = self:_buildToggleBlock(
+                    "grayscale_mode",
+                    tr("灰度模式"),
+                    eff,
+                    overrides,
+                    w,
+                    false
+                )
+            end
+
+            return color_blocks
+        end
+
+        function Chrome:_refreshSettingsSheet(reset_page)
+            local sheet = self.active_settings_sheet
+            if not sheet then
+                return
+            end
+            local overrides = select(2, self:_getEffectiveSettings())
+            local inner_w = math.max(200, sheet.width - 2 * sheet._pad_x)
+            local pinned = self:_buildPinnedDrawerBlocks(inner_w, overrides)
+            local blocks_list = self:buildSettingsTabBlocks(self._active_settings_tab, inner_w)
+            sheet:setPinnedBlocks(pinned)
+            sheet:setBlocks(blocks_list, reset_page)
+        end
+
+        function Chrome:selectSettingsTab(tab_idx)
+            if tab_idx == "reading_mode" then
+                tab_idx = TAB_READING_MODE
+            elseif tab_idx == "general" then
+                tab_idx = TAB_GENERAL
+            elseif tab_idx == "color_filter" then
+                tab_idx = TAB_COLOR_FILTER
+            end
+            if tab_idx ~= TAB_READING_MODE and tab_idx ~= TAB_GENERAL
+                and tab_idx ~= TAB_COLOR_FILTER then
+                tab_idx = TAB_READING_MODE
+            end
+            self._active_settings_tab = tab_idx
+            self:_refreshSettingsSheet(true)
+            return self._active_settings_tab
+        end
+
+        function Chrome:setSettingsScope(scope)
+            if scope == "series" and type(self:_getSeriesId()) ~= "nil" then
+                self._active_scope = "series"
+            else
+                self._active_scope = "global"
+            end
+            self:_refreshSettingsSheet(false)
+            return self._active_scope
+        end
+
+        function Chrome:getSettingsScope()
+            return self._active_scope
+        end
+
+        function Chrome:getActiveSettingsTab()
+            return self._active_settings_tab
+        end
+
+        function Chrome:openSettingsDrawer(opts)
+            local options = type(opts) == "table" and opts or {}
+            if type(options.tab) ~= "nil" then
+                if options.tab == "reading_mode" then
+                    self._active_settings_tab = TAB_READING_MODE
+                elseif options.tab == "general" then
+                    self._active_settings_tab = TAB_GENERAL
+                elseif options.tab == "color_filter" then
+                    self._active_settings_tab = TAB_COLOR_FILTER
+                else
+                    self._active_settings_tab = options.tab
+                end
+            end
+            if options.scope == "global" or options.scope == "series" then
+                self._active_scope = (options.scope == "series" and type(self:_getSeriesId()) ~= "nil")
+                    and "series" or "global"
+            elseif type(self:_getSeriesId()) == "nil" then
+                self._active_scope = "global"
+            end
+
+            local metrics = self:_getScreenMetrics()
+            local pad_x = math.floor(14 * self.text_scale + 0.5)
+            local sheet_w = math.floor(tonumber(options.width) or metrics.w)
+            local inner_w = math.max(200, sheet_w - 2 * pad_x)
+            local overrides = select(2, self:_getEffectiveSettings())
+
+            local pinned = self:_buildPinnedDrawerBlocks(inner_w, overrides)
+            local blocks_list = self:buildSettingsTabBlocks(self._active_settings_tab, inner_w)
+            local this = self
+
+            local sheet = ModalSheet.MonoBottomSheet:new{
+                title = tr("阅读设置"),
+                pinned_blocks = pinned,
+                blocks = blocks_list,
+                width = sheet_w,
+                max_height = options.max_height or math.floor(metrics.h * 0.72),
+                text_scale = self.text_scale,
+                ui_manager = options.ui_manager or self.ui_manager,
+                screen = options.screen or self.screen,
+                on_close = function()
+                    this.active_settings_sheet = nil
+                    if type(options.on_close) == "function" then
+                        options.on_close()
+                    end
+                end,
+            }
+            self.active_settings_sheet = sheet
+
+            local ui = D.getUIManager(Theme, options.ui_manager or self.ui_manager)
+            if options.auto_show ~= false and type(ui) == "table" and type(ui.show) == "function" then
+                sheet._shown_on_ui = ui
+                ui:show(sheet)
+            end
+            return sheet
+        end
+    end
+
+    return attachToChrome
+end
+
+function DrawerBlocks.build(deps)
+    local cfg = type(deps) == "table" and deps or {}
+    local Theme = cfg.Theme or require("ui.theme")
+    local ModalSheet = cfg.ModalSheet or require("ui.modal_sheet")
+    local Options = cfg.options or cfg.ReaderChrome or {}
+    local tr = cfg.gettext
+    if type(tr) ~= "function" then
+        local gettext_mod = type(Theme.safeRequire) == "function" and Theme.safeRequire("gettext") or nil
+        tr = type(gettext_mod) == "function" and gettext_mod or function(s)
+            return s
+        end
+    end
+
+    local blocks = {
+        ButtonRowBlock = buildButtonRowBlock(Theme),
+        SettingOptionBlock = buildSettingOptionBlock(Theme, tr),
+        SettingToggleBlock = buildSettingToggleBlock(Theme, tr),
+        SettingStepperBlock = buildSettingStepperBlock(Theme, tr),
+    }
+
+    blocks.attachToChrome = buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
+    return blocks
+end
+
+return DrawerBlocks
