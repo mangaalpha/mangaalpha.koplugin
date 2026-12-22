@@ -16,6 +16,8 @@ Dual-mode 1-bit e-ink modals (UD-01, UD-05, UD-06):
   PgFwd/PgBack page-turn bindings.
 --]]--
 
+-- INVARIANT(§1.6)
+
 local Theme = require("ui.theme")
 
 local gettext_mod = Theme.safeRequire("gettext")
@@ -532,7 +534,7 @@ function MonoDialog:onTap(ges, maybe_ges)
     return true
 end
 
--- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+-- KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
 function MonoDialog:onTapSelect(arg, ges)
     return self:onTap(Theme.extractGesture(arg, ges))
 end
@@ -1842,7 +1844,7 @@ function MonoBottomSheet:onTap(ges, maybe_ges)
     return true
 end
 
--- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+-- KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
 function MonoBottomSheet:onTapSelect(arg, ges)
     return self:onTap(Theme.extractGesture(arg, ges))
 end

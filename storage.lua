@@ -2,6 +2,8 @@
 -- Hidden 3-zone storage root, true atomic persistence, 3-subtree config tree,
 -- bounded 32 MiB disk cover LRU cache, and persistent offline progress outbox.
 
+-- INVARIANT(§1.4)
+
 local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
 local ok_std_lfs, std_lfs = pcall(require, "lfs")
 local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
@@ -243,7 +245,7 @@ local function clearDirectoryContents(dir, skip_files)
     return true, nil, removed_files, removed_dirs, freed_bytes
 end
 
--- INVARIANT(§1.4): Hidden 3-zone storage root under DataStorage:getDataDir()/mangaalpha
+-- Hidden 3-zone storage root under DataStorage:getDataDir()/mangaalpha
 -- (or external SD card sd_override slot). Never route cover cache into /tmp RAM disk.
 function Storage.getDataRoot(opts)
     if opts and type(opts.sd_override) == "string" and opts.sd_override ~= "" then
@@ -281,7 +283,7 @@ function Storage.getSettingsDir(opts)
     error("Storage.getSettingsDir: settings_dir unavailable (DataStorage not loaded)")
 end
 
--- INVARIANT(§1.4): Fixed 3-zone layout separating volatile cache from downloads and state.
+-- Fixed 3-zone layout separating volatile cache from downloads and state.
 function Storage.getZones(opts)
     local root = Storage.getDataRoot(opts)
     local cache = root .. "/cache"
@@ -411,7 +413,7 @@ function Storage.findActiveScreensaverCover(opts)
     return best_path
 end
 
--- INVARIANT(§1.4): Validate image magic bytes and write screensaver cover atomically into cache/
+-- Validate image magic bytes and write screensaver cover atomically into cache/
 -- before removing stale extension variants so a failed write never destroys the active cover.
 function Storage.saveScreensaverCover(bytes, opts)
     local ext = Storage.detectImageExtension(bytes)
@@ -460,7 +462,7 @@ function Storage.saveScreensaverCoverFromFile(src_path, opts)
     return Storage.saveScreensaverCover(bytes, opts)
 end
 
--- INVARIANT(§1.4): Persist host screensaver backup atomically in state/ and refuse overwriting
+-- Persist host screensaver backup atomically in state/ and refuse overwriting
 -- an existing backup unless opts.force == true (prevents consecutive suspends from clobbering host settings).
 function Storage.saveScreensaverBackup(backup_tbl, opts)
     if type(backup_tbl) ~= "table" then
@@ -518,7 +520,7 @@ function Storage.getCoverCachePath(kind, id, opts)
     return Storage.getZones(opts).covers .. "/" .. prefix .. "_" .. key .. ext
 end
 
--- INVARIANT(§1.4): True atomic file write (.tmp -> fsyncOpenedFile -> close -> rename -> fsyncDirectory).
+-- True atomic file write (.tmp -> fsyncOpenedFile -> close -> rename -> fsyncDirectory).
 -- Cleans up .tmp on every failure path; tolerates missing ffi/util and FUSE/FAT32 directory fsync quirks.
 function Storage.atomicWriteFile(path, content, opts)
     if type(path) ~= "string" or path == "" then
@@ -713,7 +715,7 @@ function Storage.serializeLuaTable(tbl)
     return "return " .. serialized .. "\n", nil
 end
 
--- INVARIANT(§1.4): Atomic Lua table persistence without non-atomic LuaSettings:flush().
+-- Atomic Lua table persistence without non-atomic LuaSettings:flush().
 function Storage.atomicWriteLuaTable(path, tbl, opts)
     local content, ser_err = Storage.serializeLuaTable(tbl)
     if not content then
@@ -950,7 +952,7 @@ function Storage.pruneCoverCache(opts)
     return result
 end
 
--- INVARIANT(§1.4): Clear volatile cache/ ONLY (covers/ and epub_temp/ including .sdr sidecars),
+-- Clear volatile cache/ ONLY (covers/ and epub_temp/ including .sdr sidecars),
 -- preserving active screensaver_cover.{jpg,png,webp} and NEVER touching downloads/ or state/.
 function Storage.clearTempCache(opts)
     local zones = Storage.getZones(opts)

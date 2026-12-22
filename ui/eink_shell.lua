@@ -20,6 +20,8 @@ the Free Software Foundation, either version 3 of the License, or
   zero-empty-row FocusManager layout, and NickelMenu/KUAL exit routing.
 --]]--
 
+-- INVARIANT(§1.1, §1.3, §1.4, §1.6)
+
 local H = {}
 
 function H.safeRequire(mod_name)
@@ -104,7 +106,7 @@ function H.trim(str)
 end
 
 function H.safeFreeBlitbuffer(bb)
-    -- INVARIANT(§1.1): Explicit Blitbuffer release on every normal and error path.
+    -- Explicit Blitbuffer release on every normal and error path.
     if type(bb) == "table" or type(bb) == "userdata" then
         local ok_fn, free_fn = pcall(function()
             return bb.free
@@ -969,7 +971,7 @@ function StatusBarWidget:paintTo(bb, x, y)
     end
 end
 
--- INVARIANT(§1.6): Custom :new MUST invoke InputContainer/FocusManager:_init()
+-- Custom :new MUST invoke InputContainer/FocusManager:_init()
 -- so _ordered_touch_zones and ges_events are initialized before any blank-area tap.
 function EinkShell:new(o)
     o = o or {}
@@ -1072,7 +1074,7 @@ function EinkShell:_isNetworkConnected()
     if isLoopbackServerUrl(self.auth and self.auth.server_url) then
         return true
     end
-    -- INVARIANT(§1.3): Passive connectivity check ONLY on shell open; NEVER trigger runWhenOnline.
+    -- Passive connectivity check ONLY on shell open; NEVER trigger runWhenOnline.
     local net_mgr = self:_getNetworkMgr()
     if type(net_mgr) == "table" and type(net_mgr.isConnected) == "function" then
         local ok, connected = pcall(net_mgr.isConnected, net_mgr)
@@ -1263,7 +1265,7 @@ function EinkShell:_bindKeyEvents()
     local pg_back = (Input and Input.group and Input.group.PgBack) or { "RPgBack", "LPgBack", "PgBack" }
     local back_key = (Input and Input.group and Input.group.Back) or { "Back" }
 
-    -- INVARIANT(§1.6): Device:hasKeys() MUST be called with colon + parentheses.
+    -- Device:hasKeys() MUST be called with colon + parentheses.
     local dev = self:_getDevice()
     local has_keys = type(dev) == "table" and type(dev.hasKeys) == "function" and dev:hasKeys() == true
     if has_keys or self.force_key_events ~= false then
@@ -1377,7 +1379,7 @@ end
 function EinkShell:_formatStatusRight()
     local wifi_part = self:_isNetworkConnected() and "Wi-Fi" or _("未联网")
     local dev = self:_getDevice()
-    -- INVARIANT(§1.6): Device:hasBattery() MUST be called with colon/self + parentheses.
+    -- Device:hasBattery() MUST be called with colon/self + parentheses.
     local has_battery = false
     if type(dev) == "table" and type(dev.hasBattery) == "function" then
         local ok_hb, hb = pcall(dev.hasBattery, dev)
@@ -1422,7 +1424,7 @@ function EinkShell:_unscheduleStatusBarClock()
     self._status_clock_scheduled = false
 end
 
--- INVARIANT(§1.6): Use UIManager:scheduleIn/unschedule aligned to next minute (NEVER UIManager:debounce).
+-- Use UIManager:scheduleIn/unschedule aligned to next minute (NEVER UIManager:debounce).
 function EinkShell:_scheduleStatusBarClock()
     self:_unscheduleStatusBarClock()
     if self._closed or self._exited or self._suspended or self.mode ~= "shelf" then
@@ -2393,7 +2395,7 @@ end
 -- ============================================================================
 
 function EinkShell:_freeAllCovers()
-    -- INVARIANT(§1.1): Explicitly free all Blitbuffers on navigation, tab switch, and close.
+    -- Explicitly free all Blitbuffers on navigation, tab switch, and close.
     if self.grid and type(self.grid.freeCovers) == "function" then
         pcall(self.grid.freeCovers, self.grid)
     end
@@ -2609,7 +2611,7 @@ function EinkShell:reconnectAndRefresh(cb)
         end
     end
 
-    -- INVARIANT(§1.3): Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
+    -- Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
     if self._http_worker and type(self._http_worker.runWhenConnected) == "function" then
         self._http_worker.runWhenConnected(onConnected, { _network_mgr = self.network_mgr })
     else
@@ -2949,7 +2951,7 @@ function EinkShell:_fetchCoverToCache(item, cache_path, gen, attempt)
         return nil
     end
 
-    -- INVARIANT(§1.4): Ensure hidden cache/covers/ zone exists before streaming sink write.
+    -- Ensure hidden cache/covers/ zone exists before streaming sink write.
     if self._storage and type(self._storage.ensureZones) == "function" then
         pcall(self._storage.ensureZones, self.storage_opts)
     end
@@ -3014,7 +3016,7 @@ function EinkShell:_fetchCoverToCache(item, cache_path, gen, attempt)
             return
         end
 
-        -- INVARIANT(§1.4): Enforce 32 MiB bounded LRU disk cover cache ceiling.
+        -- Enforce 32 MiB bounded LRU disk cover cache ceiling.
         if self._storage and type(self._storage.pruneCoverCache) == "function" then
             pcall(self._storage.pruneCoverCache, self.storage_opts)
         end
@@ -3043,7 +3045,7 @@ function EinkShell:_scheduleCoversForItems(items, gen, disk_only)
         end
         local item = items[i]
         if item.thumbnail_kind and item.thumbnail_id then
-            -- INVARIANT(§1.4): Cover disk cache MUST live under Storage hidden cache/covers/, NEVER /tmp.
+            -- Cover disk cache MUST live under Storage hidden cache/covers/, NEVER /tmp.
             local ok_path, cache_path = pcall(
                 self._storage.getCoverCachePath,
                 item.thumbnail_kind,
@@ -3645,7 +3647,7 @@ end
 -- Exit Routing & Widget Teardown
 -- ============================================================================
 
--- INVARIANT(§1.1): Release all cover Blitbuffers and close shell when KOReader ReaderUI opens (e.g. EPUB handoff).
+-- Release all cover Blitbuffers and close shell when KOReader ReaderUI opens (e.g. EPUB handoff).
 function EinkShell:onShowingReader()
     if self._closed then
         return true

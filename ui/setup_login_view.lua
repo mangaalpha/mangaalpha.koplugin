@@ -14,6 +14,8 @@ First-run onboarding, server switcher, and 3-way zero-friction pairing view:
 Pure 1-bit monochrome, 0dp corners, zero animation, FocusManager D-pad ready (UD-01, UD-05).
 --]]--
 
+-- INVARIANT(§1.3, §1.4, §1.5, §1.6)
+
 local H = {}
 
 function H.safeRequire(mod_name)
@@ -381,7 +383,7 @@ local SetupLoginView = BaseWidget:extend{
     covers_fullscreen = true,
 }
 
--- INVARIANT(§1.6): Custom :new MUST invoke InputContainer/FocusManager:_init()
+-- Custom :new MUST invoke InputContainer/FocusManager:_init()
 -- so _ordered_touch_zones and ges_events are initialized before any blank-area tap.
 function SetupLoginView:new(o)
     o = o or {}
@@ -518,7 +520,7 @@ function SetupLoginView:_isDirectLaunch()
 end
 
 function SetupLoginView:_bindKeyEvents()
-    -- INVARIANT(§1.6): Device:hasKeys() MUST be called with colon + parentheses.
+    -- Device:hasKeys() MUST be called with colon + parentheses.
     local dev = self:_getDevice()
     local has_keys = type(dev) == "table" and type(dev.hasKeys) == "function" and dev:hasKeys() == true
     if not has_keys and self.force_key_events ~= true then
@@ -545,7 +547,7 @@ function SetupLoginView:_setStatus(msg)
 end
 
 function SetupLoginView:_logSafe(level, message)
-    -- INVARIANT(§1.5): Never log raw passwords, API keys, or private hostnames.
+    -- Never log raw passwords, API keys, or private hostnames.
     if self._diag and type(self._diag.record) == "function" then
         pcall(self._diag.record, self._diag, level, "setup_login", message)
     end
@@ -970,7 +972,7 @@ function SetupLoginView:submitPasswordLogin(server_url, username, password, inse
                 api_key = data.api_key,
                 insecure_tls = use_insecure,
             }
-            -- INVARIANT(§1.4): Persist minted API key atomically via Storage.saveAuth.
+            -- Persist minted API key atomically via Storage.saveAuth.
             if self._storage and type(self._storage.saveAuth) == "function" then
                 local saved, save_err = self._storage.saveAuth(auth, self.storage_opts)
                 if not saved then
@@ -998,7 +1000,7 @@ function SetupLoginView:submitPasswordLogin(server_url, username, password, inse
         end)
     end
 
-    -- INVARIANT(§1.3): Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
+    -- Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
     if self._http_worker and type(self._http_worker.runWhenConnected) == "function" then
         self._http_worker.runWhenConnected(runLogin, { _network_mgr = self.network_mgr })
     else
@@ -1101,7 +1103,7 @@ function SetupLoginView:submitApiKeyLogin(server_url, api_key, insecure_tls, cb)
                 api_key = clean_key,
                 insecure_tls = use_insecure,
             }
-            -- INVARIANT(§1.4): Persist verified API key atomically via Storage.saveAuth.
+            -- Persist verified API key atomically via Storage.saveAuth.
             if self._storage and type(self._storage.saveAuth) == "function" then
                 local saved, save_err = self._storage.saveAuth(auth, self.storage_opts)
                 if not saved then
@@ -1130,7 +1132,7 @@ function SetupLoginView:submitApiKeyLogin(server_url, api_key, insecure_tls, cb)
         end)
     end
 
-    -- INVARIANT(§1.3): Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
+    -- Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
     if self._http_worker and type(self._http_worker.runWhenConnected) == "function" then
         self._http_worker.runWhenConnected(runCheck, { _network_mgr = self.network_mgr })
     else

@@ -24,6 +24,8 @@ the Free Software Foundation, either version 3 of the License, or
   2 pinned rows (3-Tab bar + scope bar) and color-screen-only grayscale toggle.
 --]]--
 
+-- INVARIANT(§1.5, §1.6)
+
 local Theme = require("ui.theme")
 local ModalSheet = require("ui.modal_sheet")
 
@@ -128,7 +130,7 @@ function H.getDevice(explicit_device)
     return Theme.safeRequire("device")
 end
 
--- INVARIANT(§1.6): Device:hasColorScreen() MUST be called with colon + parentheses.
+-- Device:hasColorScreen() MUST be called with colon + parentheses.
 function H.hasColorScreen(device)
     local dev = H.getDevice(device)
     local fn = Theme.getMethod(dev, "hasColorScreen")
@@ -1557,7 +1559,7 @@ function Chrome:hideVolumeTransitionOverlay()
     self.active_transition_dialog = nil
 end
 
--- INVARIANT(§1.5): Never retain plaintext archive password in dialog or chrome state after submit.
+-- Never retain plaintext archive password in dialog or chrome state after submit.
 function Chrome:showUnlockArchiveDialog(opts)
     local options = type(opts) == "table" and opts or {}
     local this = self
@@ -1608,7 +1610,7 @@ end
 -- 5-Second Pure Monochrome Wireframe Tap-Zone Guide (scheduleIn/unschedule)
 -- ============================================================================
 
--- INVARIANT(§1.6): Auto-dismiss uses scheduleIn/unschedule — NEVER UIManager:debounce.
+-- Auto-dismiss uses scheduleIn/unschedule — NEVER UIManager:debounce.
 function Chrome:showTapZoneGuide(opts)
     local options = type(opts) == "table" and opts or {}
     local duration = tonumber(options.duration_sec) or ReaderChrome.TAP_GUIDE_DURATION_SEC

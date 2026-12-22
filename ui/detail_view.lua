@@ -18,6 +18,8 @@ the Free Software Foundation, either version 3 of the License, or
 - Bottom EinkPagerBar with prev/next/jump controls and zero-empty-row FocusManager layout.
 --]]--
 
+-- INVARIANT(§1.1, §1.4)
+
 local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
 local ok_std_lfs, std_lfs = pcall(require, "lfs")
 local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
@@ -1232,7 +1234,7 @@ function DetailView:_cancelInFlightTasks(opts)
     return cancelled
 end
 
--- INVARIANT(§1.1): Explicitly free every cover Blitbuffer on page turn, version switch, or close.
+-- Explicitly free every cover Blitbuffer on page turn, version switch, or close.
 function DetailView:_freeAllCovers()
     local grid_had_free = self.grid and type(self.grid.freeCovers) == "function"
     if grid_had_free then
@@ -1393,7 +1395,7 @@ function DetailView:_fetchBookCover(book, cache_path, gen, attempt)
     end
 end
 
--- INVARIANT(§1.4): Cold covers stream into hidden cache/covers/ and trigger bounded LRU prune.
+-- Cold covers stream into hidden cache/covers/ and trigger bounded LRU prune.
 function DetailView:_loadCoversForCurrentBooks(gen)
     if self._closed or gen ~= self._req_gen then
         return
@@ -2216,7 +2218,7 @@ function DetailView:onClose()
     return true
 end
 
--- INVARIANT(§1.1): Release all cover Blitbuffers and close DetailView when ReaderUI opens.
+-- Release all cover Blitbuffers and close DetailView when ReaderUI opens.
 function DetailView:onShowingReader()
     if self._active_dialog and self.ui_manager and type(self.ui_manager.close) == "function" then
         pcall(self.ui_manager.close, self.ui_manager, self._active_dialog)

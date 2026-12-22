@@ -12,6 +12,8 @@ cards), dashed cold-cover placeholder box, coalesced dirty-rect refresh schedule
 (AT-06), and e-ink pager bar (UD-01, UD-05).
 --]]--
 
+-- INVARIANT(§1.1, §1.6)
+
 local Theme = require("ui.theme")
 
 local gettext_mod = Theme.safeRequire("gettext")
@@ -276,7 +278,7 @@ Widgets.DashedPlaceholderBox = DashedPlaceholderBox
 local CoverRefreshCoalescer = {}
 CoverRefreshCoalescer.__index = CoverRefreshCoalescer
 
--- INVARIANT(§1.6): schedules exclusively via UIManager:scheduleIn/unschedule,
+-- schedules exclusively via UIManager:scheduleIn/unschedule,
 -- never using the buggy unit-mismatched helper in KOReader UIManager.
 function CoverRefreshCoalescer.new(opts_or_self, maybe_opts)
     local opts = opts_or_self
@@ -462,7 +464,7 @@ function GridCard:onTap(_ges)
     return true
 end
 
--- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+-- KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
 function GridCard:onTapSelect(arg, ges)
     return self:onTap(Theme.extractGesture(arg, ges))
 end
@@ -619,7 +621,7 @@ function StaticGrid:init()
     Theme.bindTapHoldGestures(self)
 end
 
--- INVARIANT(§1.1): explicitly free every owned cover Blitbuffer once and cancel pending refresh timers.
+-- explicitly free every owned cover Blitbuffer once and cancel pending refresh timers.
 function StaticGrid:freeCovers()
     if self.coalescer then
         self.coalescer:cancel()
@@ -714,7 +716,7 @@ function StaticGrid:setItems(items, layout)
     self.dimen = Theme.newGeom(self._origin_x, self._origin_y, self._size.w, self._size.h)
 end
 
--- INVARIANT(§1.1): replace old Blitbuffer with explicit :free(); immediately :free() stale/off-page covers.
+-- replace old Blitbuffer with explicit :free(); immediately :free() stale/off-page covers.
 function StaticGrid:setCoverBlitbuffer(item_key, bb)
     local key = tostring(item_key)
     local card = self._card_by_key[key]
@@ -800,7 +802,7 @@ function StaticGrid:onTap(ges, maybe_ges)
     return false
 end
 
--- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+-- KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
 function StaticGrid:onTapSelect(arg, ges)
     return self:onTap(Theme.extractGesture(arg, ges))
 end
@@ -974,7 +976,7 @@ function EinkPagerBar:onTap(ges, maybe_ges)
     return false
 end
 
--- INVARIANT(§1.6): KOReader onTapSelect receives (_arg, ges) two-arg signature.
+-- KOReader onTapSelect receives (_arg, ges) two-arg signature.
 function EinkPagerBar:onTapSelect(arg, ges)
     return self:onTap(Theme.extractGesture(arg, ges))
 end

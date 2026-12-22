@@ -7,6 +7,8 @@
 --   * NEVER override package.preload for http_worker, api_client, ffi, ffi/posix_h, or KOReader modules.
 --   * In MA_HARNESS_SELFTEST=1 mode, NEVER load business plugin modules.
 
+-- INVARIANT(§1.1, §1.3)
+
 local ko_root = os.getenv("KOREADER_ROOT")
 if ko_root and ko_root ~= "" then
     package.path = ko_root .. "/common/?.lua;"
@@ -266,7 +268,7 @@ function U.realHttpGet(url, extra_headers)
         headers = headers,
         sink = ltn12.sink.table(chunks),
     })
-    -- INVARIANT(§1.3): Always reset shared socketutil timeout outside pcall.
+    -- Always reset shared socketutil timeout outside pcall.
     if su then
         su:reset_timeout()
     end
@@ -815,7 +817,7 @@ function Formal.fuzz_image_magic(budget_sec)
                 assert(bw * bh * bpp <= ImagePipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM + 4096,
                     string.format("AT-03 Low-RAM output byte budget exceeded: %dx%d*%d", bw, bh, bpp))
             end
-            -- INVARIANT(§1.1): Explicit native Blitbuffer release on every iteration.
+            -- Explicit native Blitbuffer release on every iteration.
             bb:free()
         else
             if expect_valid and iters <= #corpus then
@@ -1348,7 +1350,7 @@ function Formal.soak_lowram_chaos(budget_sec)
                         max_h = 1872,
                     })
                     if bb ~= nil then
-                        -- INVARIANT(§1.1): Immediately free native Blitbuffer.
+                        -- Immediately free native Blitbuffer.
                         bb:free()
                     end
                 else

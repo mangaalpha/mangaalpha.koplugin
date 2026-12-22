@@ -22,6 +22,8 @@ INVARIANT §1.4, §1.5, §1.6):
   cache/ vs downloads/ usage breakdown, and manual redacted diagnostic upload.
 --]]--
 
+-- INVARIANT(§1.4, §1.5, §1.6)
+
 local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
 local ok_std_lfs, std_lfs = pcall(require, "lfs")
 local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
@@ -112,7 +114,7 @@ function Util.replaceLiteral(text, needle, replacement)
     return table.concat(out)
 end
 
--- INVARIANT(§1.5): Strip credentials/API keys/private paths before rendering any UI string.
+-- Strip credentials/API keys/private paths before rendering any UI string.
 function Util.formatSafeServerUrl(raw_url)
     if type(raw_url) ~= "string" or raw_url == "" then
         return "未配置"
@@ -1798,7 +1800,7 @@ function SettingsView:onNextPage()
     return self:onNextSubPage()
 end
 
--- INVARIANT(§1.4): Device/display prefs write ONLY to cfg.devices[device_id].device_prefs, never cfg.global.
+-- Device/display prefs write ONLY to cfg.devices[device_id].device_prefs, never cfg.global.
 function SettingsView:setDevicePref(key, value)
     if type(key) ~= "string" or key == "" then
         return false, "invalid_pref_key"
@@ -2050,7 +2052,7 @@ function SettingsView:triggerFullRefresh()
     return true
 end
 
--- INVARIANT(§1.4): Clear volatile cache/ ONLY via Storage.clearTempCache; NEVER touch downloads/ or state/.
+-- Clear volatile cache/ ONLY via Storage.clearTempCache; NEVER touch downloads/ or state/.
 function SettingsView:clearTempCache()
     local res = self.storage.clearTempCache(self.storage_opts)
     self.storage_usage = self:computeStorageUsage()
@@ -2404,7 +2406,7 @@ function SettingsView:onTap(ges, maybe_ges)
     return self:_dispatchGesture(Util.extractGesture(ges, maybe_ges), false)
 end
 
--- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+-- KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
 function SettingsView:onTapSelect(arg, ges)
     return self:onTap(Util.extractGesture(arg, ges))
 end

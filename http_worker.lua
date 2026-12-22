@@ -13,6 +13,8 @@
 -- the Free Software Foundation, either version 3 of the License, or
 -- (at your option) any later version.
 
+-- INVARIANT(§1.2, §1.3, §1.4, §1.6)
+
 local HttpWorker = {}
 
 -- Locked by docs/DECISIONS.md (AT-01, AT-02, AT-12): concurrency, download lane cap, pipe drain budget,
@@ -42,7 +44,7 @@ local VALID_LANES = {
     [HttpWorker.LANE_DOWNLOAD] = true,
 }
 
--- INVARIANT(§1.3): Forbidden browser CSRF/origin headers that trigger reverse-proxy 403 rejections.
+-- Forbidden browser CSRF/origin headers that trigger reverse-proxy 403 rejections.
 local FORBIDDEN_HEADERS = {
     origin = true,
     referer = true,
@@ -67,7 +69,7 @@ local EAGAIN_LINUX = 11
 local EINTR = 4
 
 -- Module-level registries for FD isolation across multiple pools and onExit cleanup.
--- INVARIANT(§1.2): Track every active pipe FD across all pools so forked children close every non-self FD.
+-- Track every active pipe FD across all pools so forked children close every non-self FD.
 local State = {
     active_pools = {},
     active_pipe_fds = {},
@@ -433,7 +435,7 @@ function Posix.load()
             return tonumber(C.setpgid(pid, pgid))
         end,
         setPdeathsigKill = function()
-            -- INVARIANT(§1.2): Cast all 4 varargs of prctl() to unsigned long for ARM32/ARM64/x86_64 ABI safety.
+            -- Cast all 4 varargs of prctl() to unsigned long for ARM32/ARM64/x86_64 ABI safety.
             if ffi.os == "Linux" then
                 return tonumber(C.prctl(
                     PR_SET_PDEATHSIG,
@@ -524,7 +526,7 @@ function Posix.load()
 end
 
 --- Strip reverse-proxy / CSRF-sensitive headers (`Origin`, `Referer`, `Sec-Fetch-Site`) case-insensitively.
--- INVARIANT(§1.3): Never transmit Origin, Referer, or Sec-Fetch-Site on any HTTP request.
+-- Never transmit Origin, Referer, or Sec-Fetch-Site on any HTTP request.
 function HttpWorker.stripForbiddenHeaders(headers)
     local out = {}
     if type(headers) ~= "table" then
@@ -541,7 +543,7 @@ function HttpWorker.stripForbiddenHeaders(headers)
 end
 
 --- Pure-LAN connectivity gate wrapping NetworkMgr:runWhenConnected.
--- INVARIANT(§1.3): Strictly call NetworkMgr:runWhenConnected; NEVER call NetworkMgr:runWhenOnline.
+-- Strictly call NetworkMgr:runWhenConnected; NEVER call NetworkMgr:runWhenOnline.
 function HttpWorker.runWhenConnected(callback, opts)
     if type(callback) ~= "function" then
         return nil
@@ -685,7 +687,7 @@ local function streamCopyChunks(src_fh, dst_fh, chunk_size, max_bytes)
     return copied
 end
 
--- INVARIANT(§1.4): Flush, fsync opened file, close, atomic rename, fsync parent directory.
+-- Flush, fsync opened file, close, atomic rename, fsync parent directory.
 local function finalizeAtomicFile(fh, part_path, final_path, ffi_util)
     local ok_f, err_f = fh:flush()
     if not ok_f then
@@ -865,8 +867,8 @@ local function commitResume206(part_path, resume_tmp, resume_from, chunk_limit, 
 end
 
 --- Synchronous HTTP/HTTPS request executor (safe inside forked subprocesses).
--- INVARIANT(§1.2): Must NEVER touch UIManager, Device, Screen, NetworkMgr, or Android JNI.
--- INVARIANT(§1.3): Strips forbidden headers and ALWAYS calls socketutil:reset_timeout() outside pcall.
+-- Must NEVER touch UIManager, Device, Screen, NetworkMgr, or Android JNI.
+-- Strips forbidden headers and ALWAYS calls socketutil:reset_timeout() outside pcall.
 function HttpWorker.requestSync(opts)
     if type(opts) ~= "table" or type(opts.url) ~= "string" or opts.url == "" then
         return {
@@ -1262,7 +1264,7 @@ function HttpWorker.requestSync(opts)
         end
     end
 
-    -- INVARIANT(§1.3): Always call socketutil:reset_timeout() outside pcall on both normal and error paths.
+    -- Always call socketutil:reset_timeout() outside pcall on both normal and error paths.
     if socketutil and type(socketutil.reset_timeout) == "function" then
         socketutil:reset_timeout()
     end
@@ -1346,7 +1348,7 @@ function Pool.new(opts)
 end
 
 function Pool:_acquireStandby(job)
-    -- INVARIANT(§1.2): Strictly 1-to-1 preventStandby/allowStandby pairing tracked per job.
+    -- Strictly 1-to-1 preventStandby/allowStandby pairing tracked per job.
     if not job.standby then
         job.standby = true
         self._standby_holds = self._standby_holds + 1
@@ -1557,7 +1559,7 @@ function Pool:_startSubprocessJob(job, posix)
 
     if pid == 0 then
         -- CHILD PROCESS
-        -- INVARIANT(§1.2): First action in forked worker is closing ALL pool pipe FDs except own write_fd.
+        -- First action in forked worker is closing ALL pool pipe FDs except own write_fd.
         for fd in pairs(State.active_pipe_fds) do
             if fd ~= write_fd then
                 pcall(posix.close, fd)
@@ -1856,7 +1858,7 @@ function Pool:_cancelActiveJob(job)
         job.read_fd = nil
     end
     if job.pid ~= nil and posix then
-        -- INVARIANT(§1.2): Dual-kill process group (-pid) then pid with SIGKILL, then waitpid reap.
+        -- Dual-kill process group (-pid) then pid with SIGKILL, then waitpid reap.
         local pid = job.pid
         job.pid = nil
         if posix.kill then
@@ -2215,8 +2217,8 @@ function HttpWorker.isLoopbackUrl(url)
 end
 
 --- Create a foreground-only Wi-Fi keepalive controller using UIManager:scheduleIn/unschedule.
--- INVARIANT(§1.3): Never touches NetworkMgr:runWhenOnline or transmits auth/forbidden headers.
--- INVARIANT(§1.6): Never calls UIManager:debounce; unschedules immediately on suspend/stop.
+-- Never touches NetworkMgr:runWhenOnline or transmits auth/forbidden headers.
+-- Never calls UIManager:debounce; unschedules immediately on suspend/stop.
 function HttpWorker.createWifiKeepaliveController(opts)
     opts = type(opts) == "table" and opts or {}
 
@@ -2445,7 +2447,7 @@ function HttpWorker.createWifiKeepaliveController(opts)
 end
 
 --- Global cleanup hook for main.lua onExit / onCloseWidget.
--- INVARIANT(§1.2): Guarantees all pools kill child workers and release standby locks on exit.
+-- Guarantees all pools kill child workers and release standby locks on exit.
 function HttpWorker.closeAll()
     local pools = {}
     for id, pool in pairs(State.active_pools) do

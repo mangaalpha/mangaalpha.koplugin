@@ -12,6 +12,8 @@ strict hardware-preference device isolation, and 250ms debounced koreader.* clou
 with legacy-server HTTP 400 silent degradation (UD-01, UD-06).
 --]]--
 
+-- INVARIANT(§1.4, §1.6)
+
 local ApiClient = require("api_client")
 local Storage = require("storage")
 
@@ -348,7 +350,7 @@ end
 -- ============================================================================
 
 --- Collect device hardware capabilities for per-device settings isolation & diagnostics.
--- INVARIANT(§1.6): Every Device:is*()/has*() query MUST use colon + parentheses.
+-- Every Device:is*()/has*() query MUST use colon + parentheses.
 function ReaderSettings.collectHardwareProfile(device, screen, meminfo_content)
     local has_dev = (type(device) == "table")
     local has_scr = (type(screen) == "table")
@@ -604,7 +606,7 @@ function ReaderSettings:_cancelSyncTimer()
     end
 end
 
--- INVARIANT(§1.6): Never call UIManager:debounce; use explicit scheduleIn/unschedule timers.
+-- Never call UIManager:debounce; use explicit scheduleIn/unschedule timers.
 function ReaderSettings:_scheduleDebouncedSync()
     self:_cancelSyncTimer()
 
@@ -737,7 +739,7 @@ function ReaderSettings:setSetting(scope, series_id, key, value)
 
     local prev_val
     if ReaderSettings.DEVICE_ONLY_KEYS[key] then
-        -- INVARIANT(§1.4): Device-only preferences never leak into cfg.global or cfg.series.
+        -- Device-only preferences never leak into cfg.global or cfg.series.
         local node = self:_ensureOwnDeviceNode()
         prev_val = node.device_prefs[key]
         node.device_prefs[key] = deepCopy(value)

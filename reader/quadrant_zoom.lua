@@ -13,6 +13,8 @@
 -- the Free Software Foundation, either version 3 of the License, or
 -- (at your option) any later version.
 
+-- INVARIANT(§1.1)
+
 local function safeRequire(mod_name)
     local ok, mod = pcall(require, mod_name)
     if ok then
@@ -41,7 +43,7 @@ QuadrantZoom.__index = QuadrantZoom
 -- Locked by docs/DECISIONS.md (AT-09): quadrant overlap band.
 QuadrantZoom.QUAD_ZOOM_OVERLAP_RATIO = 0.12
 
--- INVARIANT(§1.1): Release only owned viewport/HD handles; never free borrowed parent_bb.
+-- Release only owned viewport/HD handles; never free borrowed parent_bb.
 local function safeFree(bb)
     if bb ~= nil and (type(bb) == "table" or type(bb) == "cdata") then
         local ok_fn, free_fn = pcall(function()
@@ -188,7 +190,7 @@ function QuadrantZoom.new(opts)
 end
 
 function QuadrantZoom:_releaseOwnedBuffers()
-    -- INVARIANT(§1.1): Explicitly free owned HD buffer and viewport handle; NEVER touch parent_bb.
+    -- Explicitly free owned HD buffer and viewport handle; NEVER touch parent_bb.
     if self.hd_bb ~= nil then
         safeFree(self.hd_bb)
         self.hd_bb = nil
@@ -416,7 +418,7 @@ function QuadrantZoom:upgradeToRaw(raw_bytes, orig_w, orig_h, opts)
         return nil, nil, err or "HD region decode failed"
     end
 
-    -- INVARIANT(§1.1): Explicitly free previous hd_bb before replacing.
+    -- Explicitly free previous hd_bb before replacing.
     if self.hd_bb ~= nil and self.hd_bb ~= hd_bb then
         safeFree(self.hd_bb)
     end
@@ -465,7 +467,7 @@ end
 --- Close zoom session and explicitly free owned viewport_bb and hd_bb (NEVER freeing borrowed parent_bb).
 function QuadrantZoom:close()
     self:_releaseOwnedBuffers()
-    -- INVARIANT(§1.1): Clear borrowed reference only; caller retains ownership of parent_bb.
+    -- Clear borrowed reference only; caller retains ownership of parent_bb.
     self.parent_bb = nil
     self.parent_w = 0
     self.parent_h = 0

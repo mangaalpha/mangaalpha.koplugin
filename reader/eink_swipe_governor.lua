@@ -11,6 +11,8 @@ Dual-path flashless e-ink swipe governor & 24x32 spatial ghosting smart
 full-refresh state machine (UD-01, UD-06, AT-10).
 --]]--
 
+-- INVARIANT(§1.6)
+
 local EinkSwipeGovernor = {}
 EinkSwipeGovernor.__index = EinkSwipeGovernor
 
@@ -192,7 +194,7 @@ function EinkSwipeGovernor.computeAlignment(screen)
 end
 
 --- Detect optimal flashless swipe path for the active e-ink platform.
--- INVARIANT(§1.6): All Device:is*()/has*() queries MUST use colon + parentheses (uncalled methods are truthy).
+-- All Device:is*()/has*() queries MUST use colon + parentheses (uncalled methods are truthy).
 -- Never use unofficial Kaleido waveform hacks (hasKaleidoWfm); color screens always take standard waveform path.
 function EinkSwipeGovernor.detectSwipePath(device, screen)
     local has_device = (type(device) == "table")
@@ -514,7 +516,7 @@ function EinkSwipeGovernor:_getUIManager(opts)
     return safeRequire("ui/uimanager")
 end
 
--- INVARIANT(§1.6): Never call UIManager:debounce; schedule/unschedule timers explicitly.
+-- Never call UIManager:debounce; schedule/unschedule timers explicitly.
 function EinkSwipeGovernor:_scheduleIn(delay_sec, fn, opts)
     local sched = (opts and opts.scheduler) or self.scheduler
     if type(sched) == "table" and type(sched.scheduleIn) == "function" then

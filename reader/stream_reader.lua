@@ -26,6 +26,8 @@ Long-lived streaming comic reader (`MangaReader` / `StreamReader`):
   native frontlight `ShowFlDialog` broadcast.
 --]]--
 
+-- INVARIANT(§1.1, §1.3, §1.5, §1.6)
+
 local Theme = require("ui.theme")
 local Storage = require("storage")
 
@@ -137,7 +139,7 @@ function H.getUIManager(explicit_ui)
     return Theme.safeRequire("ui/uimanager")
 end
 
--- INVARIANT(§1.6): Device:has*() MUST be invoked with colon + parentheses.
+-- Device:has*() MUST be invoked with colon + parentheses.
 function H.isColorScreen(device)
     local dev = H.getDevice(device)
     local fn = Theme.getMethod(dev, "hasColorScreen")
@@ -417,7 +419,7 @@ function H.isNetworkError(err, meta)
     return status == nil or status == 0
 end
 
--- INVARIANT(§1.5): Redact API keys, Authorization headers, query tokens, and private LAN hosts before UI paint.
+-- Redact API keys, Authorization headers, query tokens, and private LAN hosts before UI paint.
 function H.sanitizeErrorText(raw_err, diag)
     local text = tostring(raw_err or "")
     if text == "" then
@@ -1432,7 +1434,7 @@ function MangaReader:_clearRawCache()
     self._raw_cache_bytes = 0
 end
 
--- INVARIANT(§1.1): Never free a parent Blitbuffer while a quadrant_zoom viewport is alive.
+-- Never free a parent Blitbuffer while a quadrant_zoom viewport is alive.
 function MangaReader:_freeStashEntry(key)
     local entry = self.decoded_stash[key]
     if not entry then
@@ -1537,7 +1539,7 @@ function MangaReader:_getDecodedStash(book_id, slot_key, gen)
     return entry
 end
 
--- INVARIANT(§1.1): Close quadrant_zoom viewport FIRST before freeing parent Blitbuffers.
+-- Close quadrant_zoom viewport FIRST before freeing parent Blitbuffers.
 function MangaReader:_clearDecodedStash()
     if self._zoom_active then
         self:exitQuadrantZoom()
@@ -1621,7 +1623,7 @@ function MangaReader:_isNetworkDisconnected()
     return false
 end
 
--- INVARIANT(§1.3): Always wake LAN Wi-Fi via HttpWorker.runWhenConnected (NEVER runWhenOnline).
+-- Always wake LAN Wi-Fi via HttpWorker.runWhenConnected (NEVER runWhenOnline).
 function MangaReader:_runWhenConnected(callback)
     if type(callback) ~= "function" then
         return nil
@@ -2142,7 +2144,7 @@ function MangaReader:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, 
         return false, self.last_error
     end
 
-    -- INVARIANT(§1.1): Free decoded Blitbuffer immediately if reader closed, switched volume, or changed gen.
+    -- Free decoded Blitbuffer immediately if reader closed, switched volume, or changed gen.
     if self._closed or book_id ~= self:getBookId() or gen ~= self:getRenderProfileGen() then
         Theme.safeFree(bb)
         return false, "stale_or_closed"
@@ -2759,7 +2761,7 @@ function MangaReader:isQuadrantZoomActive()
     return self._zoom_active == true
 end
 
--- INVARIANT(§1.1): Explicitly free cached upscaled quadrant-zoom Blitbuffer on every change/exit.
+-- Explicitly free cached upscaled quadrant-zoom Blitbuffer on every change/exit.
 function MangaReader:_releaseZoomScaledBuffer()
     if self._zoom_scaled_bb ~= nil then
         Theme.safeFree(self._zoom_scaled_bb)
@@ -2905,7 +2907,7 @@ function MangaReader:upgradeZoomToRaw(cb)
 end
 
 function MangaReader:exitQuadrantZoom()
-    -- INVARIANT(§1.1): Free cached upscaled zoom buffer before releasing viewport/HD handles.
+    -- Free cached upscaled zoom buffer before releasing viewport/HD handles.
     self:_releaseZoomScaledBuffer()
     if self._zoom_active and self.quadrant_zoom and type(self.quadrant_zoom.close) == "function" then
         pcall(self.quadrant_zoom.close, self.quadrant_zoom)
@@ -2962,7 +2964,7 @@ function MangaReader:_markProgressDirty(page_num, completed)
     self:_scheduleProgressSave()
 end
 
--- INVARIANT(§1.6): Use scheduleIn/unschedule — NEVER call UIManager:debounce.
+-- Use scheduleIn/unschedule — NEVER call UIManager:debounce.
 function MangaReader:_scheduleProgressSave()
     local ui = H.getUIManager(self.ui_manager)
     if type(ui) ~= "table" or type(ui.scheduleIn) ~= "function" then
@@ -3547,7 +3549,7 @@ function MangaReader:_paintZoomMode(bb, ox, oy, sw, sh)
         if self._zoom_scaled_bb ~= nil and self._zoom_scaled_src == qbb and self._zoom_scaled_key == cache_key then
             draw_bb = self._zoom_scaled_bb
         else
-            -- INVARIANT(§1.1): Explicitly free stale scaled zoom Blitbuffer before allocating replacement.
+            -- Explicitly free stale scaled zoom Blitbuffer before allocating replacement.
             self:_releaseZoomScaledBuffer()
             local scaled_bb = self:_scaleZoomBlitbuffer(qbb, target_w, target_h)
             if scaled_bb ~= nil and scaled_bb ~= qbb then

@@ -12,6 +12,8 @@ devices (UD-01, UD-05, UD-06). Safe to require and test in both live
 KOReader (including koreader-headless) and offline LuaJIT/busted environments.
 --]]--
 
+-- INVARIANT(§1.1, §1.6)
+
 local Theme = {}
 
 -- ============================================================================
@@ -322,7 +324,7 @@ function Theme.getMethod(obj, key)
     return nil
 end
 
--- INVARIANT(§1.1): explicit safe release for Blitbuffer and transient text widgets.
+-- explicit safe release for Blitbuffer and transient text widgets.
 -- Note: avoid `obj ~= nil` so LuaJIT cdata with custom __eq (e.g. Blitbuffer colors) never throws.
 function Theme.safeFree(obj)
     local free_fn = Theme.getMethod(obj, "free")
@@ -408,7 +410,7 @@ function Theme.measureText(text, pt, bold, max_width)
             })
             if ok_tw and tw then
                 local ok_sz, sz = pcall(tw.getSize, tw)
-                -- INVARIANT(§1.1): explicitly free transient TextWidget buffers on all paths.
+                -- explicitly free transient TextWidget buffers on all paths.
                 Theme.safeFree(tw)
                 if ok_sz and type(sz) == "table" then
                     return sz.w or 0, sz.h or math.ceil(font_pt * 1.4)
@@ -496,7 +498,7 @@ function Theme.paintText(bb, x, y, w, h, text, pt, opts)
             })
             if ok_tb and tb then
                 pcall(tb.paintTo, tb, bb, math.floor(x), math.floor(y))
-                -- INVARIANT(§1.1): explicitly free transient TextBoxWidget buffer.
+                -- explicitly free transient TextBoxWidget buffer.
                 Theme.safeFree(tb)
             end
             return
@@ -525,13 +527,13 @@ function Theme.paintText(bb, x, y, w, h, text, pt, opts)
                 local ty = math.floor(y + math.max(0, (h - (sz.h or 0)) / 2))
                 pcall(tw.paintTo, tw, bb, tx, ty)
             end
-            -- INVARIANT(§1.1): explicitly free transient TextWidget buffer.
+            -- explicitly free transient TextWidget buffer.
             Theme.safeFree(tw)
         end
     end
 end
 
--- INVARIANT(§1.6): KOReader InputContainer:onGesture dispatches Event:new(eventname, gsseq.args, ev),
+-- KOReader InputContainer:onGesture dispatches Event:new(eventname, gsseq.args, ev),
 -- passing (gsseq.args, ev) with gsseq.args == nil to onTapSelect/onHoldSelect handlers.
 function Theme.extractGesture(arg_or_ges, maybe_ges)
     if type(maybe_ges) == "table" then
@@ -930,7 +932,7 @@ function MonoButton:onTap(_ges)
     return true
 end
 
--- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+-- KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
 function MonoButton:onTapSelect(arg, ges)
     return self:onTap(Theme.extractGesture(arg, ges))
 end

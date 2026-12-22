@@ -17,6 +17,8 @@
 -- the Free Software Foundation, either version 3 of the License, or
 -- (at your option) any later version.
 
+-- INVARIANT(§1.1, §1.6)
+
 local ok_ffi, ffi = pcall(require, "ffi")
 if not ok_ffi then
     ffi = nil
@@ -162,7 +164,7 @@ function UTIL.getBlitbuffer()
     return HOST.bb_mod
 end
 
--- INVARIANT(§1.1): Explicit Blitbuffer release helper for all normal & error paths.
+-- Explicit Blitbuffer release helper for all normal & error paths.
 function UTIL.safeFree(bb)
     if bb ~= nil and (type(bb) == "table" or type(bb) == "cdata") then
         local ok_fn, free_fn = pcall(function()
@@ -174,7 +176,7 @@ function UTIL.safeFree(bb)
     end
 end
 
--- INVARIANT(§1.6): Device:has*() MUST always be invoked with colon + parentheses.
+-- Device:has*() MUST always be invoked with colon + parentheses.
 function UTIL.deviceHasColorScreen(dev)
     if type(dev) == "table" and type(dev.hasColorScreen) == "function" then
         local ok, res = pcall(function()
@@ -187,7 +189,7 @@ function UTIL.deviceHasColorScreen(dev)
     return false
 end
 
--- INVARIANT(§1.6): Device:has*() MUST always be invoked with colon + parentheses.
+-- Device:has*() MUST always be invoked with colon + parentheses.
 function UTIL.deviceHasBGRFrameBuffer(dev)
     if type(dev) == "table" and type(dev.hasBGRFrameBuffer) == "function" then
         local ok, res = pcall(function()
@@ -1353,7 +1355,7 @@ function UTIL.convertToGrayscale(bb, has_bgr)
         end
     end
 
-    -- INVARIANT(§1.1): Explicitly free superseded Blitbuffer immediately.
+    -- Explicitly free superseded Blitbuffer immediately.
     UTIL.safeFree(bb)
     return out, true
 end
@@ -1404,7 +1406,7 @@ function UTIL.cropBlitbuffer(bb, rect)
         end
     end
 
-    -- INVARIANT(§1.1): Explicitly free superseded Blitbuffer immediately.
+    -- Explicitly free superseded Blitbuffer immediately.
     UTIL.safeFree(bb)
     return out, true
 end
@@ -1601,7 +1603,7 @@ function UTIL.scaleBlitbuffer(bb, dst_w, dst_h)
         return bb, false
     end
 
-    -- INVARIANT(§1.1): Explicitly free superseded Blitbuffer immediately.
+    -- Explicitly free superseded Blitbuffer immediately.
     UTIL.safeFree(bb)
     return out, true
 end
@@ -1655,7 +1657,7 @@ function UTIL.rotateBlitbuffer(bb, deg)
         end
     end
 
-    -- INVARIANT(§1.1): Explicitly free superseded Blitbuffer immediately.
+    -- Explicitly free superseded Blitbuffer immediately.
     UTIL.safeFree(bb)
     return out, true
 end
@@ -1978,7 +1980,7 @@ function DEC.decodeJpegTurbo(bytes, opts)
             -- explicit C-heap scratch buffer and convert directly into RGB/BGR/GRAY.
             -- Adobe APP14 stores inverted channels (C_inv=255-C_ink, ..., K_inv=255-K_ink), so
             -- RGB = (c*k/255, m*k/255, y*k/255); non-Adobe CMYK uses ((255-c)*(255-k)/255).
-            -- INVARIANT(§1.1): Allocate C-heap scratch buffer via malloc and explicitly free in all
+            -- Allocate C-heap scratch buffer via malloc and explicitly free in all
             -- branches rather than pinning multi-MiB arrays in LuaJIT's 32-bit GC arena.
             local cmyk_stride = dec_w * 4
             local cmyk_bytes = cmyk_stride * dec_h
@@ -2073,7 +2075,7 @@ function DEC.decodeJpegTurbo(bytes, opts)
         }, nil
     end)
 
-    -- INVARIANT(§1.1): Always destroy TurboJPEG handle, C scratch buffer, and any uncommitted Blitbuffer.
+    -- Always destroy TurboJPEG handle, C scratch buffer, and any uncommitted Blitbuffer.
     if cmyk_ptr ~= nil then
         ffi.C.free(cmyk_ptr)
         cmyk_ptr = nil
@@ -2519,7 +2521,7 @@ function DEC.decodeViaKoMupdf(bytes, opts)
         }, nil
     end)
 
-    -- INVARIANT(§1.1): Explicitly release intermediate raw_bb and any uncommitted out_bb on all paths.
+    -- Explicitly release intermediate raw_bb and any uncommitted out_bb on all paths.
     if raw_bb ~= nil then
         UTIL.safeFree(raw_bb)
     end
@@ -2724,7 +2726,7 @@ function DEC.decodeWebpKoDemux(bytes, opts)
         }, nil
     end)
 
-    -- INVARIANT(§1.1): Always close WebPAnimDecoder and free any uncommitted Blitbuffer.
+    -- Always close WebPAnimDecoder and free any uncommitted Blitbuffer.
     pcall(wdoc.close, wdoc)
     if out_bb ~= nil then
         UTIL.safeFree(out_bb)
@@ -2903,7 +2905,7 @@ function DEC.decodeWebpDirect(bytes, opts)
         }, nil
     end)
 
-    -- INVARIANT(§1.1): Always call WebPFreeDecBuffer and release partial Blitbuffer on all paths.
+    -- Always call WebPFreeDecBuffer and release partial Blitbuffer on all paths.
     if dec_allocated then
         webp.WebPFreeDecBuffer(cfg[0].output)
     end
@@ -3102,7 +3104,7 @@ function DEC.decodeMupdfIsolated(bytes, opts)
         }, nil
     end)
 
-    -- INVARIANT(§1.1): Drop pixmap, image, buffer & isolated 32 MiB fz_context unconditionally.
+    -- Drop pixmap, image, buffer & isolated 32 MiB fz_context unconditionally.
     if pix ~= nil then
         M.fz_drop_pixmap(ctx, pix)
     end
@@ -3431,7 +3433,7 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
                 end
             end
             if dst_w > 0 and dst_h > 0 and (dst_w ~= cur_bw or dst_h ~= cur_bh) then
-                -- INVARIANT(§1.1): UTIL.scaleBlitbuffer immediately frees superseded bb on replacement.
+                -- UTIL.scaleBlitbuffer immediately frees superseded bb on replacement.
                 bb = UTIL.scaleBlitbuffer(bb, dst_w, dst_h)
                 display_scaled = true
             end
@@ -3464,7 +3466,7 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
     end)
 
     if not ok_pipe then
-        -- INVARIANT(§1.1): Never leak Blitbuffer on transform error paths.
+        -- Never leak Blitbuffer on transform error paths.
         UTIL.safeFree(bb)
         return nil, nil, tostring(final_bb)
     end

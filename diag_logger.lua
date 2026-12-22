@@ -12,6 +12,8 @@ crash.log tail collector, 62 KiB post-JSON payload gate, and /api/v1/eink/probe
 reporter (UD-04, AT-07, INVARIANT §1.5 & §1.6).
 --]]--
 
+-- INVARIANT(§1.5, §1.6)
+
 local DiagLogger = {}
 DiagLogger.__index = DiagLogger
 
@@ -738,7 +740,7 @@ function DiagLogger:_resolveDeviceId(opts)
     return "unknown-device"
 end
 
--- INVARIANT(§1.5): Mandatory case-insensitive redaction; never trust KOReader socketutil.redact_headers.
+-- Mandatory case-insensitive redaction; never trust KOReader socketutil.redact_headers.
 function DiagLogger:redact(text, secrets)
     if text == nil then
         return ""
@@ -907,7 +909,7 @@ local function detectPlatform(dev)
     if not dev then
         return "unknown"
     end
-    -- INVARIANT(§1.6): Every Device:is*() probe must use colon-call with parentheses.
+    -- Every Device:is*() probe must use colon-call with parentheses.
     if type(dev.isKobo) == "function" then
         local ok, val = pcall(function() return dev:isKobo() end)
         if ok and val then
@@ -941,7 +943,7 @@ local function detectPlatform(dev)
     return "unknown"
 end
 
--- INVARIANT(§1.6): Every Device:has*()/can*()/is*() call uses colon + parentheses (never bare function ref).
+-- Every Device:has*()/can*()/is*() call uses colon + parentheses (never bare function ref).
 function DiagLogger:collectDeviceSnapshot(opts)
     opts = opts or {}
     local dev = opts.device or self._device or safeRequire("device")
@@ -1046,7 +1048,7 @@ end
 function DiagLogger:readCrashLogTail(opts)
     opts = opts or {}
     local dev = opts.device or self._device or safeRequire("device")
-    -- INVARIANT(§1.6): Device:isAndroid() must use colon-call with parentheses.
+    -- Device:isAndroid() must use colon-call with parentheses.
     local is_android = false
     if dev and type(dev.isAndroid) == "function" then
         local ok, v = pcall(function() return dev:isAndroid() end)
