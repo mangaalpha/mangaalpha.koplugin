@@ -1,0 +1,893 @@
+--[[--
+MangaAlpha KOReader Plugin (AGPL-3.0)
+Copyright (C) 2026 MangaAlpha Contributors
+
+Portions adapted in concept from opdsforcomic.koplugin (AGPL-3.0,
+Copyright (C) 2026 hugo1120 / KOReader Contributors) and KOReader
+(AGPL-3.0, Copyright (C) KOReader Contributors), specifically lazy
+dimension-probed wide-page dual-half stashing and reverse-turn re-anchoring.
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Pure RenderSlot layout engine, RAM tier detector, tap-zone geometry solver,
+and slot decode/profile planners for `reader/stream_reader.lua`:
+- Standalone RAM tiering (`detectRamTier`, future-ready for cgroup / <384 MiB
+  ultra-low-RAM tiers; authoritative AT-04 literals stay locked in
+  `reader/stream_reader.lua`).
+- Reading direction (`isRtl`) and unified 4-branch `buildRenderSlots`:
+  single page, wide spread split (1.15..2.1), 10-inch landscape dual-page
+  (Cover First + wide auto-single), and 85% tall vertical strip segmentation.
+- 5 Android e-ink tap-zone schemes with automatic RTL mirroring + 4 inversions
+  (`resolveTapAction`, `getTapZoneRects`).
+- Pure slot cache-key, metadata extraction, lazy-probe trigger, and image
+  decode-option / render-profile builders.
+--]]--
+
+-- INVARIANT(§1.1, §1.6)
+
+local RenderSlots = {}
+
+-- Fallback defaults when invoked standalone without StreamReader facade overrides
+-- (authoritative AT-04 / AT-05 bindings stay locked verbatim in reader/stream_reader.lua).
+local DEFAULT_RAW_CACHE_MB_LOW_RAM = 8
+local DEFAULT_RAW_CACHE_MB_HIGH_RAM = 24
+local DEFAULT_RAM_TIER_THRESHOLD_MB = 768
+local DEFAULT_SPREAD_ASPECT_THRESHOLD = 1.15
+local DEFAULT_SPREAD_MAX_ASPECT = 2.1
+local DEFAULT_TALL_STRIP_STEP_RATIO = 0.85
+
+local STASH_MB_LOW_RAM = 16
+local STASH_MB_HIGH_RAM = 32
+local TALL_STRIP_TRIGGER_HEIGHT_RATIO = 1.35
+local TALL_STRIP_LANDSCAPE_MIN_ASPECT = 1.85
+local MAX_TALL_STRIP_SEGMENTS = 128
+
+RenderSlots.TALL_STRIP_LANDSCAPE_MIN_ASPECT = TALL_STRIP_LANDSCAPE_MIN_ASPECT
+
+RenderSlots.DEFAULT_SETTINGS = {
+    reading_mode = "default_rtl",
+    screen_rotation = "auto",
+    scale_type = "fit_screen",
+    zoom_start_position = "auto",
+    landscape_zoom_wide = true,
+    tap_pan_wide_first = false,
+    auto_crop = false,
+    split_wide_pages = false,
+    reverse_split_order = false,
+    rotate_wide_pages = false,
+    rotate_wide_reverse = false,
+    dual_page_mode = "off",
+    cover_first = true,
+    tap_zone_scheme = "default_lr",
+    tap_zone_invert = "none",
+    show_page_number = false,
+    always_show_chapter_transition = false,
+    show_tap_zone_guide = false,
+    invert_hw_keys = false,
+    full_refresh_policy = "every_1",
+    swipe_animation = "off",
+    levels_enabled = false,
+    levels_black_point = 0,
+    levels_white_point = 100,
+    levels_gamma = 50,
+    invert_colors = false,
+    grayscale_mode = false,
+    lockscreen_manga_cover = true,
+    keep_wifi_alive = true,
+}
+
+-- ============================================================================
+-- Pure Utility & Metadata Extraction Helpers
+-- ============================================================================
+
+function RenderSlots.clamp(val, lo, hi)
+    local n = tonumber(val) or lo
+    if n < lo then
+        return lo
+    end
+    if n > hi then
+        return hi
+    end
+    return n
+end
+
+function RenderSlots.mergeDefaults(settings, base_defaults)
+    local src = type(base_defaults) == "table" and base_defaults or RenderSlots.DEFAULT_SETTINGS
+    local out = {}
+    for k, v in pairs(src) do
+        out[k] = v
+    end
+    if type(settings) == "table" then
+        for k, v in pairs(settings) do
+            if type(v) ~= "nil" then
+                out[k] = v
+            end
+        end
+    end
+    return out
+end
+
+function RenderSlots.extractBookId(book)
+    if type(book) ~= "table" then
+        return tostring(book or "")
+    end
+    local id = book.id or book.book_id or book.bookId
+    return type(id) ~= "nil" and tostring(id) or ""
+end
+
+function RenderSlots.extractSeriesId(series, book)
+    if type(series) == "table" then
+        local sid = series.id or series.series_id or series.seriesId
+        if type(sid) ~= "nil" and tostring(sid) ~= "" then
+            return tostring(sid)
+        end
+    elseif type(series) == "string" and series ~= "" then
+        return series
+    end
+    if type(book) == "table" then
+        local bsid = book.seriesId or book.series_id
+        if type(bsid) ~= "nil" and tostring(bsid) ~= "" then
+            return tostring(bsid)
+        end
+    end
+    return nil
+end
+
+function RenderSlots.extractBookTitle(book)
+    if type(book) ~= "table" then
+        return ""
+    end
+    if type(book.metadata) == "table" and type(book.metadata.title) == "string" and book.metadata.title ~= "" then
+        return book.metadata.title
+    end
+    return tostring(book.title or book.name or book.id or "")
+end
+
+function RenderSlots.extractSeriesTitle(series, book)
+    if type(series) == "table" then
+        if type(series.metadata) == "table" and type(series.metadata.title) == "string" and series.metadata.title ~= "" then
+            return series.metadata.title
+        end
+        if type(series.title) == "string" and series.title ~= "" then
+            return series.title
+        end
+        if type(series.name) == "string" and series.name ~= "" then
+            return series.name
+        end
+    end
+    if type(book) == "table" then
+        if type(book.seriesTitle) == "string" and book.seriesTitle ~= "" then
+            return book.seriesTitle
+        end
+        if type(book.series_title) == "string" and book.series_title ~= "" then
+            return book.series_title
+        end
+    end
+    return ""
+end
+
+function RenderSlots.extractBookResumePage(book)
+    if type(book) ~= "table" then
+        return 1
+    end
+    local rp = type(book.readProgress) == "table" and book.readProgress
+        or (type(book.read_progress) == "table" and book.read_progress or nil)
+    if type(rp) == "table" then
+        if rp.completed == true then
+            return 1
+        end
+        local p = tonumber(rp.page)
+        if p and p >= 1 then
+            return math.floor(p)
+        end
+    end
+    local direct = tonumber(book.current_page or book.page)
+    if direct and direct >= 1 then
+        return math.floor(direct)
+    end
+    return 1
+end
+
+function RenderSlots.slotItemCacheKey(slot, item)
+    local p = tostring(item.page or slot.progress_page or 0)
+    if slot.kind == "split" then
+        return "p" .. p .. ":split:" .. tostring(item.side or item.half or "first")
+    elseif slot.kind == "dual" then
+        return "p" .. p .. ":dual"
+    elseif slot.kind == "strip" then
+        return "p" .. p .. ":strip:" .. tostring(slot.strip_index or 1)
+    end
+    return "p" .. p .. ":single"
+end
+
+-- ============================================================================
+-- 1. Pure Functions: RAM Tier Detection, Reading Direction, RenderSlot Builder
+-- ============================================================================
+
+--- Detect RAM tier from explicit MiB count, `/proc/meminfo` text, or host `/proc/meminfo`.
+-- Isolated from MangaReader lifecycle so future cgroup / <384 MiB ultra-low-RAM tiers
+-- can extend this function without touching cache or rendering logic.
+function RenderSlots.detectRamTier(meminfo_content_or_ram_mb, opts)
+    local options = type(opts) == "table" and opts or {}
+    local threshold_mb = tonumber(options.ram_tier_threshold_mb) or DEFAULT_RAM_TIER_THRESHOLD_MB
+    local low_raw_mb = tonumber(options.raw_cache_mb_low_ram) or DEFAULT_RAW_CACHE_MB_LOW_RAM
+    local high_raw_mb = tonumber(options.raw_cache_mb_high_ram) or DEFAULT_RAW_CACHE_MB_HIGH_RAM
+    local low_stash_mb = tonumber(options.stash_mb_low_ram) or STASH_MB_LOW_RAM
+    local high_stash_mb = tonumber(options.stash_mb_high_ram) or STASH_MB_HIGH_RAM
+
+    local ram_mb = nil
+    if type(meminfo_content_or_ram_mb) == "number" then
+        ram_mb = math.max(0, math.floor(meminfo_content_or_ram_mb))
+    elseif type(meminfo_content_or_ram_mb) == "string" then
+        local kb = meminfo_content_or_ram_mb:match("[Mm]em[Tt]otal:%s*(%d+)%s*[Kk][Bb]")
+        if kb then
+            ram_mb = math.floor((tonumber(kb) or 0) / 1024)
+        else
+            local plain = tonumber(meminfo_content_or_ram_mb:match("^%s*(%d+)%s*$"))
+            if plain then
+                ram_mb = math.floor(plain)
+            end
+        end
+    elseif meminfo_content_or_ram_mb == nil then
+        local f = io.open("/proc/meminfo", "rb")
+        if f then
+            local content = f:read(4096) or ""
+            f:close()
+            local kb = content:match("[Mm]em[Tt]otal:%s*(%d+)%s*[Kk][Bb]")
+            if kb then
+                ram_mb = math.floor((tonumber(kb) or 0) / 1024)
+            end
+        end
+    end
+
+    if ram_mb == nil or ram_mb <= 0 then
+        ram_mb = 512
+    end
+
+    local is_high_ram = ram_mb >= threshold_mb
+    local raw_cache_mb = is_high_ram and high_raw_mb or low_raw_mb
+    local stash_max_mb = is_high_ram and high_stash_mb or low_stash_mb
+    return {
+        ram_mb = ram_mb,
+        is_high_ram = is_high_ram,
+        tier = is_high_ram and "high" or "low",
+        raw_cache_mb = raw_cache_mb,
+        raw_cache_bytes = raw_cache_mb * 1024 * 1024,
+        stash_max_mb = stash_max_mb,
+        stash_max_bytes = stash_max_mb * 1024 * 1024,
+    }
+end
+
+function RenderSlots.isRtl(settings)
+    if type(settings) ~= "table" then
+        return true
+    end
+    local mode = settings.reading_mode
+    if mode == "ltr" or mode == "vertical" then
+        return false
+    end
+    if mode == "default_rtl" and settings.series_reading_direction == "LEFT_TO_RIGHT" then
+        return false
+    end
+    return true
+end
+
+local function normalizePageDescriptor(entry, fallback_idx)
+    if type(entry) ~= "table" then
+        local n = tonumber(entry) or fallback_idx
+        return {
+            number = math.max(1, math.floor(n)),
+            width = 0,
+            height = 0,
+            media_type = nil,
+            aspect = nil,
+        }
+    end
+    local num = tonumber(entry.number or entry.page) or fallback_idx
+    local w = tonumber(entry.width) or 0
+    local h = tonumber(entry.height) or 0
+    local aspect = (w > 0 and h > 0) and (w / h) or nil
+    return {
+        number = math.max(1, math.floor(num)),
+        width = w,
+        height = h,
+        media_type = entry.media_type or entry.mediaType,
+        aspect = aspect,
+    }
+end
+
+local function buildTallStripWindows(pw, ph, sw, sh, tall_step_ratio)
+    local scaled_h = ph * (sw / pw)
+    local win_ratio = sh / scaled_h
+    if win_ratio >= 1.0 then
+        return nil
+    end
+    local step_ratio = tall_step_ratio * win_ratio
+    if step_ratio <= 1e-6 then
+        return nil
+    end
+    local windows = {}
+    local y = 0.0
+    local eps = 1e-6
+    for _seg = 1, MAX_TALL_STRIP_SEGMENTS do
+        if (y + win_ratio) >= (1.0 - eps) then
+            local final_y = math.max(0.0, 1.0 - win_ratio)
+            windows[#windows + 1] = {
+                y = final_y,
+                h = math.min(1.0, win_ratio),
+            }
+            break
+        end
+        windows[#windows + 1] = {
+            y = y,
+            h = win_ratio,
+        }
+        y = y + step_ratio
+    end
+    if #windows < 2 then
+        return nil
+    end
+    return windows
+end
+
+--- Build unified virtual RenderSlots and reverse physical-page index.
+-- Supports 4 layout branches:
+--   1. Dual-page (10" landscape / always): Cover First + wide (>=1.15) auto-single + max(p1,p2) progress.
+--   2. Wide split (1.15 <= aspect <= 2.1): two halves with RTL/LTR & reverse_split_order; >2.1 never cut.
+--   3. Tall vertical strip (scaled_h > 1.35 * sh): 85% screen-height stepping (15% overlap), shared progress_page.
+--   4. Standard single page.
+function RenderSlots.buildRenderSlots(pages, settings, screen_metrics, opts)
+    local options = type(opts) == "table" and opts or {}
+    local spread_min = tonumber(options.spread_aspect_threshold) or DEFAULT_SPREAD_ASPECT_THRESHOLD
+    local spread_max = tonumber(options.spread_max_aspect) or DEFAULT_SPREAD_MAX_ASPECT
+    local tall_step = tonumber(options.tall_strip_step_ratio) or DEFAULT_TALL_STRIP_STEP_RATIO
+
+    local eff = RenderSlots.mergeDefaults(settings)
+    local metrics = type(screen_metrics) == "table" and screen_metrics or {}
+    local sw = math.max(1, math.floor(tonumber(metrics.w) or 1404))
+    local sh = math.max(1, math.floor(tonumber(metrics.h) or 1872))
+    local is_landscape = metrics.is_landscape
+    if is_landscape == nil then
+        is_landscape = sw > sh
+    end
+
+    local is_rtl = RenderSlots.isRtl(eff)
+    local dual_mode = eff.dual_page_mode or "off"
+    local dual_active = (dual_mode == "always") or (dual_mode == "landscape_auto" and is_landscape == true)
+    local split_active = (not dual_active) and (eff.split_wide_pages == true)
+    local cover_first = eff.cover_first ~= false
+
+    local norm_pages = {}
+    if type(pages) == "table" then
+        for i = 1, #pages do
+            norm_pages[i] = normalizePageDescriptor(pages[i], i)
+        end
+    end
+
+    local slots = {}
+    local page_to_slot = {}
+
+    local function pushSlot(slot)
+        local idx = #slots + 1
+        slot.slot_index = idx
+        slots[idx] = slot
+        for j = 1, #slot.items do
+            local p = slot.items[j].page
+            if p and page_to_slot[p] == nil then
+                page_to_slot[p] = idx
+            end
+        end
+        return idx
+    end
+
+    local i = 1
+    local count = #norm_pages
+    while i <= count do
+        local p1 = norm_pages[i]
+        local is_wide_1 = p1.aspect ~= nil and p1.aspect >= spread_min
+
+        if dual_active then
+            if is_wide_1 then
+                pushSlot({
+                    kind = "single",
+                    is_wide = true,
+                    items = {
+                        {
+                            page = p1.number,
+                            width = p1.width,
+                            height = p1.height,
+                            media_type = p1.media_type,
+                        },
+                    },
+                    progress_page = p1.number,
+                    label = tostring(p1.number),
+                })
+                i = i + 1
+            elseif cover_first and i == 1 then
+                pushSlot({
+                    kind = "single",
+                    is_cover = true,
+                    items = {
+                        {
+                            page = p1.number,
+                            width = p1.width,
+                            height = p1.height,
+                            media_type = p1.media_type,
+                        },
+                    },
+                    progress_page = p1.number,
+                    label = tostring(p1.number),
+                })
+                i = i + 1
+            elseif (i + 1) <= count then
+                local p2 = norm_pages[i + 1]
+                local is_wide_2 = p2.aspect ~= nil and p2.aspect >= spread_min
+                if is_wide_2 then
+                    pushSlot({
+                        kind = "single",
+                        items = {
+                            {
+                                page = p1.number,
+                                width = p1.width,
+                                height = p1.height,
+                                media_type = p1.media_type,
+                            },
+                        },
+                        progress_page = p1.number,
+                        label = tostring(p1.number),
+                    })
+                    i = i + 1
+                else
+                    local max_page = math.max(p1.number, p2.number)
+                    pushSlot({
+                        kind = "dual",
+                        items = {
+                            {
+                                page = p1.number,
+                                width = p1.width,
+                                height = p1.height,
+                                media_type = p1.media_type,
+                            },
+                            {
+                                page = p2.number,
+                                width = p2.width,
+                                height = p2.height,
+                                media_type = p2.media_type,
+                            },
+                        },
+                        progress_page = max_page,
+                        label = tostring(p1.number) .. "-" .. tostring(p2.number),
+                    })
+                    i = i + 2
+                end
+            else
+                pushSlot({
+                    kind = "single",
+                    items = {
+                        {
+                            page = p1.number,
+                            width = p1.width,
+                            height = p1.height,
+                            media_type = p1.media_type,
+                        },
+                    },
+                    progress_page = p1.number,
+                    label = tostring(p1.number),
+                })
+                i = i + 1
+            end
+        elseif split_active and is_wide_1 and p1.aspect <= spread_max then
+            local first_side = is_rtl and "right" or "left"
+            local second_side = is_rtl and "left" or "right"
+            if eff.reverse_split_order == true then
+                first_side, second_side = second_side, first_side
+            end
+            pushSlot({
+                kind = "split",
+                items = {
+                    {
+                        page = p1.number,
+                        half = "first",
+                        side = first_side,
+                        width = p1.width,
+                        height = p1.height,
+                        media_type = p1.media_type,
+                    },
+                },
+                progress_page = p1.number,
+                label = tostring(p1.number) .. "①",
+            })
+            pushSlot({
+                kind = "split",
+                items = {
+                    {
+                        page = p1.number,
+                        half = "second",
+                        side = second_side,
+                        width = p1.width,
+                        height = p1.height,
+                        media_type = p1.media_type,
+                    },
+                },
+                progress_page = p1.number,
+                label = tostring(p1.number) .. "②",
+            })
+            i = i + 1
+        else
+            local emitted_strip = false
+            if p1.aspect ~= nil and not is_wide_1 then
+                local scaled_ratio = (p1.height * (sw / p1.width)) / sh
+                local tall_aspect = p1.height / p1.width
+                if scaled_ratio > TALL_STRIP_TRIGGER_HEIGHT_RATIO
+                    and (not is_landscape or tall_aspect >= TALL_STRIP_LANDSCAPE_MIN_ASPECT) then
+                    local windows = buildTallStripWindows(p1.width, p1.height, sw, sh, tall_step)
+                    if windows and #windows >= 2 then
+                        local seg_total = #windows
+                        for k = 1, seg_total do
+                            local win = windows[k]
+                            pushSlot({
+                                kind = "strip",
+                                strip_index = k,
+                                strip_total = seg_total,
+                                items = {
+                                    {
+                                        page = p1.number,
+                                        strip_y_ratio = win.y,
+                                        strip_h_ratio = win.h,
+                                        width = p1.width,
+                                        height = p1.height,
+                                        media_type = p1.media_type,
+                                    },
+                                },
+                                progress_page = p1.number,
+                                label = string.format("%d(%d/%d)", p1.number, k, seg_total),
+                            })
+                        end
+                        emitted_strip = true
+                    end
+                end
+            end
+
+            if not emitted_strip then
+                pushSlot({
+                    kind = "single",
+                    is_ultra_wide = (p1.aspect ~= nil and p1.aspect > spread_max) or nil,
+                    lazy_probe = (p1.aspect == nil) or nil,
+                    items = {
+                        {
+                            page = p1.number,
+                            width = p1.width,
+                            height = p1.height,
+                            media_type = p1.media_type,
+                        },
+                    },
+                    progress_page = p1.number,
+                    label = tostring(p1.number),
+                })
+            end
+            i = i + 1
+        end
+    end
+
+    return slots, page_to_slot
+end
+
+--- Find the appropriate slot index for a physical page.
+-- When `prefer_second_half == true` (reverse-turn re-anchoring), lands on the last slot
+-- belonging to that physical page (e.g. `p②` for split wide pages or `p(M/M)` for strips).
+function RenderSlots.findSlotForPage(slots, page_num, prefer_second_half)
+    if type(slots) ~= "table" or #slots == 0 then
+        return 1
+    end
+    local target = tonumber(page_num)
+    if not target then
+        return 1
+    end
+    local first_match = nil
+    local last_match = nil
+    for idx = 1, #slots do
+        local slot = slots[idx]
+        local matched = (slot.progress_page == target)
+        if not matched and type(slot.items) == "table" then
+            for j = 1, #slot.items do
+                if slot.items[j].page == target then
+                    matched = true
+                    break
+                end
+            end
+        end
+        if matched then
+            if not first_match then
+                first_match = idx
+            end
+            last_match = idx
+        end
+    end
+    if prefer_second_half == true and last_match then
+        return last_match
+    end
+    if first_match then
+        return first_match
+    end
+    return RenderSlots.clamp(math.floor(target), 1, #slots)
+end
+
+-- ============================================================================
+-- 2. Pure Functions: 5 Tap-Zone Schemes + RTL Mirroring + 4 Inversions
+-- ============================================================================
+
+local function resolveTapFlipFlags(settings)
+    local flip_x = RenderSlots.isRtl(settings)
+    local flip_y = false
+    local inv = type(settings) == "table" and settings.tap_zone_invert or "none"
+    if inv == "horizontal" or inv == "both" then
+        flip_x = not flip_x
+    end
+    if inv == "vertical" or inv == "both" then
+        flip_y = not flip_y
+    end
+    return flip_x, flip_y
+end
+
+local function transformTapCoords(norm_x, norm_y, settings)
+    local x = RenderSlots.clamp(norm_x, 0.0, 1.0)
+    local y = RenderSlots.clamp(norm_y, 0.0, 1.0)
+    local flip_x, flip_y = resolveTapFlipFlags(settings)
+    if flip_x then
+        x = 1.0 - x
+    end
+    if flip_y then
+        y = 1.0 - y
+    end
+    return x, y
+end
+
+function RenderSlots.resolveTapAction(norm_x, norm_y, settings)
+    local scheme = type(settings) == "table" and settings.tap_zone_scheme or "default_lr"
+    local x, y = transformTapCoords(norm_x, norm_y, settings)
+
+    if scheme == "off" then
+        if x >= 0.25 and x <= 0.75 and y >= 0.25 and y <= 0.75 then
+            return "menu"
+        end
+        return "none"
+    elseif scheme == "kindle" then
+        if y < 0.20 then
+            return "menu"
+        elseif x < 0.25 then
+            return "prev"
+        end
+        return "next"
+    elseif scheme == "l_shape" then
+        if x >= (1 / 3) and x < (2 / 3) and y >= (1 / 3) and y < (2 / 3) then
+            return "menu"
+        elseif x >= (2 / 3) or y >= (2 / 3) then
+            return "next"
+        end
+        return "prev"
+    elseif scheme == "edge" then
+        if x < 0.20 then
+            return "prev"
+        elseif x > 0.80 then
+            return "next"
+        elseif y >= 0.20 and y <= 0.80 then
+            return "menu"
+        end
+        return "none"
+    end
+
+    -- Default: default_lr (left 1/3 prev, center 1/3 menu, right 1/3 next)
+    if x < (1 / 3) then
+        return "prev"
+    elseif x > (2 / 3) then
+        return "next"
+    end
+    return "menu"
+end
+
+--- Return normalized wireframe rectangles `{ x, y, w, h, action }` matching `resolveTapAction`.
+function RenderSlots.getTapZoneRects(settings)
+    local scheme = type(settings) == "table" and settings.tap_zone_scheme or "default_lr"
+    local flip_x, flip_y = resolveTapFlipFlags(settings)
+
+    local base
+    if scheme == "off" then
+        base = {
+            { x = 0.25, y = 0.25, w = 0.50, h = 0.50, action = "menu" },
+        }
+    elseif scheme == "kindle" then
+        base = {
+            { x = 0.00, y = 0.00, w = 1.00, h = 0.20, action = "menu" },
+            { x = 0.00, y = 0.20, w = 0.25, h = 0.80, action = "prev" },
+            { x = 0.25, y = 0.20, w = 0.75, h = 0.80, action = "next" },
+        }
+    elseif scheme == "l_shape" then
+        base = {
+            { x = 0.00, y = 0.00, w = 2 / 3, h = 1 / 3, action = "prev" },
+            { x = 0.00, y = 1 / 3, w = 1 / 3, h = 1 / 3, action = "prev" },
+            { x = 1 / 3, y = 1 / 3, w = 1 / 3, h = 1 / 3, action = "menu" },
+            { x = 2 / 3, y = 0.00, w = 1 / 3, h = 2 / 3, action = "next" },
+            { x = 0.00, y = 2 / 3, w = 1.00, h = 1 / 3, action = "next" },
+        }
+    elseif scheme == "edge" then
+        base = {
+            { x = 0.00, y = 0.00, w = 0.20, h = 1.00, action = "prev" },
+            { x = 0.20, y = 0.20, w = 0.60, h = 0.60, action = "menu" },
+            { x = 0.80, y = 0.00, w = 0.20, h = 1.00, action = "next" },
+        }
+    else
+        base = {
+            { x = 0.00, y = 0.00, w = 1 / 3, h = 1.00, action = "prev" },
+            { x = 1 / 3, y = 0.00, w = 1 / 3, h = 1.00, action = "menu" },
+            { x = 2 / 3, y = 0.00, w = 1 / 3, h = 1.00, action = "next" },
+        }
+    end
+
+    local out = {}
+    for i = 1, #base do
+        local r = base[i]
+        local rx = flip_x and (1.0 - (r.x + r.w)) or r.x
+        local ry = flip_y and (1.0 - (r.y + r.h)) or r.y
+        out[i] = {
+            x = rx,
+            y = ry,
+            w = r.w,
+            h = r.h,
+            action = r.action,
+        }
+    end
+    return out
+end
+
+-- ============================================================================
+-- 3. Pure Slot Render-Profile, Decode-Options & Lazy-Probe Geometry Helpers
+-- ============================================================================
+
+--- Build PageDataSource render profile table for a slot fetch.
+-- Single-page, split, and dual slots ALL default to bypass_low_bw=true (300 PPI),
+-- falling back once to bypass_low_bw=false (server JPEG transcode) on unsupported formats.
+function RenderSlots.buildRenderProfile(eff, ctx)
+    local cfg = type(eff) == "table" and eff or RenderSlots.DEFAULT_SETTINGS
+    local c = type(ctx) == "table" and ctx or {}
+    local force_transcode = c.force_transcode == true
+    local bypass = not force_transcode
+    local lvl_en = (cfg.level_enabled == true) or (cfg.levels_enabled == true)
+    local lvl_blk = cfg.level_black ~= nil and cfg.level_black or cfg.levels_black_point
+    local lvl_wht = cfg.level_white ~= nil and cfg.level_white or cfg.levels_white_point
+    local lvl_ctr = cfg.level_center ~= nil and cfg.level_center or cfg.levels_gamma
+    return {
+        lane = c.lane or "interactive",
+        bypass_low_bw = bypass,
+        prefer_high_res = bypass,
+        force_transcode = force_transcode,
+        render_profile_gen = c.render_profile_gen,
+        auto_crop = cfg.auto_crop == true,
+        level_enabled = lvl_en,
+        level_black = lvl_blk,
+        level_white = lvl_wht,
+        level_center = lvl_ctr,
+        levels_enabled = lvl_en,
+        levels_black_point = lvl_blk,
+        levels_white_point = lvl_wht,
+        levels_gamma = lvl_ctr,
+        invert_colors = cfg.invert_colors == true,
+        grayscale_mode = cfg.grayscale_mode == true,
+    }
+end
+
+--- Build ImagePipeline.decodeAndTransform options from slot geometry and effective settings.
+function RenderSlots.buildDecodeOpts(slot, item, eff, metrics, ctx)
+    local cfg = type(eff) == "table" and eff or RenderSlots.DEFAULT_SETTINGS
+    local m = type(metrics) == "table" and metrics or { w = 1404, h = 1872 }
+    local c = type(ctx) == "table" and ctx or {}
+    local spread_min = tonumber(c.spread_aspect_threshold) or DEFAULT_SPREAD_ASPECT_THRESHOLD
+
+    local target_w = m.w
+    local target_h = m.h
+    if slot.kind == "dual" then
+        target_w = math.max(1, math.floor(m.w / 2))
+    end
+
+    local is_color = c.is_color == true
+    local want_color = is_color and (cfg.grayscale_mode ~= true)
+
+    local half_rect = nil
+    if slot.kind == "split" and (item.side == "left" or item.side == "right") then
+        half_rect = {
+            x = (item.side == "right") and 0.5 or 0.0,
+            y = 0.0,
+            w = 0.5,
+            h = 1.0,
+            normalized = true,
+        }
+    end
+
+    local crop_rect = nil
+    if slot.kind == "strip" and item.strip_y_ratio ~= nil and item.strip_h_ratio ~= nil then
+        crop_rect = {
+            x = 0.0,
+            y = item.strip_y_ratio,
+            w = 1.0,
+            h = item.strip_h_ratio,
+            normalized = true,
+        }
+    end
+
+    local rotate_deg = 0
+    if cfg.rotate_wide_pages == true and slot.kind == "single" then
+        local iw = tonumber(item.width) or 0
+        local ih = tonumber(item.height) or 0
+        if iw > 0 and ih > 0 and (iw / ih) >= spread_min then
+            local rev_rot = (cfg.rotate_wide_180 == true) or (cfg.rotate_wide_reverse == true)
+            rotate_deg = rev_rot and 270 or 90
+        end
+    end
+
+    local lvl_en = (cfg.level_enabled == true) or (cfg.levels_enabled == true)
+    local lvl_blk = cfg.level_black ~= nil and cfg.level_black or (cfg.levels_black_point or 12)
+    local lvl_wht = cfg.level_white ~= nil and cfg.level_white or (cfg.levels_white_point or 88)
+    local lvl_ctr = cfg.level_center ~= nil and cfg.level_center or (cfg.levels_gamma or 46)
+    local inv_col = cfg.invert_colors == true
+
+    return {
+        max_w = target_w,
+        max_h = target_h,
+        fit_max_w = target_w,
+        fit_max_h = target_h,
+        target_w = target_w,
+        target_h = target_h,
+        screen_w = m.w,
+        screen_h = m.h,
+        slot_kind = slot.kind,
+        half = item.half,
+        side = item.side,
+        half_rect = half_rect,
+        crop_rect = crop_rect,
+        strip_y_ratio = item.strip_y_ratio,
+        strip_h_ratio = item.strip_h_ratio,
+        scale_type = cfg.scale_type,
+        auto_crop = cfg.auto_crop == true,
+        rotate_deg = rotate_deg,
+        rotate_wide_pages = cfg.rotate_wide_pages == true,
+        rotate_wide_reverse = (cfg.rotate_wide_180 == true) or (cfg.rotate_wide_reverse == true),
+        levels = {
+            level_enabled = lvl_en,
+            level_black = lvl_blk,
+            level_white = lvl_wht,
+            level_center = lvl_ctr,
+            invert = inv_col,
+        },
+        levels_enabled = lvl_en,
+        levels_black_point = lvl_blk,
+        levels_white_point = lvl_wht,
+        levels_gamma = lvl_ctr,
+        invert_colors = inv_col,
+        grayscale_mode = cfg.grayscale_mode == true,
+        want_color = want_color,
+        is_high_ram = c.is_high_ram == true,
+        is_color_screen = is_color,
+        device = c.device,
+        applied_ops = c.applied_ops,
+        media_type = item.media_type,
+    }
+end
+
+--- Determine whether newly probed image dimensions require rebuilding RenderSlots.
+function RenderSlots.shouldRebuildAfterLazyProbe(pw, ph, eff, opts)
+    if type(pw) ~= "number" or type(ph) ~= "number" or pw <= 0 or ph <= 0 then
+        return false
+    end
+    local cfg = type(eff) == "table" and eff or RenderSlots.DEFAULT_SETTINGS
+    local options = type(opts) == "table" and opts or {}
+    local spread_min = tonumber(options.spread_aspect_threshold) or DEFAULT_SPREAD_ASPECT_THRESHOLD
+    local spread_max = tonumber(options.spread_max_aspect) or DEFAULT_SPREAD_MAX_ASPECT
+    local aspect = pw / ph
+    return (cfg.split_wide_pages == true and aspect >= spread_min and aspect <= spread_max)
+        or (cfg.dual_page_mode ~= "off" and aspect >= spread_min)
+        or ((ph / pw) >= TALL_STRIP_LANDSCAPE_MIN_ASPECT)
+end
+
+return RenderSlots
