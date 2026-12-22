@@ -240,7 +240,11 @@ function EinkShell:_resolveDeviceId()
     if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
         return DEVICE_ID
     end
-    return "default"
+    local dev = self:_getDevice()
+    if type(dev) == "table" and type(dev.model) == "string" and dev.model ~= "" then
+        return dev.model
+    end
+    return "default-device"
 end
 
 local function isLoopbackServerUrl(url)
@@ -313,6 +317,7 @@ function EinkShell:_loadConfigAndPrefs(restore_shelf_state)
     self.shelf_full_refresh_every = refresh_n
     self.lockscreen_manga_cover = (prefs.lockscreen_manga_cover ~= false)
     self.keep_wifi_alive = (prefs.keep_wifi_alive ~= false)
+    self.exit_to_native = (prefs.exit_to_native ~= false)
 
     if restore_shelf_state then
         if self.initial_home_mode == nil and (prefs.home_mode == "recent" or prefs.home_mode == "continue") then
@@ -400,7 +405,9 @@ function EinkShell:init()
     self._request_gen = 0
     self._active_list_task_id = nil
     self._inflight_cover_tasks = {}
+    self._inflight_cover_paths = {}
     self._pending_retry_timers = {}
+    self._transient_widgets = {}
     self._pending_refresh_mode = nil
     self._cover_retry_max = tonumber(self.cover_retry_max) or COVER_RETRY_MAX_DEFAULT
     self._cover_retry_delays = type(self.cover_retry_delays) == "table" and self.cover_retry_delays or COVER_RETRY_DELAYS_DEFAULT
@@ -652,7 +659,27 @@ function EinkShell:_ensureWifiKeepalive()
     if type(hw) == "table" and type(hw.createWifiKeepaliveController) == "function" then
         local ok, ctrl = pcall(hw.createWifiKeepaliveController, {
             api_client = self.api_client,
-            pool = self.api_client and self.api_client.pool or nil,
+            api_client_fn = function()
+                return self.api_client
+            end,
+            pool_fn = function()
+                return self.api_client and self.api_client.pool or nil
+            end,
+            server_url_fn = function()
+                if self.api_client and type(self.api_client.server_url) == "string" and self.api_client.server_url ~= "" then
+                    return self.api_client.server_url
+                end
+                return self.auth and self.auth.server_url or nil
+            end,
+            insecure_tls_fn = function()
+                if self.api_client and self.api_client.insecure_tls ~= nil then
+                    return self.api_client.insecure_tls == true
+                end
+                return self.auth and self.auth.insecure_tls == true
+            end,
+            custom_cafile_fn = function()
+                return self.api_client and self.api_client.custom_cafile or nil
+            end,
             ui_manager = self:_getUIManager(),
             scheduler = self:_getUIManager(),
             network_mgr = self:_getNetworkMgr(),
@@ -661,6 +688,9 @@ function EinkShell:_ensureWifiKeepalive()
             storage_opts = self.storage_opts,
             device_id = self.device_id,
             enabled = self.keep_wifi_alive ~= false,
+            enabled_fn = function()
+                return self.keep_wifi_alive ~= false
+            end,
         })
         if ok and type(ctrl) == "table" then
             self._wifi_keepalive = ctrl
@@ -722,6 +752,20 @@ function EinkShell:onSuspend()
     self._suspended = true
     self:_unscheduleStatusBarClock()
     self:_stopWifiKeepalive()
+    local ui_mgr = self:_getUIManager()
+    if ui_mgr and type(ui_mgr.unschedule) == "function" and type(self._pending_retry_timers) == "table" then
+        for timer_cb in pairs(self._pending_retry_timers) do
+            pcall(ui_mgr.unschedule, ui_mgr, timer_cb)
+        end
+    end
+    self._pending_retry_timers = {}
+    if self.grid then
+        if self.grid.coalescer and type(self.grid.coalescer.cancel) == "function" then
+            pcall(self.grid.coalescer.cancel, self.grid.coalescer)
+        elseif self.grid._coalescer and type(self.grid._coalescer.cancel) == "function" then
+            pcall(self.grid._coalescer.cancel, self.grid._coalescer)
+        end
+    end
     return nil
 end
 
@@ -744,11 +788,53 @@ end
 -- Setup Mode vs Shelf Mode Switching
 -- ============================================================================
 
+function EinkShell:_freeTransientWidgets()
+    if type(self._transient_widgets) ~= "table" then
+        self._transient_widgets = {}
+        return
+    end
+    for i = 1, #self._transient_widgets do
+        local w = self._transient_widgets[i]
+        if type(w) == "table" and type(w.free) == "function" then
+            pcall(w.free, w)
+        end
+    end
+    self._transient_widgets = {}
+end
+
+function EinkShell:_trackTransientWidget(w)
+    if type(w) == "table" then
+        self._transient_widgets = self._transient_widgets or {}
+        self._transient_widgets[#self._transient_widgets + 1] = w
+    end
+    return w
+end
+
+function EinkShell:_clampFocusSelection()
+    local layout = self.layout
+    if type(layout) ~= "table" or #layout == 0 then
+        self.selected = { x = 1, y = 1 }
+        return
+    end
+    local cur_y = (type(self.selected) == "table" and tonumber(self.selected.y)) or 1
+    local cur_x = (type(self.selected) == "table" and tonumber(self.selected.x)) or 1
+    cur_y = math.max(1, math.min(#layout, math.floor(cur_y)))
+    local row = layout[cur_y]
+    if type(row) ~= "table" or #row == 0 then
+        cur_y = 1
+        row = layout[1]
+    end
+    local max_x = (type(row) == "table" and #row > 0) and #row or 1
+    cur_x = math.max(1, math.min(max_x, math.floor(cur_x)))
+    self.selected = { x = cur_x, y = cur_y }
+end
+
 function EinkShell:_enterSetupMode(extra_opts)
     self:_unscheduleStatusBarClock()
     self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    self:_freeTransientWidgets()
     if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
         pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
     end
@@ -768,7 +854,8 @@ function EinkShell:_enterSetupMode(extra_opts)
             usb_auth = self._usb_auth,
             launcher = self._launcher,
             http_worker = self._http_worker,
-            diag = self._diag,
+            diag = self.diag or self._diag,
+            device_id = self.device_id,
             theme = self._raw_theme,
             modal_sheet = self._raw_modal_sheet,
             ui_manager = self.ui_manager,
@@ -790,9 +877,10 @@ function EinkShell:_enterSetupMode(extra_opts)
         self.layout = self.setup_view:getFocusLayout()
     else
         self.setup_view = nil
-        self[1] = H.buildTextLine(_("登录视图不可用"), 18, 600)
+        self[1] = self:_trackTransientWidget(H.buildTextLine(_("登录视图不可用"), 18, 600))
         self.layout = {}
     end
+    self:_clampFocusSelection()
     self:_setDirty("ui")
 end
 
@@ -813,6 +901,10 @@ function EinkShell:_onAuthenticated(new_auth)
         self._explicit_auth = nil
     else
         self:_loadConfigAndPrefs()
+    end
+    local diag = self.diag or self._diag
+    if type(diag) == "table" and type(diag.invalidateSecretsCache) == "function" then
+        pcall(diag.invalidateSecretsCache, diag)
     end
     if self.api_client and type(self.api_client.applyAuthConfig) == "function" then
         self.api_client:applyAuthConfig(self.auth)
@@ -1194,7 +1286,7 @@ function EinkShell:_ensureEmbeddedSettings(screen_w, viewport_h)
         storage_opts = self.storage_opts,
         usb_auth = self._usb_auth,
         launcher = self._launcher,
-        diag = self._diag,
+        diag = self.diag or self._diag,
         device_id = self.device_id,
         device = self.device,
         screen = self.screen,
@@ -1223,8 +1315,10 @@ function EinkShell:_ensureEmbeddedSettings(screen_w, viewport_h)
         on_display_changed = function(prefs)
             self:_handleSettingsDisplayChanged(prefs)
         end,
-        on_prefs_changed = function(key, _val, prefs)
-            if key == "grid_density"
+        on_prefs_changed = function(key, val, prefs)
+            if key == "exit_to_native" then
+                self.exit_to_native = (val ~= false)
+            elseif key == "grid_density"
                 or key == "text_scale"
                 or key == "auto_full_refresh_pages"
                 or key == "shelf_full_refresh_every"
@@ -1255,6 +1349,7 @@ function EinkShell:_ensureEmbeddedSettings(screen_w, viewport_h)
         on_rebuild = function()
             if self.mode == "shelf" and self.active_tab == "settings" then
                 self.layout = self:getFocusLayout()
+                self:_clampFocusSelection()
             end
         end,
         on_back = function()
@@ -1266,6 +1361,7 @@ function EinkShell:_ensureEmbeddedSettings(screen_w, viewport_h)
 end
 
 function EinkShell:_rebuildShelfUI()
+    self:_freeTransientWidgets()
     local metrics = self.screen_metrics or self._theme.getScreenMetrics(self:_getScreen())
     local screen_w = metrics.width or metrics.w or 1072
     local screen_h = metrics.height or metrics.h or 1448
@@ -1300,13 +1396,16 @@ function EinkShell:_rebuildShelfUI()
         if sv then
             stages[#stages + 1] = sv
         else
-            stages[#stages + 1] = H.buildTextLine(_("设置页面模块暂不可用。"), 18, screen_w - 24)
+            stages[#stages + 1] = self:_trackTransientWidget(
+                H.buildTextLine(_("设置页面模块暂不可用。"), 18, screen_w - 24)
+            )
         end
         stages[#stages + 1] = tab_bar
 
         self._current_stages = stages
         self[1] = H.wrapFullScreen(H.buildVerticalGroup(stages), screen_w, screen_h)
         self.layout = self:getFocusLayout()
+        self:_clampFocusSelection()
         return
     end
 
@@ -1314,7 +1413,9 @@ function EinkShell:_rebuildShelfUI()
     local offline_banner = self:_buildOfflineBanner(screen_w)
     local status_widget = nil
     if type(self.status_message) == "string" and self.status_message ~= "" then
-        status_widget = H.buildTextLine(self.status_message, self._theme.scaleFont(15, self.text_scale), screen_w - 24)
+        status_widget = self:_trackTransientWidget(
+            H.buildTextLine(self.status_message, self._theme.scaleFont(15, self.text_scale), screen_w - 24)
+        )
     end
     local pager = self:_buildPagerBar(screen_w)
 
@@ -1356,6 +1457,7 @@ function EinkShell:_rebuildShelfUI()
     self._current_stages = stages
     self[1] = H.wrapFullScreen(H.buildVerticalGroup(stages), screen_w, screen_h)
     self.layout = self:getFocusLayout()
+    self:_clampFocusSelection()
 end
 
 function EinkShell:getFocusLayout()
@@ -1383,6 +1485,8 @@ function EinkShell:getFocusLayout()
     if self.pager_bar then
         if type(self.pager_bar.getFocusLayout) == "function" then
             H.appendRows(rows, self.pager_bar:getFocusLayout())
+        elseif type(self.pager_bar.getFocusRow) == "function" then
+            H.appendRow(rows, self.pager_bar:getFocusRow())
         else
             H.appendRow(rows, { self.pager_bar })
         end
@@ -1536,6 +1640,7 @@ function EinkShell:onShowingReader()
     self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    self:_freeTransientWidgets()
     if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
         pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
     end
@@ -1560,6 +1665,7 @@ function EinkShell:exitBookshelf(exit_opts)
     self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    self:_freeTransientWidgets()
     if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
         pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
     end
@@ -1573,9 +1679,19 @@ function EinkShell:exitBookshelf(exit_opts)
         ui_mgr:close(self)
     end
 
+    local resolved_opts = {}
+    if type(exit_opts) == "table" then
+        for k, v in pairs(exit_opts) do
+            resolved_opts[k] = v
+        end
+    end
+    if resolved_opts.exit_to_native == nil then
+        resolved_opts.exit_to_native = (self.exit_to_native ~= false)
+    end
+
     local action = "return_fm"
     if self._launcher and type(self._launcher.resolveExitAction) == "function" then
-        action = self._launcher.resolveExitAction(exit_opts)
+        action = self._launcher.resolveExitAction(resolved_opts)
     end
     self._last_exit_action = action
 
@@ -1606,6 +1722,7 @@ function EinkShell:onCloseWidget()
     self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    self:_freeTransientWidgets()
     if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
         pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
     end

@@ -455,6 +455,19 @@ function Posix.load()
             local status = ffi.new("int[1]")
             return tonumber(C.waitpid(pid, status, WNOHANG))
         end,
+        waitpidBlocking = function(pid)
+            local status = ffi.new("int[1]")
+            for _attempt = 1, 16 do
+                local ret = tonumber(C.waitpid(pid, status, 0))
+                if ret ~= -1 then
+                    return ret
+                end
+                if ffi.errno() ~= EINTR then
+                    return ret
+                end
+            end
+            return -1
+        end,
         writeAll = function(fd, data)
             local total = #data
             local written = 0
@@ -1118,6 +1131,17 @@ end
 -- Subprocess-Safe Synchronous HTTP/HTTPS Request Executor
 -- ============================================================================
 
+local function getCurrentPid(posix_opt)
+    local p = posix_opt or Posix.getCached() or Posix.load()
+    if type(p) == "table" and type(p.getpid) == "function" then
+        local ok_pid, pid = pcall(p.getpid)
+        if ok_pid and tonumber(pid) then
+            return tostring(math.floor(tonumber(pid)))
+        end
+    end
+    return "0"
+end
+
 local function buildErrorResult(status_num, headers_tbl, err_msg)
     return {
         ok = false,
@@ -1219,8 +1243,13 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
         local resp_chunks = nil
         local flush_remainder = nil
         if sink_path then
-            part_path = sink_path .. ".part"
-            target_tmp = (resume_from > 0) and (part_path .. ".resume") or part_path
+            if resume_from > 0 then
+                part_path = sink_path .. ".part"
+                target_tmp = part_path .. ".resume"
+            else
+                part_path = sink_path .. "." .. getCurrentPid(opts._posix) .. ".part"
+                target_tmp = part_path
+            end
             local fh, open_err = io.open(target_tmp, "wb")
             if not fh then
                 return buildErrorResult(nil, {}, "failed to open sink temp file: " .. tostring(open_err))

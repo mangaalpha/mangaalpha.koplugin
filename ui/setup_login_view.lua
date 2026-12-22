@@ -420,6 +420,7 @@ function SetupLoginView:init()
     end
     self._closed = false
     self._busy = false
+    self._transient_widgets = {}
 
     self.auth_mode = (self.auth_mode == "apikey") and "apikey" or "password"
     self.server_url = H.trim(self.initial_server_url or self.server_url or "")
@@ -504,6 +505,94 @@ function SetupLoginView:_resolveDeviceLabel()
         return dev.model
     end
     return "e-ink"
+end
+
+function SetupLoginView:_resolveDeviceId()
+    if type(self.device_id) == "string" and self.device_id ~= "" then
+        return self.device_id
+    end
+    if self.api_client and type(self.api_client.device_id) == "string" and self.api_client.device_id ~= "" then
+        return self.api_client.device_id
+    end
+    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
+        if ok and type(sid) == "string" and sid ~= "" then
+            return sid
+        end
+    end
+    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        return DEVICE_ID
+    end
+    local dev = self:_getDevice()
+    if type(dev) == "table" and type(dev.model) == "string" and dev.model ~= "" then
+        return dev.model
+    end
+    return "default-device"
+end
+
+function SetupLoginView:_readExitToNativePref()
+    if not self._storage or type(self._storage.loadConfig) ~= "function" then
+        return true
+    end
+    local ok_cfg, cfg = pcall(self._storage.loadConfig, self.storage_opts)
+    if not ok_cfg or type(cfg) ~= "table" or type(cfg.devices) ~= "table" then
+        return true
+    end
+    local dev_id = self:_resolveDeviceId()
+    local node = cfg.devices[dev_id]
+    if type(node) == "table" and type(node.device_prefs) == "table"
+        and type(node.device_prefs.exit_to_native) == "boolean" then
+        return node.device_prefs.exit_to_native
+    end
+    return true
+end
+
+function SetupLoginView:_invalidateDiagSecretsCache()
+    local diag = self.diag or self._diag
+    if type(diag) == "table" and type(diag.invalidateSecretsCache) == "function" then
+        pcall(diag.invalidateSecretsCache, diag)
+    end
+end
+
+function SetupLoginView:_freeTransientWidgets()
+    if type(self._transient_widgets) ~= "table" then
+        self._transient_widgets = {}
+        return
+    end
+    for i = 1, #self._transient_widgets do
+        local w = self._transient_widgets[i]
+        if type(w) == "table" and type(w.free) == "function" then
+            pcall(w.free, w)
+        end
+    end
+    self._transient_widgets = {}
+end
+
+function SetupLoginView:_trackTransientWidget(w)
+    if type(w) == "table" then
+        self._transient_widgets = self._transient_widgets or {}
+        self._transient_widgets[#self._transient_widgets + 1] = w
+    end
+    return w
+end
+
+function SetupLoginView:_clampFocusSelection()
+    local layout = self.layout
+    if type(layout) ~= "table" or #layout == 0 then
+        self.selected = { x = 1, y = 1 }
+        return
+    end
+    local cur_y = (type(self.selected) == "table" and tonumber(self.selected.y)) or 1
+    local cur_x = (type(self.selected) == "table" and tonumber(self.selected.x)) or 1
+    cur_y = math.max(1, math.min(#layout, math.floor(cur_y)))
+    local row = layout[cur_y]
+    if type(row) ~= "table" or #row == 0 then
+        cur_y = 1
+        row = layout[1]
+    end
+    local max_x = (type(row) == "table" and #row > 0) and #row or 1
+    cur_x = math.max(1, math.min(max_x, math.floor(cur_x)))
+    self.selected = { x = cur_x, y = cur_y }
 end
 
 function SetupLoginView:_isDirectLaunch()
@@ -591,6 +680,7 @@ function SetupLoginView:_openFieldEditor(title, initial_val, hint, is_password, 
 end
 
 function SetupLoginView:_rebuildUI()
+    self:_freeTransientWidgets()
     local metrics = self._theme.getScreenMetrics(self:_getScreen())
     local screen_w = metrics.width or metrics.w or 1072
     local screen_h = metrics.height or metrics.h or 1448
@@ -718,11 +808,11 @@ function SetupLoginView:_rebuildUI()
     local body_widgets = {
         header,
         scan_btn,
-        H.buildTextLine(
+        self:_trackTransientWidget(H.buildTextLine(
             _("提示：可将含服务器地址与 fk115_ 密钥的 mangaalpha.txt 放入根目录，导入即焚。"),
             self._theme.scaleFont(14, ts),
             content_w
-        ),
+        )),
         H.buildHorizontalGroup({ pwd_chip, key_chip }),
         server_btn,
         tls_toggle,
@@ -793,14 +883,15 @@ function SetupLoginView:_rebuildUI()
     end
 
     -- 6. Status message footer.
-    body_widgets[#body_widgets + 1] = H.buildTextLine(
+    body_widgets[#body_widgets + 1] = self:_trackTransientWidget(H.buildTextLine(
         self.status_message,
         self._theme.scaleFont(15, ts),
         content_w
-    )
+    ))
 
     self._focus_layout = focus_rows
     self.layout = focus_rows
+    self:_clampFocusSelection()
     self[1] = H.wrapFullScreen(H.buildVerticalGroup(body_widgets), screen_w, screen_h)
 end
 
@@ -847,6 +938,7 @@ function SetupLoginView:scanUsbAuth(extra_opts)
 
     local res = usb_auth.scanAndImport(scan_opts)
     if type(res) == "table" and res.imported == true and type(res.auth) == "table" then
+        self:_invalidateDiagSecretsCache()
         local client = self:_getApiClient()
         if client and type(client.applyAuthConfig) == "function" then
             client:applyAuthConfig(res.auth)
@@ -985,6 +1077,7 @@ function SetupLoginView:submitPasswordLogin(server_url, username, password, inse
                 end
             end
 
+            self:_invalidateDiagSecretsCache()
             if type(client.applyAuthConfig) == "function" then
                 client:applyAuthConfig(auth)
             end
@@ -1116,6 +1209,7 @@ function SetupLoginView:submitApiKeyLogin(server_url, api_key, insecure_tls, cb)
                 end
             end
 
+            self:_invalidateDiagSecretsCache()
             if type(client.applyAuthConfig) == "function" then
                 client:applyAuthConfig(auth)
             end
@@ -1149,17 +1243,27 @@ end
 function SetupLoginView:exitView(exit_opts)
     self.password = ""
     self.api_key = ""
+    local resolved_opts = {}
+    if type(exit_opts) == "table" then
+        for k, v in pairs(exit_opts) do
+            resolved_opts[k] = v
+        end
+    end
+    if resolved_opts.exit_to_native == nil then
+        resolved_opts.exit_to_native = self:_readExitToNativePref()
+    end
     if type(self.on_exit) == "function" then
-        return self.on_exit(exit_opts)
+        return self.on_exit(resolved_opts)
     end
     self._closed = true
+    self:_freeTransientWidgets()
     local ui_mgr = self:_getUIManager()
     if ui_mgr and type(ui_mgr.close) == "function" then
         ui_mgr:close(self)
     end
     local action = "return_fm"
     if self._launcher and type(self._launcher.resolveExitAction) == "function" then
-        action = self._launcher.resolveExitAction(exit_opts)
+        action = self._launcher.resolveExitAction(resolved_opts)
     end
     if action == "quit_host" and ui_mgr and type(ui_mgr.quit) == "function" then
         ui_mgr:quit(0)
@@ -1171,6 +1275,7 @@ function SetupLoginView:onCloseWidget()
     self._closed = true
     self.password = ""
     self.api_key = ""
+    self:_freeTransientWidgets()
 end
 
 return SetupLoginView

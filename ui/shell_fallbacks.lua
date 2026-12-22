@@ -106,8 +106,9 @@ function H.trim(str)
 end
 
 function H.safeFreeBlitbuffer(bb)
-    -- Explicit Blitbuffer release on every normal and error path.
-    if type(bb) == "table" or type(bb) == "userdata" then
+    -- Explicit Blitbuffer release on every normal and error path (including LuaJIT FFI cdata).
+    local t = type(bb)
+    if t == "table" or t == "userdata" or t == "cdata" then
         local ok_fn, free_fn = pcall(function()
             return bb.free
         end)
@@ -603,7 +604,7 @@ function FallbackStaticGrid:setCoverBlitbuffer(key, bb)
             or (thumb_key and thumb_key == key_str)
             or card.index == key
         then
-            if card.cover_bb and card.cover_bb ~= bb then
+            if card.cover_bb and (type(bb) == "nil" or card.cover_bb ~= bb) then
                 H.safeFreeBlitbuffer(card.cover_bb)
             end
             card.cover_bb = bb

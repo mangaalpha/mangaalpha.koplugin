@@ -605,7 +605,7 @@ function StaticGrid:init()
             else
                 local ui = self.ui_manager or defaultUIManager()
                 if type(ui) == "table" and type(ui.setDirty) == "function" then
-                    ui:setDirty(self, "fast", Theme.newGeom(
+                    ui:setDirty(self.show_parent or "all", "ui", Theme.newGeom(
                         merged_rect.x, merged_rect.y, merged_rect.w, merged_rect.h
                     ))
                 end
@@ -959,6 +959,14 @@ function EinkPagerBar:getFocusRow()
         row[#row + 1] = self.next_button
     end
     return row
+end
+
+function EinkPagerBar:getFocusLayout()
+    local row = self:getFocusRow()
+    if type(row) == "table" and #row > 0 then
+        return { row }
+    end
+    return {}
 end
 
 function EinkPagerBar:onTap(ges, maybe_ges)

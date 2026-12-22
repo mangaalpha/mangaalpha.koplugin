@@ -118,6 +118,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
             task_ids[#task_ids + 1] = tid
         end
         self._inflight_cover_tasks = {}
+        self._inflight_cover_paths = {}
         if has_cancel then
             for i = 1, #task_ids do
                 pcall(pool.cancel, pool, task_ids[i])
@@ -550,7 +551,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
         local ImagePipeline = H.safeRequire("reader/image_pipeline")
         if ImagePipeline and type(ImagePipeline.decodeCoverFile) == "function" then
             local ok, bb = pcall(ImagePipeline.decodeCoverFile, cache_path, cw, ch)
-            if ok and bb ~= nil then
+            if ok and type(bb) ~= "nil" then
                 return bb
             end
             return nil
@@ -610,7 +611,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
         return headers
     end
 
-    function EinkShell:_scheduleCoverRetry(item, cache_path, gen, attempt)
+    function EinkShell:_scheduleCoverRetry(item_or_items, cache_path, gen, attempt)
         if self._closed or gen ~= self._request_gen then
             return false
         end
@@ -628,7 +629,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 if self._closed or gen ~= self._request_gen then
                     return
                 end
-                self:_fetchCoverToCache(item, cache_path, gen, attempt + 1)
+                self:_fetchCoverToCache(item_or_items, cache_path, gen, attempt + 1)
             end
             self._pending_retry_timers[timer_cb] = true
             ui_mgr:scheduleIn(delay, timer_cb)
@@ -637,10 +638,46 @@ function ShellCatalogIO.attach(EinkShell, deps)
         return false
     end
 
-    function EinkShell:_fetchCoverToCache(item, cache_path, gen, attempt)
+    function EinkShell:_fetchCoverToCache(item_or_items, cache_path, gen, attempt)
         if self._closed or gen ~= self._request_gen then
             return nil
         end
+        local items_list = {}
+        if type(item_or_items) == "table" then
+            if item_or_items.thumbnail_kind ~= nil or item_or_items.id ~= nil then
+                items_list[1] = item_or_items
+            else
+                for i = 1, #item_or_items do
+                    if type(item_or_items[i]) == "table" then
+                        items_list[#items_list + 1] = item_or_items[i]
+                    end
+                end
+            end
+        end
+        local primary = items_list[1]
+        if not primary then
+            return nil
+        end
+
+        self._inflight_cover_paths = self._inflight_cover_paths or {}
+        local existing = self._inflight_cover_paths[cache_path]
+        if type(existing) == "table" and existing.gen == gen then
+            for i = 1, #items_list do
+                local cand = items_list[i]
+                local seen = false
+                for j = 1, #existing.items do
+                    if existing.items[j] == cand then
+                        seen = true
+                        break
+                    end
+                end
+                if not seen then
+                    existing.items[#existing.items + 1] = cand
+                end
+            end
+            return existing.task_id
+        end
+
         local client = self.api_client
         if not client or type(client.buildThumbnailUrl) ~= "function"
             or type(client.pool) ~= "table" or type(client.pool.enqueue) ~= "function"
@@ -648,7 +685,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
             return nil
         end
 
-        local url = client:buildThumbnailUrl(item.thumbnail_kind, item.thumbnail_id)
+        local url = client:buildThumbnailUrl(primary.thumbnail_kind, primary.thumbnail_id)
         if type(url) ~= "string" or url == "" then
             return nil
         end
@@ -657,6 +694,13 @@ function ShellCatalogIO.attach(EinkShell, deps)
         if self._storage and type(self._storage.ensureZones) == "function" then
             pcall(self._storage.ensureZones, self.storage_opts)
         end
+
+        local entry = {
+            gen = gen,
+            items = items_list,
+            task_id = nil,
+        }
+        self._inflight_cover_paths[cache_path] = entry
 
         local prefetch_lane = (self._http_worker and self._http_worker.LANE_PREFETCH) or "prefetch"
         local task_id_box = { id = nil }
@@ -675,6 +719,9 @@ function ShellCatalogIO.attach(EinkShell, deps)
             if task_id_box.id ~= nil then
                 self._inflight_cover_tasks[task_id_box.id] = nil
             end
+            if self._inflight_cover_paths and self._inflight_cover_paths[cache_path] == entry then
+                self._inflight_cover_paths[cache_path] = nil
+            end
             res = type(res) == "table" and res or { ok = false, status = nil }
 
             -- Reject late callbacks after page turn / tab switch / close before any Blitbuffer decode.
@@ -687,7 +734,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
 
             if res.status == 503 then
                 os.remove(cache_path)
-                self:_scheduleCoverRetry(item, cache_path, gen, attempt)
+                self:_scheduleCoverRetry(entry.items, cache_path, gen, attempt)
                 return
             end
 
@@ -714,7 +761,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
 
             if disk_size <= 0 then
                 os.remove(cache_path)
-                self:_scheduleCoverRetry(item, cache_path, gen, attempt)
+                self:_scheduleCoverRetry(entry.items, cache_path, gen, attempt)
                 return
             end
 
@@ -723,11 +770,18 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 pcall(self._storage.pruneCoverCache, self.storage_opts)
             end
 
-            self:_decodeAndApplyCover(item, cache_path, gen)
+            for i = 1, #entry.items do
+                self:_decodeAndApplyCover(entry.items[i], cache_path, gen)
+            end
         end)
 
         task_id_box.id = task_id
-        if not finished_sync and task_id ~= nil and gen == self._request_gen and not self._closed then
+        entry.task_id = task_id
+        if finished_sync then
+            if self._inflight_cover_paths and self._inflight_cover_paths[cache_path] == entry then
+                self._inflight_cover_paths[cache_path] = nil
+            end
+        elseif task_id ~= nil and gen == self._request_gen and not self._closed then
             self._inflight_cover_tasks[task_id] = true
         end
         return task_id
@@ -756,7 +810,10 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 )
                 if ok_path and type(cache_path) == "string" and cache_path ~= "" then
                     if H.fileSize(cache_path) > 0 then
-                        self:_decodeAndApplyCover(item, cache_path, gen)
+                        if self:_decodeAndApplyCover(item, cache_path, gen)
+                            and self._storage and type(self._storage.touchCoverCache) == "function" then
+                            pcall(self._storage.touchCoverCache, cache_path)
+                        end
                     elseif not disk_only then
                         self:_fetchCoverToCache(item, cache_path, gen, 0)
                     end
@@ -1183,15 +1240,20 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 and NativeEpubBridge.default() or NativeEpubBridge
             if type(bridge) == "table" and type(bridge.openEpub) == "function" then
                 local epub_ctx = {
+                    plugin = self.plugin,
                     api_client = self.api_client,
                     storage = self._storage,
                     storage_opts = self.storage_opts,
                     launcher = self._launcher,
-                    diag = self._diag,
+                    diag = self.diag or self._diag,
+                    device_id = self:_resolveDeviceId(),
                     books = type(ctx) == "table" and ctx.books or nil,
                     index = type(ctx) == "table" and ctx.index or nil,
                     series = type(ctx) == "table" and ctx.series or nil,
                     ui_manager = self.ui_manager,
+                    on_open_next_comic = function(next_book, next_ctx)
+                        return self:openBook(next_book, next_ctx)
+                    end,
                 }
                 return bridge:openEpub(book_obj, epub_ctx)
             end
@@ -1205,10 +1267,11 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 books = type(ctx) == "table" and ctx.books or nil,
                 book_index = type(ctx) == "table" and ctx.index or nil,
                 series = type(ctx) == "table" and ctx.series or nil,
+                plugin = self.plugin,
                 api_client = self.api_client,
                 storage = self._storage,
                 storage_opts = self.storage_opts,
-                diag = self._diag,
+                diag = self.diag or self._diag,
                 device_id = self.device_id,
                 is_admin = self.is_admin == true,
                 screen = self.screen,
@@ -1222,10 +1285,11 @@ function ShellCatalogIO.attach(EinkShell, deps)
             if reader then
                 if type(reader.open) == "function" then
                     reader:open()
-                end
-                local ui_mgr = self:_getUIManager()
-                if ui_mgr and type(ui_mgr.show) == "function" then
-                    ui_mgr:show(reader)
+                else
+                    local ui_mgr = self:_getUIManager()
+                    if ui_mgr and type(ui_mgr.show) == "function" then
+                        ui_mgr:show(reader)
+                    end
                 end
                 return reader
             end
@@ -1257,10 +1321,21 @@ function ShellCatalogIO.attach(EinkShell, deps)
 
     function EinkShell:_handleLockscreenCoverToggled(enabled)
         self.lockscreen_manga_cover = (enabled ~= false)
-        if not self.lockscreen_manga_cover
-            and type(self.plugin) == "table"
-            and type(self.plugin.restoreLockscreenCover) == "function" then
-            pcall(self.plugin.restoreLockscreenCover, self.plugin)
+        if type(self.plugin) == "table" then
+            if not self.lockscreen_manga_cover
+                and type(self.plugin.restoreLockscreenCover) == "function" then
+                pcall(self.plugin.restoreLockscreenCover, self.plugin)
+            elseif self.lockscreen_manga_cover
+                and type(self.plugin.applyLockscreenCover) == "function" then
+                local has_cover = true
+                if self._storage and type(self._storage.findActiveScreensaverCover) == "function" then
+                    local ok_c, cp = pcall(self._storage.findActiveScreensaverCover, self.storage_opts)
+                    has_cover = ok_c and type(cp) == "string" and cp ~= ""
+                end
+                if has_cover then
+                    pcall(self.plugin.applyLockscreenCover, self.plugin)
+                end
+            end
         end
     end
 
@@ -1285,6 +1360,10 @@ function ShellCatalogIO.attach(EinkShell, deps)
             }
         else
             self:_loadConfigAndPrefs()
+        end
+        local diag = self.diag or self._diag
+        if type(diag) == "table" and type(diag.invalidateSecretsCache) == "function" then
+            pcall(diag.invalidateSecretsCache, diag)
         end
         if self.api_client and type(self.api_client.applyAuthConfig) == "function" then
             self.api_client:applyAuthConfig(self.auth)

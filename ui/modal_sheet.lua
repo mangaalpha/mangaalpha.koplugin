@@ -904,6 +904,8 @@ function ModalSheet.showChoiceDialog(opts)
     end
 
     function dialog:setPage(p)
+        local prev_w = self._box_size and self._box_size.w or 0
+        local prev_h = self._box_size and self._box_size.h or 0
         local tp = #self._choice_pages
         local target = math.max(1, math.min(tp, math.floor(tonumber(p) or 1)))
         self._choice_page = target
@@ -915,7 +917,13 @@ function ModalSheet.showChoiceDialog(opts)
         H.syncFocusSelection(self)
         local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
         if type(ui) == "table" and type(ui.setDirty) == "function" and self._shown_on_ui then
-            ui:setDirty(self, "ui")
+            local shrank = self._box_size
+                and ((prev_h > 0 and self._box_size.h < prev_h) or (prev_w > 0 and self._box_size.w < prev_w))
+            if shrank then
+                ui:setDirty("all", "ui")
+            else
+                ui:setDirty(self, "ui")
+            end
         end
         return target
     end
@@ -1184,9 +1192,18 @@ function ModalSheet.showJumpPageDialog(opts)
     dialog._fresh_input = true
 
     local function markJumpDirty()
+        local prev_w = dialog._box_size and dialog._box_size.w or 0
+        local prev_h = dialog._box_size and dialog._box_size.h or 0
+        dialog:_recomputeSize()
         local ui = dialog._shown_on_ui or H.getUIManager(dialog.ui_manager)
         if type(ui) == "table" and type(ui.setDirty) == "function" and dialog._shown_on_ui then
-            ui:setDirty(dialog, "ui")
+            local shrank = dialog._box_size
+                and ((prev_h > 0 and dialog._box_size.h < prev_h) or (prev_w > 0 and dialog._box_size.w < prev_w))
+            if shrank then
+                ui:setDirty("all", "ui")
+            else
+                ui:setDirty(dialog, "ui")
+            end
         end
     end
 
@@ -1270,7 +1287,6 @@ function ModalSheet.showJumpPageDialog(opts)
             self.error_message = res
             body.error_message = res
             body:_recomputeSize()
-            self:_recomputeSize()
             markJumpDirty()
             return false, res
         end

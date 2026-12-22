@@ -172,7 +172,6 @@ local ok_all, err_all = xpcall(function()
         -- 1. P0-1, P0-2, P0-3: REAL KOReader Event:new("Gesture", ...) on EinkShell
         -- ================================================================
         local selected_series = nil
-        local opened_settings = false
         local shell = EinkShell:new{
             api_client = api_client,
             storage = Storage,
@@ -187,33 +186,19 @@ local ok_all, err_all = xpcall(function()
         assert(type(shell._ordered_touch_zones) == "table", "P0-2: EinkShell must initialize _ordered_touch_zones")
         shell:paintTo(bb, 0, 0)
 
-        -- P0-2: Tapping blank area inside header title / outside buttons MUST NOT crash InputContainer:onGesture!
-        local header = shell._header_widget
-        assert(header ~= nil and header.dimen ~= nil, "P0-3: MonoHeader must be painted")
-        shell:handleEvent(makeTapEvent(header.dimen.x + math.floor(header.dimen.w * 0.5), header.dimen.y + 2))
-
-        -- P0-3: Verify MonoHeader right_widgets (搜索/设置/退出) rendered and respond to REAL Gesture tap!
-        assert(type(header.right_widgets) == "table" and #header.right_widgets >= 2,
-            "P0-3: MonoHeader must paint & record right_widgets")
-        local orig_open_settings = shell.openSettings
-        shell.openSettings = function()
-            opened_settings = true
+        -- Verify top StatusBarWidget & on-demand sub-bar painted cleanly; blank-area taps must NOT crash!
+        local status_bar = shell._status_bar
+        assert(status_bar ~= nil and status_bar.dimen ~= nil and status_bar.dimen.w > 0 and status_bar.dimen.h > 0,
+            "P0-3: StatusBarWidget must be painted with valid dimen")
+        assert(type(status_bar.left_text) == "string" and status_bar.left_text ~= "",
+            "P0-3: StatusBarWidget must populate clock left_text")
+        assert(type(status_bar.right_text) == "string" and status_bar.right_text:find("Wi-Fi", 1, true) ~= nil,
+            "P0-3: StatusBarWidget must populate Wi-Fi status right_text")
+        shell:handleEvent(makeTapEvent(status_bar.dimen.x + math.floor(status_bar.dimen.w * 0.5), status_bar.dimen.y + 2))
+        if shell._sub_bar_widget and shell._sub_bar_widget.dimen then
+            local sb = shell._sub_bar_widget.dimen
+            shell:handleEvent(makeTapEvent(sb.x + math.floor(sb.w * 0.8), sb.y + math.floor(sb.h * 0.5)))
         end
-        local settings_btn = nil
-        for _, btn in ipairs(header.right_widgets) do
-            if btn and tostring(btn.text or ""):find("设置", 1, true) then
-                settings_btn = btn
-                break
-            end
-        end
-        assert(settings_btn ~= nil and settings_btn.dimen and settings_btn.dimen.w > 0,
-            "P0-3: Settings button must be painted inside MonoHeader with valid screen dimen")
-        local handled_hdr = shell:handleEvent(makeTapEvent(
-            settings_btn.dimen.x + settings_btn.dimen.w / 2,
-            settings_btn.dimen.y + settings_btn.dimen.h / 2
-        ))
-        assert(handled_hdr and opened_settings, "P0-3: Real Gesture tap on MonoHeader Settings button must fire")
-        shell.openSettings = orig_open_settings
 
         -- P0-1: Real Gesture tap on first cover card in StaticGrid!
         local grid = shell.grid
@@ -241,9 +226,50 @@ local ok_all, err_all = xpcall(function()
         local handled_next = shell:handleEvent(makeTapEvent(nb.x + nb.w / 2, nb.y + nb.h / 2))
         assert(handled_next and shell.ui_page == 2, "P0-1: Real Gesture tap on PagerBar Next must advance to page 2")
 
-        -- P1-2 Shell: onShowingReader closes shell cleanly!
+        -- P0-3: Real Gesture tap on bottom 6th Tab ("设置") switches to embedded SettingsView + top-row "退出 MangaAlpha"!
+        shell:paintTo(bb, 0, 0)
+        assert(type(shell._tab_buttons) == "table" and #shell._tab_buttons == 6,
+            "P0-3: EinkShell bottom bar must render 6 tabs")
+        local settings_tab_btn = shell._tab_buttons[6]
+        assert(settings_tab_btn ~= nil and tostring(settings_tab_btn.text or ""):find("设置", 1, true) ~= nil,
+            "P0-3: 6th Tab button must be Settings")
+        assert(settings_tab_btn.dimen and settings_tab_btn.dimen.w > 0 and settings_tab_btn.dimen.y + settings_tab_btn.dimen.h <= sh,
+            "P0-3: 6th Tab button must be painted inside screen bounds")
+        local handled_tab = shell:handleEvent(makeTapEvent(
+            settings_tab_btn.dimen.x + settings_tab_btn.dimen.w / 2,
+            settings_tab_btn.dimen.y + settings_tab_btn.dimen.h / 2
+        ))
+        assert(handled_tab and shell.active_tab == "settings" and shell._embedded_settings ~= nil,
+            "P0-3: Real Gesture tap on 6th Tab must activate embedded SettingsView")
+        assert(shell._embedded_settings.embedded == true and shell._embedded_settings.key_events_enabled == false,
+            "P0-3: Embedded SettingsView must disable its own FocusManager key interception")
+
+        shell:paintTo(bb, 0, 0)
+        local exit_btn = shell._embedded_settings._exit_app_button
+        assert(exit_btn ~= nil and exit_btn.dimen and exit_btn.dimen.w > 0 and exit_btn.dimen.h > 0,
+            "P0-3: Embedded SettingsView top-row '退出 MangaAlpha' button must be painted with valid dimen")
         local prev_closed_cnt = #closed_widgets
-        shell:onShowingReader()
+        local handled_exit = shell:handleEvent(makeTapEvent(
+            exit_btn.dimen.x + exit_btn.dimen.w / 2,
+            exit_btn.dimen.y + exit_btn.dimen.h / 2
+        ))
+        assert(handled_exit and shell._exited == true and #closed_widgets == prev_closed_cnt + 1,
+            "P0-3: Real Gesture tap on embedded '退出 MangaAlpha' must exit and close EinkShell")
+
+        -- P1-2 Shell: onShowingReader closes shell cleanly!
+        local shell_for_reader = EinkShell:new{
+            api_client = api_client,
+            storage = Storage,
+            storage_opts = storage_opts,
+            diag = diag,
+            device_id = "kobo-aura-one-cp-k4",
+            network_mgr = { isConnected = function() return true end, runWhenConnected = function(_s, cb) return cb() end },
+            screen = Screen,
+            device = Device,
+            ui_manager = mock_ui_mgr,
+        }
+        prev_closed_cnt = #closed_widgets
+        shell_for_reader:onShowingReader()
         assert(#closed_widgets == prev_closed_cnt + 1, "P1-2: EinkShell:onShowingReader must close shell")
 
         -- ================================================================

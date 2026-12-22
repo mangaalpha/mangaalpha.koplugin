@@ -1723,5 +1723,191 @@ describe("Wave K-2 SetupLoginView & EinkShell", function()
             assert.is_true(layout.page_size >= 6)
             shell:onCloseWidget()
         end)
+
+        it("invalidates DiagLogger cache for single-label host, routes openBook/exit_to_native, and hardens covers/focus", function()
+            local DiagLogger = require("diag_logger")
+            local ShellFallbacks = require("ui/shell_fallbacks")
+
+            -- 1. [A-P0-1] Pre-pairing log caches empty secrets; pairing http://mynas:8080 must invalidate cache & redact!
+            local diag = DiagLogger.new({
+                secrets_provider = function()
+                    local cfg = Storage.loadConfig(storage_opts)
+                    return { api_key = cfg.auth.api_key, server_url = cfg.auth.server_url }
+                end,
+            })
+            diag:record("INFO", "boot", "before pairing")
+            assert.is_true(diag._secrets_cache_loaded)
+
+            local ui_mgr = makeMockUIManager()
+            local net_mgr = makeMockNetworkMgr(true)
+            local cover_enqueues = {}
+            local pending_covers = {}
+            local pool = HttpWorker.Pool.new({
+                max_workers = 4,
+                transport = function(req, cbs)
+                    if req.url:match("/admin/api/auth/status$") then
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = '{"authenticated":true}' })
+                    elseif req.url:match("/api/v1/libraries$") then
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = "[]" })
+                    elseif req.url:match("/admin/api/bookshelf/series") then
+                        -- Two cards sharing identical thumbnail_id to exercise [A-P2-4] in-flight dedup!
+                        cbs.on_done({
+                            ok = true,
+                            status = 200,
+                            headers = {},
+                            body = '{"content":[{"id":"c1","name":"一","thumbnail_kind":"series","thumbnail_id":"shared-1"},'
+                                .. '{"id":"c2","name":"二","thumbnail_kind":"series","thumbnail_id":"shared-1"}],"totalPages":1}',
+                        })
+                    elseif req.url:match("/thumbnail") then
+                        cover_enqueues[#cover_enqueues + 1] = req
+                        pending_covers[#pending_covers + 1] = cbs
+                        return { cancel = function() end }
+                    else
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = "{}" })
+                    end
+                end,
+            })
+            local api_client = ApiClient.new({ pool = pool })
+
+            -- Persist exit_to_native = false on kobo-test-dev to verify [A-P1-6].
+            local cfg0 = Storage.loadConfig(storage_opts)
+            Storage.ensureDeviceNode(cfg0, "kobo-test-dev").device_prefs.exit_to_native = false
+            assert.is_true(Storage.saveConfig(cfg0, storage_opts))
+
+            local applied_cards = {}
+            local touched_paths = {}
+            local orig_touch = Storage.touchCoverCache
+            Storage.touchCoverCache = function(path)
+                touched_paths[#touched_paths + 1] = path
+                return orig_touch(path)
+            end
+            local ok_inner, err_inner = pcall(function()
+                local shell = EinkShell:new{
+                    plugin = { name = "mangaalpha_sentinel" },
+                    diag = diag,
+                    storage = Storage,
+                    storage_opts = storage_opts,
+                    launcher = Launcher,
+                    http_worker = HttpWorker,
+                    api_client = api_client,
+                    ui_manager = ui_mgr,
+                    network_mgr = net_mgr,
+                    device = makeMockDevice(true),
+                    direct_launch = true,
+                    decode_cover_fn = function(_p, item)
+                        applied_cards[#applied_cards + 1] = item.id
+                        return makeFakeBlitbuffer(item.id)
+                    end,
+                }
+                assert.are.equal("setup", shell.mode)
+                assert.are.equal(diag, shell.setup_view.diag)
+
+                -- Pair via SetupLoginView:submitApiKeyLogin with custom single-label host http://mynas:8080
+                shell.setup_view:submitApiKeyLogin("http://mynas:8080", "fk115_secret_99", false)
+                assert.are.equal("shelf", shell.mode)
+                diag:record("ERROR", "net", "connect failed to http://mynas:8080/api key=fk115_secret_99")
+                local report = diag:buildProbePayload({ include_crash_log = false }).report
+                assert.is_nil(report:find("mynas", 1, true))
+                assert.is_nil(report:find("fk115_secret_99", 1, true))
+                assert.is_truthy(report:find("[REDACTED_HOST]", 1, true))
+
+                -- [A-P2-4] Two items sharing same cache_path coalesced into 1 HTTP request & applied to both!
+                assert.are.equal(1, #cover_enqueues)
+                pending_covers[1].on_done({ ok = true, status = 200, headers = {}, body = "\255\216\255\217JPG" })
+                assert.are.same({ "c1", "c2" }, applied_cards)
+
+                -- [A-P2-2] Reloading hits disk cache and calls Storage.touchCoverCache!
+                shell:loadCurrentTab()
+                assert.is_true(#touched_paths >= 2)
+
+                -- [A-P1-7] onSuspend cancels pending retry timers & grid coalescer
+                local coalescer_cancelled = false
+                shell.grid.coalescer = { cancel = function() coalescer_cancelled = true end }
+                local dummy_timer = function() end
+                shell._pending_retry_timers[dummy_timer] = true
+                shell:onSuspend()
+                assert.is_true(coalescer_cancelled)
+                assert.is_nil(next(shell._pending_retry_timers))
+
+                -- [A-P1-4] Out-of-bounds focus selection gets clamped after rebuild
+                shell.selected = { x = 99, y = 99 }
+                shell:_rebuildShelfUI()
+                assert.is_true(shell.selected.y >= 1 and shell.selected.y <= #shell.layout)
+                assert.is_true(shell.selected.x >= 1 and shell.selected.x <= #shell.layout[shell.selected.y])
+
+                -- [A-P1-1] openBook passes plugin to StreamReader (no duplicate ui_mgr:show) & epub_ctx
+                local sr_opts, sr_open_calls = nil, 0
+                local epub_open_ctx = nil
+                local saved_sr = package.loaded["reader/stream_reader"]
+                local saved_eb = package.loaded["reader/native_epub_bridge"]
+                package.loaded["reader/stream_reader"] = {
+                    new = function(opts)
+                        sr_opts = opts
+                        return { open = function() sr_open_calls = sr_open_calls + 1 end }
+                    end,
+                }
+                package.loaded["reader/native_epub_bridge"] = {
+                    isTextOrDrmEpub = function(b) return b.is_epub == true end,
+                    openEpub = function(_s, _b, ctx) epub_open_ctx = ctx; return true end,
+                }
+                local shown_before = #ui_mgr.shown
+                shell:openBook({ id = "cbz-1" })
+                assert.are.equal(shell.plugin, sr_opts.plugin)
+                assert.are.equal(1, sr_open_calls)
+                assert.are.equal(shown_before, #ui_mgr.shown)
+
+                shell:openBook({ id = "epub-1", is_epub = true })
+                assert.are.equal(shell.plugin, epub_open_ctx.plugin)
+                assert.are.equal("kobo-test-dev", epub_open_ctx.device_id)
+                assert.is_function(epub_open_ctx.on_open_next_comic)
+                package.loaded["reader/stream_reader"] = saved_sr
+                package.loaded["reader/native_epub_bridge"] = saved_eb
+
+                -- [A-P1-8] Transient widgets freed on rebuild & close without touching reused self.grid
+                local tw_freed, grid_freed = 0, 0
+                shell._transient_widgets = { { free = function() tw_freed = tw_freed + 1 end } }
+                shell.grid.free = function() grid_freed = grid_freed + 1 end
+                shell:_rebuildShelfUI()
+                assert.are.equal(1, tw_freed)
+                assert.are.equal(0, grid_freed)
+
+                -- [A-P1-6] exit_to_native = false routes direct_launch exit to return_fm (no quit)
+                Launcher.state.direct_launch = true
+                assert.are.equal("return_fm", shell:exitBookshelf())
+                assert.are.same({}, ui_mgr.quit_codes)
+
+                -- Standalone SetupLoginView:exitView also respects persisted exit_to_native = false
+                local standalone_setup = SetupLoginView:new{
+                    storage = Storage,
+                    storage_opts = storage_opts,
+                    launcher = Launcher,
+                    ui_manager = ui_mgr,
+                    device = makeMockDevice(true),
+                    direct_launch = true,
+                }
+                assert.are.equal("return_fm", standalone_setup:exitView())
+                assert.are.same({}, ui_mgr.quit_codes)
+
+                -- [A-P1-3] H.safeFreeBlitbuffer frees LuaJIT FFI cdata
+                local ffi = require("ffi")
+                local cdata_freed = 0
+                local ct = ffi.metatype("struct { int v; }", {
+                    __index = { free = function() cdata_freed = cdata_freed + 1 end },
+                })
+                ShellFallbacks.H.safeFreeBlitbuffer(ct(1))
+                assert.are.equal(1, cdata_freed)
+
+                -- [A-P2-5] EinkShell:_resolveDeviceId falls back to Device.model -> "default-device"
+                local saved_grs = _G.G_reader_settings
+                _G.G_reader_settings = nil
+                local sh_model = setmetatable({ device = { model = "KoboClaraBW" } }, { __index = EinkShell })
+                assert.are.equal("KoboClaraBW", sh_model:_resolveDeviceId())
+                local sh_def = setmetatable({ device = false }, { __index = EinkShell })
+                assert.are.equal("default-device", sh_def:_resolveDeviceId())
+                _G.G_reader_settings = saved_grs
+            end)
+            Storage.touchCoverCache = orig_touch
+            assert.is_true(ok_inner, tostring(err_inner))
+        end)
     end)
 end)

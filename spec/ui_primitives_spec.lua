@@ -1268,4 +1268,99 @@ describe("KOReader two-arg InputContainer:onGesture(nil, ev) dispatch regression
         assert.is_true(dispatchKoGesture(sheet, "TapSelect", centerOf(sheet.close_button.dimen)))
         assert.is_true(sheet_closed)
     end)
+
+    it("adds EinkPagerBar:getFocusLayout, dirties all on MonoDialog shrink, and routes StaticGrid default flush", function()
+        -- 1. [A-P1-4] EinkPagerBar:getFocusLayout() returns non-empty 2D row
+        local bar = Widgets.EinkPagerBar:new{ page = 1, total_pages = 3, width = 600 }
+        local bar_focus = bar:getFocusLayout()
+        assertZeroEmptyFocusRows(bar_focus)
+        assert.are.equal(1, #bar_focus)
+        assert.are.same(bar:getFocusRow(), bar_focus[1])
+
+        -- 2. [A-P2-5] StaticGrid default on_flush calls ui:setDirty(show_parent or "all", "ui", rect)
+        local sched = makeFakeScheduler(0)
+        local parent_sentinel = { name = "parent_shell" }
+        local layout = Widgets.computeGridLayout(Theme.getScreenMetrics({ w = 600, h = 800, dpi = 167 }), "standard", {
+            content_w = 600,
+            content_h = 620,
+        })
+        local grid_with_parent = Widgets.StaticGrid:new{
+            items = { { id = "g1", title = "A" } },
+            layout = layout,
+            show_parent = parent_sentinel,
+            ui_manager = sched.ui,
+            clock = sched.clock,
+        }
+        grid_with_parent:setCoverBlitbuffer("g1", makeMockBlitbuffer(100, 140))
+        sched.advance(0.20)
+        assert.are.equal(1, #sched.ui.dirty)
+        assert.are.equal(parent_sentinel, sched.ui.dirty[1].widget)
+        assert.are.equal("ui", sched.ui.dirty[1].mode)
+
+        local grid_no_parent = Widgets.StaticGrid:new{
+            items = { { id = "g2", title = "B" } },
+            layout = layout,
+            ui_manager = sched.ui,
+            clock = sched.clock,
+        }
+        grid_no_parent:setCoverBlitbuffer("g2", makeMockBlitbuffer(100, 140))
+        sched.advance(0.20)
+        assert.are.equal(2, #sched.ui.dirty)
+        assert.are.equal("all", sched.ui.dirty[2].widget)
+        assert.are.equal("ui", sched.ui.dirty[2].mode)
+
+        -- 3. [A-P1-5] showChoiceDialog shrinking on shorter last page triggers ui:setDirty("all", "ui")
+        local dlg_dirty = {}
+        local fake_ui = {
+            show = function() end,
+            close = function() end,
+            setDirty = function(_self, target, mode)
+                dlg_dirty[#dlg_dirty + 1] = { target = target, mode = mode }
+            end,
+        }
+        local choices = {}
+        for i = 1, 7 do
+            choices[i] = { label = "选项 " .. i, value = i }
+        end
+        local choice_dlg = ModalSheet.showChoiceDialog({
+            title = "选择",
+            choices = choices,
+            max_height = 420,
+            ui_manager = fake_ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+        })
+        assert.is_true(choice_dlg:getPageCount() >= 2)
+        local p1_h = choice_dlg._box_size.h
+        choice_dlg:setPage(choice_dlg:getPageCount())
+        assert.is_true(choice_dlg._box_size.h < p1_h)
+        assert.are.equal("all", dlg_dirty[#dlg_dirty].target)
+        assert.are.equal("ui", dlg_dirty[#dlg_dirty].mode)
+        choice_dlg:setPage(1)
+        assert.are.equal(choice_dlg, dlg_dirty[#dlg_dirty].target)
+
+        -- 4. [A-P1-5] showJumpPageDialog growing on validation error and shrinking when cleared triggers "all"
+        local jump_dirty = {}
+        local jump_ui = {
+            show = function() end,
+            close = function() end,
+            setDirty = function(_self, target, mode)
+                jump_dirty[#jump_dirty + 1] = { target = target, mode = mode }
+            end,
+        }
+        local jump_dlg = ModalSheet.showJumpPageDialog({
+            current_page = 1,
+            total_pages = 20,
+            ui_manager = jump_ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+        })
+        local base_h = jump_dlg._box_size.h
+        jump_dlg:setInput("99")
+        assert.is_false((jump_dlg:confirm()))
+        assert.is_true(jump_dlg._box_size.h > base_h)
+        assert.are.equal(jump_dlg, jump_dirty[#jump_dirty].target)
+        jump_dlg:appendDigit("5")
+        assert.are.equal(base_h, jump_dlg._box_size.h)
+        assert.are.equal("all", jump_dirty[#jump_dirty].target)
+        assert.are.equal("ui", jump_dirty[#jump_dirty].mode)
+    end)
 end)

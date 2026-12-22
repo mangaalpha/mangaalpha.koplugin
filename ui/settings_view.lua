@@ -86,8 +86,16 @@ function SettingsView:init()
     self._ordered_touch_zones = self._ordered_touch_zones or {}
     self._zones = self._zones or {}
     self.ges_events = self.ges_events or {}
+    self.embedded = (self.embedded == true)
+    if self.embedded then
+        self.key_events_enabled = false
+    end
     if type(FocusManagerBase.init) == "function" then
         FocusManagerBase.init(self)
+    end
+    if self.embedded then
+        self.key_events_enabled = false
+        self.key_events = {}
     end
 
     self._is_settings_view = true
@@ -95,7 +103,6 @@ function SettingsView:init()
     self._sub_page = 1
     self._sub_pages = {}
     self.rendered_texts = {}
-    self.embedded = (self.embedded == true)
     self.covers_fullscreen = (not self.embedded)
     if self.show_top_actions == nil then
         self.show_top_actions = self.embedded
@@ -184,6 +191,11 @@ function SettingsView:setViewport(w, h)
 end
 
 function SettingsView:_initKeyEvents()
+    if self.embedded == true then
+        self.key_events_enabled = false
+        self.key_events = {}
+        return
+    end
     local back_group = { "Back" }
     local pg_fwd_group = { "RPgFwd", "LPgFwd" }
     local pg_back_group = { "RPgBack", "LPgBack" }
@@ -377,7 +389,70 @@ function SettingsView:_paginateBlocks(blocks, body_h)
     return pages
 end
 
+function SettingsView:_freeTransientTree()
+    local freed = {}
+    local function safeFreeWidget(w)
+        if type(w) ~= "table" or freed[w] then
+            return
+        end
+        freed[w] = true
+        if type(w.free) == "function" then
+            pcall(w.free, w)
+        end
+    end
+
+    local root = self[1]
+    local root_has_free = type(root) == "table" and type(root.free) == "function"
+    local visible_widgets = {}
+    if root_has_free and type(self._visible_blocks) == "table" then
+        for i = 1, #self._visible_blocks do
+            local blk = self._visible_blocks[i]
+            if type(blk) == "table" and type(blk.widget) == "table" then
+                visible_widgets[blk.widget] = true
+            end
+        end
+    end
+
+    if type(self._all_page_blocks) == "table" then
+        for i = 1, #self._all_page_blocks do
+            local blk = self._all_page_blocks[i]
+            if type(blk) == "table" and type(blk.widget) == "table" then
+                if not (root_has_free and visible_widgets[blk.widget]) then
+                    safeFreeWidget(blk.widget)
+                end
+            end
+        end
+    end
+
+    if root_has_free then
+        safeFreeWidget(root)
+    end
+    self._all_page_blocks = nil
+    self._visible_blocks = nil
+    self[1] = nil
+end
+
+function SettingsView:_clampFocusSelection()
+    local layout = self.layout
+    if type(layout) ~= "table" or #layout == 0 then
+        self.selected = { x = 1, y = 1 }
+        return
+    end
+    local cur_y = (type(self.selected) == "table" and tonumber(self.selected.y)) or 1
+    local cur_x = (type(self.selected) == "table" and tonumber(self.selected.x)) or 1
+    cur_y = math.max(1, math.min(#layout, math.floor(cur_y)))
+    local row = layout[cur_y]
+    if type(row) ~= "table" or #row == 0 then
+        cur_y = 1
+        row = layout[1]
+    end
+    local max_x = (type(row) == "table" and #row > 0) and #row or 1
+    cur_x = math.max(1, math.min(max_x, math.floor(cur_x)))
+    self.selected = { x = cur_x, y = cur_y }
+end
+
 function SettingsView:rebuild()
+    self:_freeTransientTree()
     self.metrics = self.theme.getScreenMetrics(self.screen)
     local view_w, view_h = self:_resolveViewportSize()
     if self.theme.newGeom then
@@ -566,6 +641,7 @@ function SettingsView:rebuild()
     self:_recordText(self.status_text or self.footer_hint)
     self[1] = Util.buildRootTree(self, visible_blocks)
     self.layout = self:getFocusLayout()
+    self:_clampFocusSelection()
     if type(self.on_rebuild) == "function" then
         self.on_rebuild(self)
     end
@@ -670,10 +746,19 @@ function SettingsView:setDevicePref(key, value)
     if key == "lockscreen_manga_cover" then
         if type(self.on_lockscreen_cover_toggled) == "function" then
             self.on_lockscreen_cover_toggled(norm_val)
-        elseif norm_val == false
-            and type(self.plugin) == "table"
-            and type(self.plugin.restoreLockscreenCover) == "function" then
-            pcall(self.plugin.restoreLockscreenCover, self.plugin)
+        elseif type(self.plugin) == "table" then
+            if norm_val == false and type(self.plugin.restoreLockscreenCover) == "function" then
+                pcall(self.plugin.restoreLockscreenCover, self.plugin)
+            elseif norm_val == true and type(self.plugin.applyLockscreenCover) == "function" then
+                local has_cover = true
+                if self.storage and type(self.storage.findActiveScreensaverCover) == "function" then
+                    local ok_c, cp = pcall(self.storage.findActiveScreensaverCover, self.storage_opts)
+                    has_cover = ok_c and type(cp) == "string" and cp ~= ""
+                end
+                if has_cover then
+                    pcall(self.plugin.applyLockscreenCover, self.plugin)
+                end
+            end
         end
     elseif key == "keep_wifi_alive" then
         if type(self.on_keep_wifi_alive_toggled) == "function" then
@@ -736,6 +821,9 @@ function SettingsView:importUsbAuth()
     local res = self.usb_auth.scanAndImport(scan_opts)
     if type(res) == "table" and res.imported and type(res.auth) == "table" then
         self.config = self:_loadConfigSafe()
+        if type(self.diag) == "table" and type(self.diag.invalidateSecretsCache) == "function" then
+            pcall(self.diag.invalidateSecretsCache, self.diag)
+        end
         if self.api_client and type(self.api_client.applyAuthConfig) == "function" then
             self.api_client:applyAuthConfig(res.auth)
         end
@@ -830,6 +918,9 @@ function SettingsView:logout(confirmed, cb)
         final_ok, final_err = ok, err
 
         self.config = self:_loadConfigSafe()
+        if type(self.diag) == "table" and type(self.diag.invalidateSecretsCache) == "function" then
+            pcall(self.diag.invalidateSecretsCache, self.diag)
+        end
         if self.api_client and type(self.api_client.setApiKey) == "function" then
             self.api_client:setApiKey("")
         end
@@ -1312,6 +1403,7 @@ end
 
 function SettingsView:onCloseWidget()
     self._closed = true
+    self:_freeTransientTree()
 end
 
 return SettingsView

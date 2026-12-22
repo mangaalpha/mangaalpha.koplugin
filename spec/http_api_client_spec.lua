@@ -1563,4 +1563,151 @@ describe("HttpWorker foreground Wi-Fi keepalive controller (AT-12)", function()
         assert.are.equal(0, #scheduled)
         assert.is_false(debounce_called)
     end)
+
+    it("resolves keepalive params from opts.api_client dynamically and honors opts.enabled + setEnabled()", function()
+        local fake_now = 2000
+        local scheduled = {}
+        local unscheduled_count = 0
+        local fake_ui = {
+            scheduleIn = function(_self, delay, cb)
+                scheduled[#scheduled + 1] = { delay = delay, cb = cb }
+            end,
+            unschedule = function(_self, cb)
+                unscheduled_count = unscheduled_count + 1
+                for i = #scheduled, 1, -1 do
+                    if scheduled[i].cb == cb then
+                        table.remove(scheduled, i)
+                    end
+                end
+            end,
+        }
+        local fake_net = { isConnected = function() return true end }
+        local enqueued = {}
+        local pool = HttpWorker.Pool.new({
+            max_workers = 2,
+            clock = function() return fake_now end,
+            transport = function(req_opts, cbs)
+                enqueued[#enqueued + 1] = req_opts
+                cbs.on_done({ ok = true, status = 200, body = "ok" })
+            end,
+        })
+        local api_client = {
+            server_url = "https://nas-one.example.com:8443/base",
+            pool = pool,
+            insecure_tls = true,
+            custom_cafile = "/etc/ssl/ca-one.pem",
+        }
+
+        -- Created with enabled = false: start() does NOT schedule and tickNow() returns disabled.
+        local ctrl = HttpWorker.createWifiKeepaliveController({
+            api_client = api_client,
+            enabled = false,
+            ui_manager = fake_ui,
+            network_mgr = fake_net,
+            clock_fn = function() return fake_now end,
+        })
+        ctrl:start()
+        assert.is_false(ctrl:isRunning())
+        assert.are.equal(0, #scheduled)
+        local ok_dis, reason_dis = ctrl:tickNow()
+        assert.is_false(ok_dis)
+        assert.are.equal("disabled", reason_dis)
+
+        -- setEnabled(true) immediately schedules timer and resolves url/pool/tls from api_client.
+        assert.is_true(ctrl:setEnabled(true))
+        assert.is_true(ctrl:isRunning())
+        assert.are.equal(1, #scheduled)
+        assert.is_true((ctrl:tickNow()))
+        assert.are.equal(1, #enqueued)
+        assert.are.equal("https://nas-one.example.com:8443/health", enqueued[1].url)
+        assert.is_true(enqueued[1].insecure_tls)
+        assert.are.equal("/etc/ssl/ca-one.pem", enqueued[1].custom_cafile)
+
+        -- Switching server on api_client is picked up dynamically on next idle tick.
+        fake_now = 2100
+        api_client.server_url = "https://nas-two.example.com:9443"
+        api_client.insecure_tls = false
+        api_client.custom_cafile = nil
+        assert.is_true((ctrl:tickNow()))
+        assert.are.equal(2, #enqueued)
+        assert.are.equal("https://nas-two.example.com:9443/health", enqueued[2].url)
+        assert.is_false(enqueued[2].insecure_tls)
+        assert.is_nil(enqueued[2].custom_cafile)
+
+        -- setEnabled(false) immediately cancels timer and blocks ticks.
+        assert.is_false(ctrl:setEnabled(false))
+        assert.is_false(ctrl:isRunning())
+        assert.are.equal(0, #scheduled)
+        assert.is_true(unscheduled_count >= 1)
+        fake_now = 2200
+        local ok_off, reason_off = ctrl:tickNow()
+        assert.is_false(ok_off)
+        assert.are.equal("disabled", reason_off)
+    end)
+
+    it("isolates resume_from=0 streaming temp files per PID and reaps residual zombies on Pool:closeAll()", function()
+        -- 1. PID-isolated .<pid>.part temp file when resume_from == 0
+        local sink_path = makeTempFilePath("_pid_iso.img")
+        local observed_part_exists = false
+        local expected_pid_part = sink_path .. ".4242.part"
+        local res = HttpWorker.requestSync({
+            url = "http://192.168.1.100:8080/cover",
+            sink_path = sink_path,
+            _posix = { getpid = function() return 4242 end },
+            _http = {
+                request = function(req)
+                    req.sink("IMAGE_BYTES")
+                    req.sink(nil)
+                    local fh = io.open(expected_pid_part, "rb")
+                    if fh then
+                        observed_part_exists = true
+                        fh:close()
+                    end
+                    return 1, 200, { ["content-length"] = "11" }
+                end,
+            },
+        })
+        local final_content = readAllFile(sink_path)
+        local leftover_pid_part = readAllFile(expected_pid_part)
+        os.remove(sink_path)
+        os.remove(expected_pid_part)
+        assert.is_true(res.ok)
+        assert.is_true(observed_part_exists)
+        assert.are.equal("IMAGE_BYTES", final_content)
+        assert.is_nil(leftover_pid_part)
+
+        -- 2. Pool:closeAll() reaps residual _zombie_pids via waitpidBlocking
+        local blocking_reaped = {}
+        local next_fd = 30
+        local pool = HttpWorker.Pool.new({
+            max_workers = 1,
+            _posix = {
+                pipe = function()
+                    local r, w = next_fd, next_fd + 1
+                    next_fd = next_fd + 2
+                    return r, w
+                end,
+                fork = function() return 7777 end,
+                getpid = function() return 1000 end,
+                setNonBlocking = function() end,
+                close = function() return 0 end,
+                kill = function() return 0 end,
+                waitpidNoHang = function() return 0 end,
+                waitpidBlocking = function(pid)
+                    blocking_reaped[#blocking_reaped + 1] = pid
+                    return pid
+                end,
+            },
+            scheduler = {
+                scheduleIn = function() end,
+                unschedule = function() end,
+                preventStandby = function() end,
+                allowStandby = function() end,
+            },
+        })
+        pool:enqueue({ url = "http://192.168.1.100:8080/slow" })
+        pool:closeAll()
+        assert.are.same({ 7777 }, blocking_reaped)
+        assert.is_nil(next(pool._zombie_pids))
+    end)
 end)

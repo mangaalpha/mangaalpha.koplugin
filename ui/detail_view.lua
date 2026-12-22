@@ -447,7 +447,10 @@ function DetailView:_loadCoversForCurrentBooks(gen)
             if ok_path and type(cache_path) == "string" then
                 if Util.fileNonEmpty(cache_path) then
                     local bb = self:_decodeCoverFile(cache_path)
-                    self:_attachCover(book.id, bb, gen)
+                    if self:_attachCover(book.id, bb, gen)
+                        and self.storage and type(self.storage.touchCoverCache) == "function" then
+                        pcall(self.storage.touchCoverCache, cache_path)
+                    end
                 else
                     self:_fetchBookCover(book, cache_path, gen, 0)
                 end
@@ -544,7 +547,34 @@ function DetailView:_buildVersionControls()
     end
 end
 
+function DetailView:_freeTransientHeader()
+    if type(self._header_frame) == "table" and type(self._header_frame.free) == "function" then
+        pcall(self._header_frame.free, self._header_frame)
+    end
+    self._header_frame = nil
+end
+
+function DetailView:_clampFocusSelection()
+    local layout = self.layout
+    if type(layout) ~= "table" or #layout == 0 then
+        self.selected = { x = 1, y = 1 }
+        return
+    end
+    local cur_y = (type(self.selected) == "table" and tonumber(self.selected.y)) or 1
+    local cur_x = (type(self.selected) == "table" and tonumber(self.selected.x)) or 1
+    cur_y = math.max(1, math.min(#layout, math.floor(cur_y)))
+    local row = layout[cur_y]
+    if type(row) ~= "table" or #row == 0 then
+        cur_y = 1
+        row = layout[1]
+    end
+    local max_x = (type(row) == "table" and #row > 0) and #row or 1
+    cur_x = math.max(1, math.min(max_x, math.floor(cur_x)))
+    self.selected = { x = cur_x, y = cur_y }
+end
+
 function DetailView:rebuild()
+    self:_freeTransientHeader()
     self.metrics = self.theme.getScreenMetrics(self.screen)
     self.series_title = Util.extractSeriesTitle(self.series, self.series_id)
     local total_count, read_count = Util.extractSeriesCounts(self.series, self.books, self.total_elements)
@@ -632,6 +662,7 @@ function DetailView:rebuild()
     }
 
     local header_frame = Util.buildHeaderFrame(self)
+    self._header_frame = header_frame
     local dpi = tonumber(self.metrics.dpi) or 160
     local dpi_scale = math.max(1.0, dpi / 160)
     local footer_h = math.ceil(64 * dpi_scale * self.text_scale)
@@ -722,6 +753,7 @@ function DetailView:rebuild()
 
     self[1] = Util.buildRootTree(self, header_frame)
     self.layout = self:getFocusLayout()
+    self:_clampFocusSelection()
 end
 
 function DetailView:_markDirty(refresh_mode, region)
@@ -1216,16 +1248,23 @@ function DetailView:getFocusLayout()
     if self.pager_bar then
         if type(self.pager_bar.getFocusLayout) == "function" then
             Util.appendNonEmptyRows(rows, self.pager_bar:getFocusLayout())
+        elseif type(self.pager_bar.getFocusRow) == "function" then
+            local row = self.pager_bar:getFocusRow()
+            if type(row) == "table" and #row > 0 then
+                Util.appendNonEmptyRows(rows, { row })
+            end
         else
             local pager_row = {}
-            if self.pager_bar.prev_button then
-                pager_row[#pager_row + 1] = self.pager_bar.prev_button
-            end
-            if self.pager_bar.jump_button then
-                pager_row[#pager_row + 1] = self.pager_bar.jump_button
-            end
-            if self.pager_bar.next_button then
-                pager_row[#pager_row + 1] = self.pager_bar.next_button
+            local candidates = {
+                self.pager_bar.prev_button,
+                self.pager_bar.page_button or self.pager_bar.jump_button,
+                self.pager_bar.next_button,
+            }
+            for i = 1, #candidates do
+                local btn = candidates[i]
+                if type(btn) == "table" and btn.enabled ~= false and btn.is_focusable ~= false then
+                    pager_row[#pager_row + 1] = btn
+                end
             end
             if #pager_row > 0 then
                 rows[#rows + 1] = pager_row
@@ -1269,6 +1308,25 @@ function DetailView:onShowingReader()
     return true
 end
 
+function DetailView:onSuspend()
+    if type(self._cover_retry_timers) == "table" then
+        for timer_cb in pairs(self._cover_retry_timers) do
+            self._cover_retry_timers[timer_cb] = nil
+            if self.ui_manager and type(self.ui_manager.unschedule) == "function" then
+                pcall(self.ui_manager.unschedule, self.ui_manager, timer_cb)
+            end
+        end
+    end
+    if self.grid then
+        if self.grid.coalescer and type(self.grid.coalescer.cancel) == "function" then
+            pcall(self.grid.coalescer.cancel, self.grid.coalescer)
+        elseif self.grid._coalescer and type(self.grid._coalescer.cancel) == "function" then
+            pcall(self.grid._coalescer.cancel, self.grid._coalescer)
+        end
+    end
+    return nil
+end
+
 function DetailView:onCloseWidget()
     if self._closed then
         return
@@ -1277,6 +1335,7 @@ function DetailView:onCloseWidget()
     self._req_gen = self._req_gen + 1
     self:_cancelInFlightTasks()
     self:_freeAllCovers()
+    self:_freeTransientHeader()
 end
 
 return DetailView

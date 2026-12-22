@@ -810,6 +810,36 @@ function Pool:cancelAll()
     return count
 end
 
+function Pool:_reapZombiesFinal(posix)
+    if not posix then
+        return
+    end
+    self:_reapZombies(posix)
+    if next(self._zombie_pids) == nil then
+        return
+    end
+    local remaining = {}
+    for pid in pairs(self._zombie_pids) do
+        remaining[#remaining + 1] = pid
+    end
+    if type(posix.waitpidBlocking) == "function" then
+        for i = 1, #remaining do
+            local pid = remaining[i]
+            local ok_w, reaped = pcall(posix.waitpidBlocking, pid)
+            if ok_w and reaped ~= 0 then
+                self._zombie_pids[pid] = nil
+            end
+        end
+    elseif type(posix.waitpidNoHang) == "function" then
+        for _attempt = 1, 8 do
+            self:_reapZombies(posix)
+            if next(self._zombie_pids) == nil then
+                break
+            end
+        end
+    end
+end
+
 --- Permanently shut down the pool, cancel tasks, unschedule timers, reap zombies, and release standby.
 function Pool:closeAll()
     self._closed = true
@@ -820,7 +850,7 @@ function Pool:closeAll()
     self._poll_scheduled = false
     local posix = self._posix or Posix.getCached()
     if posix then
-        self:_reapZombies(posix)
+        self:_reapZombiesFinal(posix)
     end
     for fd in pairs(self._active_fds) do
         self._active_fds[fd] = nil
@@ -1079,10 +1109,13 @@ function HttpWorker.createWifiKeepaliveController(opts)
     end
 
     local clock_fn = type(opts.clock_fn) == "function" and opts.clock_fn or getDefaultClock()
-    local started = false
-    local stopped = false
-    local suspended = false
-    local scheduled = false
+    local state = {
+        started = false,
+        stopped = false,
+        suspended = false,
+        scheduled = false,
+        enabled = (opts.enabled ~= false),
+    }
 
     local function resolveUIManager()
         if opts.ui_manager ~= nil then
@@ -1098,18 +1131,48 @@ function HttpWorker.createWifiKeepaliveController(opts)
         return Util.tryRequire("ui/network/manager")
     end
 
+    local function resolveApiClient()
+        if type(opts.api_client_fn) == "function" then
+            local ok_a, api_val = pcall(opts.api_client_fn)
+            if ok_a and type(api_val) == "table" then
+                return api_val
+            end
+        end
+        if type(opts.api_client) == "table" then
+            return opts.api_client
+        end
+        return nil
+    end
+
     local function resolveServerUrl()
         if type(opts.server_url_fn) == "function" then
             local ok_u, url_val = pcall(opts.server_url_fn)
-            if ok_u then
+            if ok_u and type(url_val) == "string" and url_val ~= "" then
                 return url_val
             end
             return nil
         end
-        return opts.server_url
+        if type(opts.server_url) == "string" and opts.server_url ~= "" then
+            return opts.server_url
+        end
+        local api = resolveApiClient()
+        if type(api) == "table" then
+            if type(api.getServerUrl) == "function" then
+                local ok_gu, u = pcall(api.getServerUrl, api)
+                if ok_gu and type(u) == "string" and u ~= "" then
+                    return u
+                end
+            elseif type(api.server_url) == "string" and api.server_url ~= "" then
+                return api.server_url
+            end
+        end
+        return nil
     end
 
     local function resolveEnabled()
+        if not state.enabled then
+            return false
+        end
         if type(opts.enabled_fn) == "function" then
             local ok_e, enabled_val = pcall(opts.enabled_fn)
             if not ok_e then
@@ -1129,8 +1192,19 @@ function HttpWorker.createWifiKeepaliveController(opts)
         end
         if type(opts.pool_fn) == "function" then
             local ok_p, pool_val = pcall(opts.pool_fn)
-            if ok_p then
+            if ok_p and type(pool_val) == "table" then
                 return pool_val
+            end
+        end
+        local api = resolveApiClient()
+        if type(api) == "table" then
+            if type(api.getPool) == "function" then
+                local ok_gp, p = pcall(api.getPool, api)
+                if ok_gp and type(p) == "table" then
+                    return p
+                end
+            elseif type(api.pool) == "table" then
+                return api.pool
             end
         end
         return nil
@@ -1141,7 +1215,21 @@ function HttpWorker.createWifiKeepaliveController(opts)
             local ok_i, val_i = pcall(opts.insecure_tls_fn)
             return ok_i and (val_i == true) or false
         end
-        return opts.insecure_tls == true
+        if opts.insecure_tls ~= nil then
+            return opts.insecure_tls == true
+        end
+        local api = resolveApiClient()
+        if type(api) == "table" then
+            if type(api.isInsecureTls) == "function" then
+                local ok_it, val_it = pcall(api.isInsecureTls, api)
+                return ok_it and (val_it == true) or false
+            elseif type(api.getInsecureTls) == "function" then
+                local ok_gt, val_gt = pcall(api.getInsecureTls, api)
+                return ok_gt and (val_gt == true) or false
+            end
+            return api.insecure_tls == true
+        end
+        return false
     end
 
     local function resolveCustomCafile()
@@ -1155,16 +1243,27 @@ function HttpWorker.createWifiKeepaliveController(opts)
         if type(opts.custom_cafile) == "string" and opts.custom_cafile ~= "" then
             return opts.custom_cafile
         end
+        local api = resolveApiClient()
+        if type(api) == "table" then
+            if type(api.getCustomCafile) == "function" then
+                local ok_gc, ca = pcall(api.getCustomCafile, api)
+                if ok_gc and type(ca) == "string" and ca ~= "" then
+                    return ca
+                end
+            elseif type(api.custom_cafile) == "string" and api.custom_cafile ~= "" then
+                return api.custom_cafile
+            end
+        end
         return nil
     end
 
     local timer_cb
 
     local function cancelTimer()
-        if not scheduled then
+        if not state.scheduled then
             return
         end
-        scheduled = false
+        state.scheduled = false
         local ui_mgr = resolveUIManager()
         if type(ui_mgr) == "table" and type(ui_mgr.unschedule) == "function" then
             pcall(ui_mgr.unschedule, ui_mgr, timer_cb)
@@ -1172,22 +1271,22 @@ function HttpWorker.createWifiKeepaliveController(opts)
     end
 
     local function scheduleNext()
-        if not started or stopped or suspended then
+        if not state.started or state.stopped or state.suspended or not resolveEnabled() then
             return
         end
         cancelTimer()
         local ui_mgr = resolveUIManager()
         if type(ui_mgr) == "table" and type(ui_mgr.scheduleIn) == "function" then
-            scheduled = true
+            state.scheduled = true
             pcall(ui_mgr.scheduleIn, ui_mgr, interval_sec, timer_cb)
         end
     end
 
     local function executeTick()
-        if stopped then
+        if state.stopped then
             return false, "stopped"
         end
-        if suspended then
+        if state.suspended then
             return false, "suspended"
         end
         if not resolveEnabled() then
@@ -1240,12 +1339,12 @@ function HttpWorker.createWifiKeepaliveController(opts)
     end
 
     timer_cb = function()
-        scheduled = false
-        if not started or stopped or suspended then
+        state.scheduled = false
+        if not state.started or state.stopped or state.suspended then
             return
         end
         executeTick()
-        if started and not stopped and not suspended then
+        if state.started and not state.stopped and not state.suspended and resolveEnabled() then
             scheduleNext()
         end
     end
@@ -1253,37 +1352,52 @@ function HttpWorker.createWifiKeepaliveController(opts)
     local controller = {}
 
     function controller:start()
-        stopped = false
-        suspended = false
-        started = true
+        state.stopped = false
+        state.suspended = false
+        state.started = true
         scheduleNext()
         return true
     end
 
     function controller:stop()
-        stopped = true
-        started = false
-        suspended = false
+        state.stopped = true
+        state.started = false
+        state.suspended = false
         cancelTimer()
         return true
     end
 
+    function controller:setEnabled(flag)
+        local next_enabled = (flag ~= false)
+        state.enabled = next_enabled
+        if not next_enabled then
+            cancelTimer()
+        elseif not state.suspended then
+            state.stopped = false
+            state.started = true
+            if resolveEnabled() then
+                scheduleNext()
+            end
+        end
+        return resolveEnabled()
+    end
+
     function controller:onSuspend()
-        suspended = true
+        state.suspended = true
         cancelTimer()
         return true
     end
 
     function controller:onResume()
-        suspended = false
-        if started and not stopped then
+        state.suspended = false
+        if state.started and not state.stopped and resolveEnabled() then
             scheduleNext()
         end
         return true
     end
 
     function controller:isRunning()
-        return started and (not stopped) and (not suspended)
+        return state.started and (not state.stopped) and (not state.suspended) and resolveEnabled()
     end
 
     function controller:tickNow()

@@ -491,6 +491,12 @@ function MangaAlpha:updateActiveScreensaverCover(info)
     local gen = inst._screensaver_cover_gen
 
     local function finish(path, ext)
+        if type(path) == "string" and path ~= "" and inst:isPluginStackActive() then
+            inst:applyLockscreenCover({
+                storage = storage,
+                storage_opts = storage_opts,
+            })
+        end
         if on_done then
             pcall(on_done, path, ext)
         end
@@ -887,6 +893,9 @@ end
 
 -- Offline-first bookshelf launcher: NEVER gate shell opening behind NetworkMgr:runWhenConnected/runWhenOnline.
 function MangaAlpha:openBookshelf(launch_opts)
+    if type(self._active_shell) == "table" and self._active_shell._closed ~= true then
+        return self._active_shell
+    end
     local diag = self:_getDiag()
 
     -- Re-scan USB/MTP mangaalpha.txt on every bookshelf entry (Kindle Scribe / Android MTP).
@@ -957,8 +966,12 @@ function MangaAlpha:openBookshelf(launch_opts)
 end
 
 function MangaAlpha:onResume(...)
-    -- Restore host screensaver settings immediately upon wake-up.
-    self:restoreLockscreenCover()
+    -- While plugin stack is active, preserve the lockscreen cover mapping across wake-ups because
+    -- KOReader executes Screensaver:setup/show BEFORE emitting Suspend on the next sleep.
+    -- Restore immediately when woken outside an active plugin stack.
+    if not self:isPluginStackActive() then
+        self:restoreLockscreenCover()
+    end
 
     -- Forward onResume to active bookshelf shell (e.g. resume foreground Wi-Fi keepalive).
     local shell = self._active_shell

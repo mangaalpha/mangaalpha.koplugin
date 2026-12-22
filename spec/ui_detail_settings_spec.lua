@@ -1561,4 +1561,145 @@ describe("ui/settings_view.lua", function()
         assert.are.equal(3, #dv_race_b.books)
         assert.are.equal(2, dv_race_b.total_pages)
     end)
+
+    it("hardens SettingsView & DetailView focus, suspend timers, widget frees, diag cache, and LRU touch", function()
+        local Theme = require("ui.theme")
+        local Widgets = require("ui.widgets")
+
+        -- 1. [A-P0-1] & [A-P1-1] & [A-P1-4] & [A-P1-8] SettingsView
+        local diag_invalidated = 0
+        local apply_lockscreen_calls = 0
+        local restore_lockscreen_calls = 0
+        local fake_diag = {
+            invalidateSecretsCache = function() diag_invalidated = diag_invalidated + 1 end,
+        }
+        local fake_plugin = {
+            applyLockscreenCover = function() apply_lockscreen_calls = apply_lockscreen_calls + 1 end,
+            restoreLockscreenCover = function() restore_lockscreen_calls = restore_lockscreen_calls + 1 end,
+        }
+        local sv = SettingsView:new{
+            embedded = true,
+            device_id = "kobo-test-focus",
+            storage_opts = storage_opts,
+            diag = fake_diag,
+            plugin = fake_plugin,
+            usb_auth = {
+                scanAndImport = function()
+                    return {
+                        imported = true,
+                        removed = true,
+                        auth = { server_url = "http://mynas:8080", api_key = "fk115_usb_01" },
+                    }
+                end,
+            },
+            theme = Theme,
+            screen = makeMockScreen(1072, 1448, 300),
+        }
+        -- Embedded SettingsView disables FocusManager key interception
+        assert.is_false(sv.key_events_enabled)
+        assert.are.same({}, sv.key_events)
+
+        -- Turning lockscreen_manga_cover ON with no cover on disk does NOT call applyLockscreenCover;
+        -- once a valid cover exists, toggling ON calls plugin:applyLockscreenCover().
+        sv:setDevicePref("lockscreen_manga_cover", false)
+        assert.are.equal(1, restore_lockscreen_calls)
+        sv:setDevicePref("lockscreen_manga_cover", true)
+        assert.are.equal(0, apply_lockscreen_calls)
+        assert(Storage.saveScreensaverCover("\255\216\255\224\000\016JFIFcover", storage_opts))
+        sv:setDevicePref("lockscreen_manga_cover", true)
+        assert.are.equal(1, apply_lockscreen_calls)
+
+        -- importUsbAuth & logout both invalidate DiagLogger secrets cache
+        sv:importUsbAuth()
+        assert.are.equal(1, diag_invalidated)
+        sv:logout(true)
+        assert.are.equal(2, diag_invalidated)
+
+        -- Out-of-bounds focus selection clamped after rebuild; replaced blocks/root freed on rebuild & close
+        local blk_freed, root_freed = 0, 0
+        sv._all_page_blocks = { { widget = { free = function() blk_freed = blk_freed + 1 end } } }
+        sv._visible_blocks = {}
+        sv[1] = { free = function() root_freed = root_freed + 1 end }
+        sv.selected = { x = 99, y = 99 }
+        sv:rebuild()
+        assert.are.equal(1, blk_freed)
+        assert.are.equal(1, root_freed)
+        assert.is_true(sv.selected.y >= 1 and sv.selected.y <= #sv.layout)
+        assert.is_true(sv.selected.x >= 1 and sv.selected.x <= #sv.layout[sv.selected.y])
+        sv[1] = { free = function() root_freed = root_freed + 1 end }
+        sv:onCloseWidget()
+        assert.are.equal(2, root_freed)
+
+        -- 2. [A-P1-4] & [A-P1-7] & [A-P1-8] & [A-P2-2] DetailView
+        local unscheduled = {}
+        local fake_ui = {
+            show = function() end,
+            close = function() end,
+            setDirty = function() end,
+            scheduleIn = function() end,
+            unschedule = function(_s, cb) unscheduled[#unscheduled + 1] = cb end,
+        }
+        local touched = {}
+        local orig_touch = Storage.touchCoverCache
+        Storage.touchCoverCache = function(p)
+            touched[#touched + 1] = p
+            return orig_touch(p)
+        end
+        local ok_dv, err_dv = pcall(function()
+            assert(Storage.ensureZones(storage_opts))
+            local cover_path = Storage.getCoverCachePath("book", "bk-lru", storage_opts)
+            assert(Storage.atomicWriteFile(cover_path, "\255\216\255\217JPG", storage_opts))
+            assert.is_not_nil(lfs.attributes(cover_path))
+
+            local dv = DetailView:new{
+                series_id = "ser-hard",
+                page = 1,
+                total_pages = 1,
+                storage = Storage,
+                storage_opts = storage_opts,
+                theme = Theme,
+                widgets = Widgets,
+                ui_manager = fake_ui,
+                screen = makeMockScreen(1072, 1448, 300),
+                decode_cover_fn = function() return makeMockBlitbuffer("bk-lru") end,
+            }
+            -- Single page (1/1): pager focus row must exclude disabled prev/next and include page_button!
+            local focus_rows = dv:getFocusLayout()
+            assertZeroEmptyFocusRows(focus_rows)
+            assert.are.equal(1, #focus_rows[#focus_rows])
+            assert.are.equal(dv.pager_bar.page_button, focus_rows[#focus_rows][1])
+
+            -- Clamp out-of-bounds focus selection + free transient _header_frame without freeing reused grid
+            local hdr_freed, grid_freed = 0, 0
+            dv._header_frame = { free = function() hdr_freed = hdr_freed + 1 end }
+            dv.grid.free = function() grid_freed = grid_freed + 1 end
+            dv.selected = { x = 88, y = 88 }
+            dv:rebuild()
+            assert.are.equal(1, hdr_freed)
+            assert.are.equal(0, grid_freed)
+            assert.is_true(dv.selected.y >= 1 and dv.selected.y <= #dv.layout)
+            assert.is_true(dv.selected.x >= 1 and dv.selected.x <= #dv.layout[dv.selected.y])
+
+            -- Disk cache hit touches cover mtime for true LRU
+            dv.books = { { id = "bk-lru", title = "Vol 1" } }
+            dv:_loadCoversForCurrentBooks(dv._req_gen)
+            assert.are.same({ cover_path }, touched)
+
+            -- onSuspend unschedules _cover_retry_timers and cancels grid.coalescer
+            local coalescer_cancelled = false
+            dv.grid.coalescer = { cancel = function() coalescer_cancelled = true end }
+            local retry_cb = function() end
+            dv._cover_retry_timers = { [retry_cb] = true }
+            assert.is_nil(dv:onSuspend())
+            assert.is_true(coalescer_cancelled)
+            assert.are.same({ retry_cb }, unscheduled)
+            assert.is_nil(next(dv._cover_retry_timers))
+
+            dv._header_frame = { free = function() hdr_freed = hdr_freed + 1 end }
+            dv:onCloseWidget()
+            assert.are.equal(2, hdr_freed)
+        end)
+        Storage.touchCoverCache = orig_touch
+        assert.is_true(ok_dv, tostring(err_dv))
+    end)
 end)

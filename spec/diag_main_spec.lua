@@ -1416,7 +1416,9 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
             assert.are.equal("random_image", host_settings._data.screensaver_type)
             assert.is_nil(host_settings._data.screensaver_document_cover)
 
-            -- 5. Active shell -> onSuspend applies cover, forwards onSuspend, consecutive suspend keeps original backup.
+            -- 5. Active shell -> updateActiveScreensaverCover immediately applies cover (before Suspend, since
+            -- real KOReader runs Screensaver:setup/show before emitting Suspend); onSuspend stays idempotent and
+            -- consecutive suspends preserve original host backup.
             local shell_events = {}
             local mock_shell = {
                 _closed = false,
@@ -1438,32 +1440,49 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
             assert.are.equal("/mnt/onboard/host-novel.epub", host_settings._data.lastfile)
             assert.are.same({ "suspend" }, shell_events)
 
-            -- Change active cover and trigger a second consecutive suspend before resume:
-            -- backup MUST retain original host "random_image", NOT "document_cover"!
+            -- Change active cover while plugin stack is active: MUST apply immediately even before onSuspend,
+            -- and backup MUST retain original host "random_image", NOT "document_cover"!
             plugin:updateActiveScreensaverCover({ bytes = png2 })
-            assert.is_nil(plugin:onSuspend())
+            assert.are.equal("document_cover", host_settings._data.screensaver_type)
             assert.are.equal(RealStorage.getScreensaverCoverPath("png", storage_opts),
                 host_settings._data.screensaver_document_cover)
+            assert.is_nil(plugin:onSuspend())
             local bk_mid = RealStorage.loadScreensaverBackup(storage_opts)
             assert.are.equal("random_image", bk_mid.screensaver_type)
             assert.is_false(bk_mid.had_cover)
 
-            -- 6. onResume restores host settings, deletes backup, and forwards onResume to shell.
+            -- 6. onResume while plugin stack is active keeps lockscreen cover armed for next sleep
+            -- (KOReader runs Screensaver:setup/show BEFORE emitting Suspend) and forwards onResume to shell.
             assert.is_nil(plugin:onResume())
-            assert.are.equal("random_image", host_settings._data.screensaver_type)
-            assert.is_nil(host_settings._data.screensaver_document_cover)
-            assert.are.equal("orig_prefix", host_settings._data.screensaver_cover_prefix)
-            assert.is_nil(RealStorage.loadScreensaverBackup(storage_opts))
+            assert.are.equal("document_cover", host_settings._data.screensaver_type)
+            assert.are.equal(RealStorage.getScreensaverCoverPath("png", storage_opts),
+                host_settings._data.screensaver_document_cover)
+            assert.is_table(RealStorage.loadScreensaverBackup(storage_opts))
             assert.are.same({ "suspend", "suspend", "resume" }, shell_events)
 
-            -- 7. onShellClosed clears _active_shell and restores any active screensaver backup.
-            assert.is_nil(plugin:onSuspend())
-            assert.are.equal("document_cover", host_settings._data.screensaver_type)
+            -- 7. onShellClosed clears _active_shell and restores host screensaver settings atomically.
             plugin:onShellClosed(mock_shell)
             assert.is_nil(plugin._active_shell)
             assert.is_false(plugin:isPluginStackActive())
             assert.are.equal("random_image", host_settings._data.screensaver_type)
             assert.is_nil(host_settings._data.screensaver_document_cover)
+            assert.are.equal("orig_prefix", host_settings._data.screensaver_cover_prefix)
+            assert.is_nil(RealStorage.loadScreensaverBackup(storage_opts))
+
+            -- 7b. onResume when plugin stack is INACTIVE still acts as safety-net restore.
+            assert.is_true(RealStorage.saveScreensaverBackup({
+                had_type = true,
+                screensaver_type = "random_image",
+                had_cover = false,
+                had_prefix = true,
+                screensaver_cover_prefix = "orig_prefix",
+            }, storage_opts))
+            host_settings:saveSetting("screensaver_type", "document_cover")
+            host_settings:saveSetting("screensaver_document_cover", RealStorage.getScreensaverCoverPath("png", storage_opts))
+            assert.is_nil(plugin:onResume())
+            assert.are.equal("random_image", host_settings._data.screensaver_type)
+            assert.is_nil(host_settings._data.screensaver_document_cover)
+            assert.is_nil(RealStorage.loadScreensaverBackup(storage_opts))
 
             -- 8. Active online EPUB ReaderUI session also counts as active plugin stack (while local book does NOT).
             local epub_plugin = MangaAlpha:new{
@@ -1508,5 +1527,32 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
 
         rmTree(tmp_dir)
         assert.is_true(ok_test, tostring(test_err))
+    end)
+
+    it("reuses active EinkShell instance on repeated openBookshelf calls until closed", function()
+        installMocks()
+        local MangaAlpha = require("main")
+        local created = 0
+        local plugin = MangaAlpha:new{
+            path = "/plugins/mangaalpha.koplugin",
+            ui = {},
+            shell_factory = function()
+                created = created + 1
+                return { id = created, _closed = false }
+            end,
+        }
+
+        local first = plugin:openBookshelf()
+        local second = plugin:openBookshelf()
+        assert.are.equal(1, created)
+        assert.are.equal(first, second)
+        assert.are.equal(1, #env.shown_widgets)
+
+        -- Once marked closed, openBookshelf creates a fresh shell instance.
+        first._closed = true
+        local third = plugin:openBookshelf()
+        assert.are.equal(2, created)
+        assert.are.equal(2, third.id)
+        assert.are.equal(2, #env.shown_widgets)
     end)
 end)
