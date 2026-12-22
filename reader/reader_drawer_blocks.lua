@@ -57,6 +57,58 @@ function D.hasColorScreen(Theme, device)
     return false
 end
 
+local DRAWER_KEY_TO_CANONICAL = {
+    screen_rotation = "rotation_mode",
+    zoom_start_position = "zoom_start",
+    landscape_zoom_wide = "landscape_auto_zoom_wide",
+    rotate_wide_reverse = "rotate_wide_180",
+    show_tap_zone_guide = "show_tap_guide",
+    full_refresh_policy = "refresh_policy",
+    swipe_animation = "swipe_mode",
+    levels_enabled = "level_enabled",
+    levels_black_point = "level_black",
+    levels_white_point = "level_white",
+    levels_gamma = "level_center",
+}
+
+function D.resolveEffectiveValue(key, eff)
+    if type(eff) ~= "table" then
+        return nil
+    end
+    local val = eff[key]
+    local canon = DRAWER_KEY_TO_CANONICAL[key]
+    if val == nil and canon then
+        val = eff[canon]
+    end
+    if key == "screen_rotation" or key == "rotation_mode" then
+        if val == "follow" then
+            return "auto"
+        elseif val == "portrait_inverted" then
+            return "portrait_reversed"
+        end
+    elseif key == "reading_mode" and val == "vertical_paged" then
+        return "vertical"
+    elseif key == "full_refresh_policy" or key == "refresh_policy" then
+        if val == "smart" then
+            return "smart_ghosting"
+        elseif val == "koreader" then
+            return "follow_koreader"
+        end
+    end
+    return val
+end
+
+function D.isKeyOverridden(key, overrides)
+    if type(overrides) ~= "table" then
+        return false
+    end
+    if overrides[key] == true then
+        return true
+    end
+    local canon = DRAWER_KEY_TO_CANONICAL[key]
+    return canon ~= nil and overrides[canon] == true
+end
+
 function D.findOptionLabel(options, value)
     if type(options) == "table" then
         for i = 1, #options do
@@ -702,19 +754,30 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                 end
             end
             if not handled then
-                if preset_name == "eink_contrast" then
-                    self:_applySettingValue(target_scope, "levels_enabled", true, false)
-                    self:_applySettingValue(target_scope, "levels_black_point", 12, false)
-                    self:_applySettingValue(target_scope, "levels_white_point", 88, false)
-                    self:_applySettingValue(target_scope, "levels_gamma", 46, false)
-                    return
+                local kvs
+                if preset_name == "eink_contrast" or preset_name == "clean_contrast" then
+                    kvs = {
+                        levels_enabled = true,
+                        levels_black_point = 12,
+                        levels_white_point = 88,
+                        levels_gamma = 46,
+                    }
                 else
-                    self:_applySettingValue(target_scope, "levels_enabled", false, false)
-                    self:_applySettingValue(target_scope, "levels_black_point", 0, false)
-                    self:_applySettingValue(target_scope, "levels_white_point", 100, false)
-                    self:_applySettingValue(target_scope, "levels_gamma", 50, false)
-                    return
+                    kvs = {
+                        levels_enabled = false,
+                        levels_black_point = 0,
+                        levels_white_point = 100,
+                        levels_gamma = 50,
+                    }
                 end
+                if type(self._applySettingsBatch) == "function" then
+                    self:_applySettingsBatch(target_scope, kvs, false, "levels_preset")
+                else
+                    for k, v in pairs(kvs) do
+                        self:_applySettingValue(target_scope, k, v, false)
+                    end
+                end
+                return
             end
             self:_notifySettingsChanged("levels_preset", false)
         end
@@ -723,7 +786,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             if self._active_scope ~= "series" or not self:_getSeriesId() then
                 return nil
             end
-            if type(overrides) == "table" and overrides[key] == true then
+            if D.isKeyOverridden(key, overrides) then
                 return tr("本系列覆盖")
             end
             return tr("沿用全局")
@@ -731,12 +794,12 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
 
         function Chrome:_isSeriesKeyOverridden(key, overrides)
             return self._active_scope == "series" and type(self:_getSeriesId()) ~= "nil"
-                and type(overrides) == "table" and overrides[key] == true
+                and D.isKeyOverridden(key, overrides)
         end
 
         function Chrome:_buildOptionBlock(key, title, options, eff, overrides, inner_w, rebuild_slots)
             local this = self
-            local current_val = eff[key]
+            local current_val = D.resolveEffectiveValue(key, eff)
             local show_reset = self:_isSeriesKeyOverridden(key, overrides)
             return SettingOptionBlock:new{
                 key = key,
@@ -777,7 +840,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                 key = key,
                 title = title,
                 subtitle = self:_makeScopeSubtitle(key, overrides),
-                value = eff[key] == true,
+                value = D.resolveEffectiveValue(key, eff) == true,
                 show_reset = show_reset,
                 width = inner_w,
                 text_scale = self.text_scale,
@@ -799,7 +862,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             return SettingStepperBlock:new{
                 key = key,
                 title = title,
-                value = tonumber(eff[key]) or min_v,
+                value = tonumber(D.resolveEffectiveValue(key, eff)) or min_v,
                 min = min_v,
                 max = max_v,
                 step = step_v,
@@ -986,6 +1049,10 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             end
 
             -- Tab 2: 色彩滤镜
+            local lvl_en = D.resolveEffectiveValue("levels_enabled", eff) == true
+            local lvl_blk = tonumber(D.resolveEffectiveValue("levels_black_point", eff))
+            local lvl_wht = tonumber(D.resolveEffectiveValue("levels_white_point", eff))
+            local lvl_gam = tonumber(D.resolveEffectiveValue("levels_gamma", eff))
             local presets_row = ButtonRowBlock:new{
                 key = "levels_presets",
                 width = w,
@@ -995,7 +1062,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                     Theme.MonoButton:new{
                         id = "preset_original_off",
                         text = tr("原图关闭"),
-                        selected = (eff.levels_enabled ~= true),
+                        selected = (not lvl_en),
                         font_size = 13,
                         text_scale = self.text_scale,
                         callback = function()
@@ -1005,8 +1072,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                     Theme.MonoButton:new{
                         id = "preset_eink_contrast",
                         text = tr("墨水屏净底强对比 12/88/46"),
-                        selected = (eff.levels_enabled == true and eff.levels_black_point == 12
-                            and eff.levels_white_point == 88 and eff.levels_gamma == 46),
+                        selected = (lvl_en and lvl_blk == 12 and lvl_wht == 88 and lvl_gam == 46),
                         font_size = 13,
                         text_scale = self.text_scale,
                         callback = function()

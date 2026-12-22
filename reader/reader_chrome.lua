@@ -142,7 +142,7 @@ function H.isRtl(settings)
         return true
     end
     local mode = settings.reading_mode
-    if mode == "ltr" or mode == "vertical" then
+    if mode == "ltr" or mode == "vertical" or mode == "vertical_paged" then
         return false
     end
     if mode == "default_rtl" and settings.series_reading_direction == "LEFT_TO_RIGHT" then
@@ -352,6 +352,36 @@ function Chrome:_applySettingValue(scope, key, value, rebuild_slots)
     self:_notifySettingsChanged(key, rebuild_slots)
 end
 
+function Chrome:_applySettingsBatch(scope, kvs, rebuild_slots, notify_key)
+    if type(kvs) ~= "table" then
+        return
+    end
+    local series_id = self:_getSeriesId()
+    local target_scope = (scope == "series" and series_id ~= nil) and "series" or "global"
+    if self.reader_settings and type(self.reader_settings.setBatch) == "function" then
+        self.reader_settings:setBatch(target_scope, series_id, kvs)
+    elseif self.reader_settings and type(self.reader_settings.setSetting) == "function" then
+        for k, v in pairs(kvs) do
+            self.reader_settings:setSetting(target_scope, series_id, k, v)
+        end
+    else
+        self._local_settings = self._local_settings or {}
+        if self.reader then
+            self.reader._fallback_settings = self.reader._fallback_settings or {}
+        end
+        for k, v in pairs(kvs) do
+            self._local_settings[k] = v
+            if self.reader then
+                self.reader._fallback_settings[k] = v
+            end
+        end
+        if self.reader then
+            self.reader._fallback_render_gen = (self.reader._fallback_render_gen or 1) + 1
+        end
+    end
+    self:_notifySettingsChanged(notify_key or "batch", rebuild_slots)
+end
+
 function Chrome:_notifySettingsChanged(key, rebuild_slots)
     if self.reader and type(self.reader.onSettingsChanged) == "function" then
         self.reader:onSettingsChanged({ key = key, rebuild_slots = rebuild_slots ~= false })
@@ -533,22 +563,30 @@ end
 function Chrome:_cycleQuickLayoutMode()
     local eff = self:_getEffectiveSettings()
     local scope = self:_getSeriesId() and self._active_scope or "global"
+    local kvs
     if eff.dual_page_mode == "always" or eff.dual_page_mode == "landscape_auto" then
-        self:_applySettingValue(scope, "dual_page_mode", "off", true)
-        self:_applySettingValue(scope, "split_wide_pages", false, true)
+        kvs = { dual_page_mode = "off", split_wide_pages = false }
     elseif eff.split_wide_pages == true then
-        self:_applySettingValue(scope, "split_wide_pages", false, true)
-        self:_applySettingValue(scope, "dual_page_mode", "landscape_auto", true)
+        kvs = { split_wide_pages = false, dual_page_mode = "landscape_auto" }
     else
-        self:_applySettingValue(scope, "dual_page_mode", "off", true)
-        self:_applySettingValue(scope, "split_wide_pages", true, true)
+        kvs = { dual_page_mode = "off", split_wide_pages = true }
     end
+    self:_applySettingsBatch(scope, kvs, true, "layout_mode")
 end
 
 function Chrome:_cycleScreenRotation()
     local eff = self:_getEffectiveSettings()
     local scope = self:_getSeriesId() and self._active_scope or "global"
-    local next_rot = H.nextOptionValue(ReaderChrome.SCREEN_ROTATION_OPTIONS, eff.screen_rotation)
+    local cur_rot = eff.screen_rotation
+    if cur_rot == nil or cur_rot == "follow" or cur_rot == "portrait_inverted" then
+        cur_rot = eff.rotation_mode or cur_rot
+    end
+    if cur_rot == "follow" then
+        cur_rot = "auto"
+    elseif cur_rot == "portrait_inverted" then
+        cur_rot = "portrait_reversed"
+    end
+    local next_rot = H.nextOptionValue(ReaderChrome.SCREEN_ROTATION_OPTIONS, cur_rot)
     self:_applySettingValue(scope, "screen_rotation", next_rot, true)
 end
 
@@ -560,19 +598,29 @@ end
 
 function Chrome:_handleZoomHdAction()
     if not self.reader then
-        return
+        return false
     end
     local zoomed = type(self.reader.isQuadrantZoomActive) == "function" and self.reader:isQuadrantZoomActive()
     if zoomed then
         if type(self.reader.upgradeZoomToRaw) == "function" then
-            self.reader:upgradeZoomToRaw()
+            return self.reader:upgradeZoomToRaw()
         end
-    else
-        self:hideBars()
-        if type(self.reader.enterQuadrantZoom) == "function" then
-            self.reader:enterQuadrantZoom(1)
-        end
+        return false
     end
+    local entered = false
+    if type(self.reader.enterQuadrantZoom) == "function" then
+        entered = self.reader:enterQuadrantZoom(1) == true
+    end
+    if entered then
+        local was_visible = self._bars_visible == true
+        self:hideBars()
+        if was_visible then
+            self:_setDirty("ui")
+        end
+        return true
+    end
+    self:_setDirty("ui")
+    return false
 end
 
 function Chrome:_buildActionBar(eff)

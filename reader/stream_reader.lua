@@ -190,6 +190,7 @@ end
 -- ============================================================================
 
 local MangaReader = Theme.BaseWidget:extend{
+    covers_fullscreen = true,
     book = nil,
     books = nil,
     book_index = nil,
@@ -398,6 +399,10 @@ function MangaReader:init()
     self._transcode_fallback_pages = {}
     self._wifi_keepalive = nil
     self._wifi_keepalive_active = false
+    self._screensaver_synced_book_id = nil
+    self._orig_rotation_mode = nil
+    self._orig_rotation_captured = false
+    self._applied_rotation_mode = nil
 
     self.raw_cache = {}
     self._raw_cache_bytes = 0
@@ -412,6 +417,8 @@ function MangaReader:init()
     self:_resolveDependencies()
     self:_resolveBookIndex()
     self._last_render_gen = self:getRenderProfileGen()
+    self:_captureOrigRotationMode()
+    self:_applyScreenRotation()
 
     local metrics = self:getScreenMetrics()
     self.dimen = Theme.newGeom(0, 0, metrics.w, metrics.h)
@@ -430,7 +437,67 @@ function MangaReader:init()
     self:_syncScreensaverCover()
 end
 
+function MangaReader:_getScreen()
+    if self.screen ~= nil then
+        return self.screen
+    end
+    local dev = H.getDevice(self.device)
+    return (type(dev) == "table" and dev.screen) or nil
+end
+
+function MangaReader:_captureOrigRotationMode()
+    if self._orig_rotation_captured then
+        return self._orig_rotation_mode
+    end
+    local ok, mode = H.safeInvoke(self:_getScreen(), "getRotationMode")
+    if ok and mode ~= nil then
+        self._orig_rotation_mode = mode
+        self._orig_rotation_captured = true
+        self._applied_rotation_mode = mode
+    end
+    return self._orig_rotation_mode
+end
+
+function MangaReader:_applyScreenRotation(eff)
+    local scr = self:_getScreen()
+    local set_fn = Theme.getMethod(scr, "setRotationMode")
+    if not set_fn then
+        return false
+    end
+    self:_captureOrigRotationMode()
+    local target = RenderSlots.resolveRotationTarget(eff or self:getEffectiveSettings(), scr, self._orig_rotation_mode)
+    if target == nil then
+        return false
+    end
+    local ok_g, cur = H.safeInvoke(scr, "getRotationMode")
+    if ok_g and cur == target and self._applied_rotation_mode == target then
+        return false
+    end
+    if not pcall(set_fn, scr, target) then
+        return false
+    end
+    self._applied_rotation_mode = target
+    local m = self:getScreenMetrics()
+    self.dimen = Theme.newGeom(0, 0, m.w, m.h)
+    return true
+end
+
+function MangaReader:_restoreOrigRotationMode()
+    if not self._orig_rotation_captured or self._orig_rotation_mode == nil then
+        return false
+    end
+    local scr = self:_getScreen()
+    local ok_set = H.safeInvoke(scr, "setRotationMode", self._orig_rotation_mode)
+    if ok_set then
+        self._applied_rotation_mode = self._orig_rotation_mode
+        local m = self:getScreenMetrics()
+        self.dimen = Theme.newGeom(0, 0, m.w, m.h)
+    end
+    return ok_set
+end
+
 function MangaReader:open(opts)
+    self:_applyScreenRotation()
     local ui = H.getUIManager(self.ui_manager)
     if (not opts or opts.auto_show ~= false) and type(ui) == "table" and type(ui.show) == "function" then
         self._shown_on_ui = ui
@@ -697,6 +764,7 @@ function MangaReader:switchVolume(target_book, target_index, opts)
     self._pending_progress_page = nil
     self._pending_progress_completed = false
     self._progress_dirty = false
+    self._screensaver_synced_book_id = nil
 
     self:_syncScreensaverCover()
 
@@ -813,22 +881,50 @@ function MangaReader:upgradeZoomToRaw(cb)
     local seq = self._load_seq
     local item = slot.items[1] or { page = page_num }
     local eff = self:getEffectiveSettings()
+    local metrics = self:getScreenMetrics()
     local want_color = H.isColorScreen(self.device) and (eff.grayscale_mode ~= true)
+    local gen = self:getRenderProfileGen()
+    local stash_entry = self:_getDecodedStash(book_id, H.slotItemCacheKey(slot, item), gen)
+    local stash_meta = (stash_entry and type(stash_entry.meta) == "table") and stash_entry.meta or {}
+    local decode_opts = self:_buildDecodeOpts(slot, item, stash_meta)
+    local rotate_deg = stash_meta.rotate_deg
+    if rotate_deg == nil then
+        rotate_deg = decode_opts.rotate_deg or 0
+    end
+    local source_meta = {
+        half_rect = stash_meta.half_rect or decode_opts.half_rect,
+        strip_crop_rect = stash_meta.strip_crop_rect or decode_opts.crop_rect,
+        orig_crop_rect = stash_meta.orig_crop_rect,
+        crop_rect = stash_meta.crop_rect,
+        auto_crop_rect = stash_meta.auto_crop_rect,
+        orig_w = stash_meta.orig_w,
+        orig_h = stash_meta.orig_h,
+        used_lowmem = stash_meta.used_lowmem,
+        rotate_deg = rotate_deg,
+    }
 
     local function applyRawBytes(raw_bytes)
-        local orig_w = item.width or 0
-        local orig_h = item.height or 0
-        if (orig_w <= 0 or orig_h <= 0) and self.image_pipeline
-            and type(self.image_pipeline.probeDimensions) == "function" then
+        local orig_w, orig_h = 0, 0
+        if self.image_pipeline and type(self.image_pipeline.probeDimensions) == "function" then
             local pok, pw, ph = pcall(self.image_pipeline.probeDimensions, raw_bytes)
-            if pok and pw and ph then
+            if pok and type(pw) == "number" and type(ph) == "number" and pw > 0 and ph > 0 then
                 orig_w, orig_h = pw, ph
             end
         end
+        if orig_w <= 0 or orig_h <= 0 then
+            orig_w = tonumber(stash_meta.orig_w) or tonumber(item.width) or 0
+            orig_h = tonumber(stash_meta.orig_h) or tonumber(item.height) or 0
+        end
         self:_releaseZoomScaledBuffer()
         self.quadrant_zoom:upgradeToRaw(raw_bytes, orig_w, orig_h, {
+            max_w = metrics.w,
+            max_h = metrics.h,
+            levels = decode_opts.levels,
+            rotate_deg = rotate_deg,
+            source_meta = source_meta,
             is_high_ram = self.ram_tier.is_high_ram,
             want_color = want_color,
+            device = self.device,
         })
         self:_setDirty("partial")
         if type(cb) == "function" then
@@ -1111,6 +1207,14 @@ end
 MangaReader.onBack = MangaReader.onClose
 
 function MangaReader:onSuspend()
+    -- Cancel any pending swipe strip timer / MTK fast waveform lock & 5s tap guide timer before sleep.
+    if self.swipe_governor and type(self.swipe_governor.cancelPendingSwipe) == "function" then
+        pcall(self.swipe_governor.cancelPendingSwipe, self.swipe_governor)
+    end
+    if self.chrome and type(self.chrome.isTapZoneGuideVisible) == "function"
+        and self.chrome:isTapZoneGuideVisible() then
+        pcall(self.chrome.hideTapZoneGuide, self.chrome)
+    end
     -- Immediately stop Wi-Fi keepalive timer before sleeping so battery & suspend stay clean.
     self:_stopWifiKeepalive(true)
     self:flushProgressNow()
@@ -1543,11 +1647,18 @@ function MangaReader:paintTo(bb, x, y)
         end
     end
 
-    if rendered_any then
+    local status_overlay_needed = (not rendered_any)
+        or (self._slot_load_state == "error")
+        or (self._slot_load_state == "reconnecting")
+    if status_overlay_needed then
+        local prev_layout = rendered_any and self._last_paint_layout or nil
+        self:_paintSlotStatusOverlay(bb, ox, oy, sw, sh, slot)
+        if prev_layout and type(self._last_paint_layout) == "table" then
+            self._last_paint_layout.underlay = prev_layout
+        end
+    else
         self._error_panel_buttons = nil
         self._error_panel_dimen = nil
-    else
-        self:_paintSlotStatusOverlay(bb, ox, oy, sw, sh, slot)
     end
 
     if eff.show_page_number == true and slot and self.chrome
@@ -1619,6 +1730,9 @@ function MangaReader:onCloseWidget()
     if self.chrome and type(self.chrome.onCloseWidget) == "function" then
         pcall(self.chrome.onCloseWidget, self.chrome)
     end
+
+    -- 5. Unconditionally restore host KOReader screen rotation mode on exit.
+    self:_restoreOrigRotationMode()
 end
 
 -- Attach two-layer cache, prefetch, keepalive, screensaver, manifest, progress & unlock mixin.

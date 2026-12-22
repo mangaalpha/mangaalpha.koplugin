@@ -427,7 +427,7 @@ local function buildAlignedStrips(screen_w, screen_h, direction, align, strip_co
         end
     end
 
-    if direction == "ltr" then
+    if direction == "rtl" then
         local rev = {}
         for i = #strips, 1, -1 do
             rev[#rev + 1] = strips[i]

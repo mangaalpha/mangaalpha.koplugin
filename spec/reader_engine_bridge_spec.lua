@@ -457,13 +457,13 @@ describe("EinkSwipeGovernor (reader/eink_swipe_governor.lua)", function()
     end)
 
     it("computes <=8 aligned non-MTK strips covering 100% of width without overflow", function()
-        -- Kobo MTK 16px alignment, request 20 strips -> clamped to 8
-        local strips_rtl = EinkSwipeGovernor.computeNonMtkStrips(1264, 1680, "rtl", 16, 20)
-        assert.are.equal(8, #strips_rtl)
+        -- Kobo MTK 16px alignment, request 20 strips -> clamped to 8; LTR sweeps left-to-right (x=0 -> sw).
+        local strips_ltr = EinkSwipeGovernor.computeNonMtkStrips(1264, 1680, "ltr", 16, 20)
+        assert.are.equal(8, #strips_ltr)
         local total_w = 0
         local prev_end = 0
-        for i = 1, #strips_rtl do
-            local s = strips_rtl[i]
+        for i = 1, #strips_ltr do
+            local s = strips_ltr[i]
             assert.are.equal(0, s.x % 16)
             assert.are.equal(0, s.w % 16)
             assert.are.equal(prev_end, s.x)
@@ -475,14 +475,17 @@ describe("EinkSwipeGovernor (reader/eink_swipe_governor.lua)", function()
         end
         assert.are.equal(1264, total_w)
 
-        -- LTR reverses sweep order while covering identical screen rectangles
-        local strips_ltr = EinkSwipeGovernor.computeNonMtkStrips(1264, 1680, "ltr", 16, 8)
-        assert.are.equal(8, #strips_ltr)
-        assert.are.equal(strips_rtl[8].x, strips_ltr[1].x)
-        assert.are.equal(strips_rtl[1].x, strips_ltr[8].x)
+        -- RTL reverses sweep order (right-to-left: x descending from right edge down to 0).
+        local strips_rtl = EinkSwipeGovernor.computeNonMtkStrips(1264, 1680, "rtl", 16, 8)
+        assert.are.equal(8, #strips_rtl)
+        assert.are.equal(strips_ltr[8].x, strips_rtl[1].x)
+        assert.are.equal(0, strips_rtl[8].x)
+        for i = 2, #strips_rtl do
+            assert.is_true(strips_rtl[i].x < strips_rtl[i - 1].x)
+        end
 
-        -- Non-multiple screen width clamps final strip cleanly to screen_w
-        local strips_odd = EinkSwipeGovernor.computeNonMtkStrips(1000, 1400, "rtl", 16, 8)
+        -- Non-multiple screen width clamps final strip cleanly to screen_w.
+        local strips_odd = EinkSwipeGovernor.computeNonMtkStrips(1000, 1400, "ltr", 16, 8)
         assert.are.equal(8, #strips_odd)
         for i = 1, #strips_odd - 1 do
             assert.are.equal(0, strips_odd[i].x % 16)
@@ -1131,6 +1134,87 @@ describe("ReaderSettings (reader/reader_settings.lua)", function()
         assert.is_nil(rs._deleted_series["ser-r1"])
         assert.are.equal("DELETE", reqs[#reqs].method)
     end)
+
+    it("aligns cover_first=true, bidirectional rotation/zoom/landscape aliases, setBatch, and eink_contrast/off presets", function()
+        local RenderSlots = require("reader.render_slots")
+        assert.is_true(ReaderSettings.DEFAULTS.cover_first)
+        assert.is_true(RenderSlots.DEFAULT_SETTINGS.cover_first)
+        assert.are.equal(ReaderSettings.DEFAULTS.auto_crop, RenderSlots.DEFAULT_SETTINGS.auto_crop)
+        assert.are.equal(ReaderSettings.DEFAULTS.dual_page_mode, RenderSlots.DEFAULT_SETTINGS.dual_page_mode)
+        assert.are.equal(
+            ReaderSettings.DEFAULTS.always_show_chapter_transition,
+            RenderSlots.DEFAULT_SETTINGS.always_show_chapter_transition
+        )
+        assert.are.equal(ReaderSettings.DEFAULTS.tap_pan_wide_first, RenderSlots.DEFAULT_SETTINGS.tap_pan_wide_first)
+        assert.are.equal(ReaderSettings.DEFAULTS.landscape_auto_zoom_wide, RenderSlots.DEFAULT_SETTINGS.landscape_zoom_wide)
+
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local sched = makeFakeScheduler()
+        local rs = ReaderSettings.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            device_id = "dev-alias",
+            scheduler = sched,
+        })
+
+        -- Alias writes store strictly canonical keys and map rotation enums bidirectionally.
+        assert.is_true(rs:setSetting("global", nil, "zoom_start_position", "center"))
+        assert.is_true(rs:setSetting("global", nil, "screen_rotation", "portrait_reversed"))
+        assert.is_true(rs:setSetting("global", nil, "landscape_zoom_wide", true))
+        assert.are.equal("center", rs.cfg.global.zoom_start)
+        assert.are.equal("portrait_inverted", rs.cfg.global.rotation_mode)
+        assert.is_true(rs.cfg.global.landscape_auto_zoom_wide)
+        assert.is_nil(rs.cfg.global.zoom_start_position)
+        assert.is_nil(rs.cfg.global.screen_rotation)
+        assert.is_nil(rs.cfg.global.landscape_zoom_wide)
+
+        local eff = rs:getEffective(nil)
+        assert.are.equal("center", eff.zoom_start)
+        assert.are.equal("center", eff.zoom_start_position)
+        assert.are.equal("portrait_inverted", eff.rotation_mode)
+        assert.are.equal("portrait_reversed", eff.screen_rotation)
+        assert.is_true(eff.landscape_auto_zoom_wide)
+        assert.is_true(eff.landscape_zoom_wide)
+
+        -- Bidirectional auto <-> follow mapping.
+        assert.is_true(rs:setSetting("global", nil, "screen_rotation", "auto"))
+        eff = rs:getEffective(nil)
+        assert.are.equal("follow", eff.rotation_mode)
+        assert.are.equal("auto", eff.screen_rotation)
+
+        -- setBatch updates multiple keys with ONE render_profile_gen bump & ONE scheduleIn.
+        local gen_before = rs:getRenderProfileGen()
+        local sched_before = sched.schedule_calls
+        assert.is_true(rs:setBatch("series", "ser-b", { dual_page_mode = "off", split_wide_pages = true }))
+        assert.are.equal(gen_before + 1, rs:getRenderProfileGen())
+        assert.are.equal(sched_before + 1, sched.schedule_calls)
+        local eff_b = rs:getEffective("ser-b")
+        assert.are.equal("off", eff_b.dual_page_mode)
+        assert.is_true(eff_b.split_wide_pages)
+
+        -- applyLevelsPreset accepts UI aliases "eink_contrast" and "off" with single batch bump/schedule.
+        local gen_p1 = rs:getRenderProfileGen()
+        local sched_p1 = sched.schedule_calls
+        assert.is_true(rs:applyLevelsPreset("series", "ser-b", "eink_contrast"))
+        assert.are.equal(gen_p1 + 1, rs:getRenderProfileGen())
+        assert.are.equal(sched_p1 + 1, sched.schedule_calls)
+        eff_b = rs:getEffective("ser-b")
+        assert.is_true(eff_b.level_enabled)
+        assert.are.equal(12, eff_b.level_black)
+        assert.are.equal(88, eff_b.level_white)
+        assert.are.equal(46, eff_b.level_center)
+
+        local gen_p2 = rs:getRenderProfileGen()
+        local sched_p2 = sched.schedule_calls
+        assert.is_true(rs:applyLevelsPreset("global", "off"))
+        assert.are.equal(gen_p2 + 1, rs:getRenderProfileGen())
+        assert.are.equal(sched_p2 + 1, sched.schedule_calls)
+        local eff_g = rs:getEffective(nil)
+        assert.is_false(eff_g.level_enabled)
+        assert.are.equal(0, eff_g.level_black)
+        assert.are.equal(100, eff_g.level_white)
+        assert.are.equal(50, eff_g.level_center)
+    end)
 end)
 
 -- ============================================================================
@@ -1688,5 +1772,38 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         assert.are.equal(2, #cover_updates)
         assert.are.equal("epub-cov-2", cover_updates[2].book_id)
         assert.are.equal("ser-epub-2", cover_updates[2].series_id)
+    end)
+
+    it("does not swallow native EndOfBook dialog when next_book is a comic without on_open_next_comic", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local epub_path = Storage.getEpubCachePath("epub-last", storage_opts)
+        Storage.ensureZones(storage_opts)
+        Storage.atomicWriteFile(epub_path, "PK\3\4EPUB_LAST", { ffi_util = false })
+
+        local epub_book = { id = "epub-last", mediaProfile = "EPUB", media = { pagesCount = 100 } }
+        local next_comic = { id = "comic-next", mediaProfile = "DIVINA", url = "/books/v2.cbz" }
+        local bridge = NativeEpubBridge.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            launcher = Launcher,
+            reader_ui = { showReader = function() end },
+        })
+
+        -- 1. Without on_open_next_comic, EndOfBook MUST return nil (not swallow KOReader's native dialog).
+        assert.is_true(bridge:openEpub(epub_book, { books = { epub_book, next_comic }, index = 1 }))
+        local plugin = { ui = { document = { file = epub_path, info = { has_pages = false } } } }
+        assert.is_nil(bridge:onEndOfBook(plugin))
+
+        -- 2. With on_open_next_comic callback, EndOfBook takes over continuation and returns true.
+        local opened_comic = nil
+        assert.is_true(bridge:openEpub(epub_book, {
+            books = { epub_book, next_comic },
+            index = 1,
+            on_open_next_comic = function(bk)
+                opened_comic = bk.id
+            end,
+        }))
+        assert.is_true(bridge:onEndOfBook(plugin))
+        assert.are.equal("comic-next", opened_comic)
     end)
 end)

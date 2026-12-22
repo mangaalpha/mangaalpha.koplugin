@@ -49,35 +49,110 @@ RenderSlots.TALL_STRIP_LANDSCAPE_MIN_ASPECT = TALL_STRIP_LANDSCAPE_MIN_ASPECT
 
 RenderSlots.DEFAULT_SETTINGS = {
     reading_mode = "default_rtl",
+    rotation_mode = "follow",
     screen_rotation = "auto",
     scale_type = "fit_screen",
+    zoom_start = "auto",
     zoom_start_position = "auto",
-    landscape_zoom_wide = true,
-    tap_pan_wide_first = false,
-    auto_crop = false,
+    landscape_auto_zoom_wide = false,
+    landscape_zoom_wide = false,
+    tap_pan_wide_first = true,
+    auto_crop = true,
     split_wide_pages = false,
     reverse_split_order = false,
     rotate_wide_pages = false,
+    rotate_wide_180 = false,
     rotate_wide_reverse = false,
-    dual_page_mode = "off",
+    dual_page_mode = "landscape_auto",
     cover_first = true,
     tap_zone_scheme = "default_lr",
     tap_zone_invert = "none",
     show_page_number = false,
-    always_show_chapter_transition = false,
+    always_show_chapter_transition = true,
+    show_tap_guide = false,
     show_tap_zone_guide = false,
     invert_hw_keys = false,
+    refresh_policy = "every_1",
     full_refresh_policy = "every_1",
+    swipe_mode = "off",
     swipe_animation = "off",
+    level_enabled = false,
     levels_enabled = false,
-    levels_black_point = 0,
-    levels_white_point = 100,
-    levels_gamma = 50,
+    level_black = 12,
+    levels_black_point = 12,
+    level_white = 88,
+    levels_white_point = 88,
+    level_center = 46,
+    levels_gamma = 46,
     invert_colors = false,
     grayscale_mode = false,
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
 }
+
+local SETTING_ALIAS_PAIRS = {
+    { "screen_rotation", "rotation_mode" },
+    { "zoom_start_position", "zoom_start" },
+    { "landscape_zoom_wide", "landscape_auto_zoom_wide" },
+    { "rotate_wide_reverse", "rotate_wide_180" },
+    { "show_tap_zone_guide", "show_tap_guide" },
+    { "full_refresh_policy", "refresh_policy" },
+    { "swipe_animation", "swipe_mode" },
+    { "levels_enabled", "level_enabled" },
+    { "levels_black_point", "level_black" },
+    { "levels_white_point", "level_white" },
+    { "levels_gamma", "level_center" },
+}
+
+local function toCanonicalRotation(val)
+    if val == "auto" then
+        return "follow"
+    elseif val == "portrait_reversed" then
+        return "portrait_inverted"
+    end
+    return val
+end
+
+local function toUiRotation(val)
+    if val == "follow" then
+        return "auto"
+    elseif val == "portrait_inverted" then
+        return "portrait_reversed"
+    end
+    return val
+end
+
+local function readScreenField(scr, key)
+    if type(scr) == "table" then
+        return scr[key]
+    end
+    if type(scr) == "cdata" or type(scr) == "userdata" then
+        local ok, val = pcall(function()
+            return scr[key]
+        end)
+        if ok then
+            return val
+        end
+    end
+    return nil
+end
+
+--- Resolve effective rotation setting ("follow"/"auto", "portrait", "landscape",
+--- "portrait_inverted"/"portrait_reversed") to KOReader Screen numeric rotation mode.
+function RenderSlots.resolveRotationTarget(eff, scr, orig_mode)
+    local raw = type(eff) == "table" and (eff.rotation_mode or eff.screen_rotation) or "follow"
+    local mode = toCanonicalRotation(raw)
+    if mode == "follow" then
+        return orig_mode
+    elseif mode == "portrait" then
+        return readScreenField(scr, "DEVICE_ROTATED_UPRIGHT") or 0
+    elseif mode == "landscape" then
+        return readScreenField(scr, "DEVICE_ROTATED_CLOCKWISE") or 1
+    elseif mode == "portrait_inverted" then
+        return readScreenField(scr, "DEVICE_ROTATED_UPSIDE_DOWN") or 2
+    end
+    return nil
+end
 
 -- ============================================================================
 -- Pure Utility & Metadata Extraction Helpers
@@ -104,6 +179,17 @@ function RenderSlots.mergeDefaults(settings, base_defaults)
         for k, v in pairs(settings) do
             if type(v) ~= "nil" then
                 out[k] = v
+            end
+        end
+        for i = 1, #SETTING_ALIAS_PAIRS do
+            local alias_k = SETTING_ALIAS_PAIRS[i][1]
+            local canon_k = SETTING_ALIAS_PAIRS[i][2]
+            local has_a = settings[alias_k] ~= nil
+            local has_c = settings[canon_k] ~= nil
+            if has_c and (not has_a or (settings[alias_k] == src[alias_k] and settings[canon_k] ~= src[canon_k])) then
+                out[alias_k] = (canon_k == "rotation_mode") and toUiRotation(out[canon_k]) or out[canon_k]
+            elseif has_a and (not has_c or (settings[canon_k] == src[canon_k] and settings[alias_k] ~= src[alias_k])) then
+                out[canon_k] = (canon_k == "rotation_mode") and toCanonicalRotation(out[alias_k]) or out[alias_k]
             end
         end
     end
@@ -266,7 +352,7 @@ function RenderSlots.isRtl(settings)
         return true
     end
     local mode = settings.reading_mode
-    if mode == "ltr" or mode == "vertical" then
+    if mode == "ltr" or mode == "vertical" or mode == "vertical_paged" then
         return false
     end
     if mode == "default_rtl" and settings.series_reading_direction == "LEFT_TO_RIGHT" then
@@ -331,6 +417,25 @@ local function buildTallStripWindows(pw, ph, sw, sh, tall_step_ratio)
         return nil
     end
     return windows
+end
+
+local function computeTallStripWindowsIfEligible(pw, ph, sw, sh, is_landscape, spread_min, tall_step)
+    if pw <= 0 or ph <= 0 then
+        return nil
+    end
+    if (pw / ph) >= spread_min then
+        return nil
+    end
+    local scaled_ratio = (ph * (sw / pw)) / sh
+    local tall_aspect = ph / pw
+    if scaled_ratio > TALL_STRIP_TRIGGER_HEIGHT_RATIO
+        and (not is_landscape or tall_aspect >= TALL_STRIP_LANDSCAPE_MIN_ASPECT) then
+        local windows = buildTallStripWindows(pw, ph, sw, sh, tall_step)
+        if windows and #windows >= 2 then
+            return windows
+        end
+    end
+    return nil
 end
 
 --- Build unified virtual RenderSlots and reverse physical-page index.
@@ -410,6 +515,7 @@ function RenderSlots.buildRenderSlots(pages, settings, screen_metrics, opts)
                 pushSlot({
                     kind = "single",
                     is_cover = true,
+                    lazy_probe = (p1.aspect == nil) or nil,
                     items = {
                         {
                             page = p1.number,
@@ -428,6 +534,7 @@ function RenderSlots.buildRenderSlots(pages, settings, screen_metrics, opts)
                 if is_wide_2 then
                     pushSlot({
                         kind = "single",
+                        lazy_probe = (p1.aspect == nil) or nil,
                         items = {
                             {
                                 page = p1.number,
@@ -444,6 +551,7 @@ function RenderSlots.buildRenderSlots(pages, settings, screen_metrics, opts)
                     local max_page = math.max(p1.number, p2.number)
                     pushSlot({
                         kind = "dual",
+                        lazy_probe = (p1.aspect == nil or p2.aspect == nil) or nil,
                         items = {
                             {
                                 page = p1.number,
@@ -466,6 +574,7 @@ function RenderSlots.buildRenderSlots(pages, settings, screen_metrics, opts)
             else
                 pushSlot({
                     kind = "single",
+                    lazy_probe = (p1.aspect == nil) or nil,
                     items = {
                         {
                             page = p1.number,
@@ -519,35 +628,32 @@ function RenderSlots.buildRenderSlots(pages, settings, screen_metrics, opts)
         else
             local emitted_strip = false
             if p1.aspect ~= nil and not is_wide_1 then
-                local scaled_ratio = (p1.height * (sw / p1.width)) / sh
-                local tall_aspect = p1.height / p1.width
-                if scaled_ratio > TALL_STRIP_TRIGGER_HEIGHT_RATIO
-                    and (not is_landscape or tall_aspect >= TALL_STRIP_LANDSCAPE_MIN_ASPECT) then
-                    local windows = buildTallStripWindows(p1.width, p1.height, sw, sh, tall_step)
-                    if windows and #windows >= 2 then
-                        local seg_total = #windows
-                        for k = 1, seg_total do
-                            local win = windows[k]
-                            pushSlot({
-                                kind = "strip",
-                                strip_index = k,
-                                strip_total = seg_total,
-                                items = {
-                                    {
-                                        page = p1.number,
-                                        strip_y_ratio = win.y,
-                                        strip_h_ratio = win.h,
-                                        width = p1.width,
-                                        height = p1.height,
-                                        media_type = p1.media_type,
-                                    },
+                local windows = computeTallStripWindowsIfEligible(
+                    p1.width, p1.height, sw, sh, is_landscape, spread_min, tall_step
+                )
+                if windows then
+                    local seg_total = #windows
+                    for k = 1, seg_total do
+                        local win = windows[k]
+                        pushSlot({
+                            kind = "strip",
+                            strip_index = k,
+                            strip_total = seg_total,
+                            items = {
+                                {
+                                    page = p1.number,
+                                    strip_y_ratio = win.y,
+                                    strip_h_ratio = win.h,
+                                    width = p1.width,
+                                    height = p1.height,
+                                    media_type = p1.media_type,
                                 },
-                                progress_page = p1.number,
-                                label = string.format("%d(%d/%d)", p1.number, k, seg_total),
-                            })
-                        end
-                        emitted_strip = true
+                            },
+                            progress_page = p1.number,
+                            label = string.format("%d(%d/%d)", p1.number, k, seg_total),
+                        })
                     end
+                    emitted_strip = true
                 end
             end
 
@@ -876,18 +982,43 @@ function RenderSlots.buildDecodeOpts(slot, item, eff, metrics, ctx)
 end
 
 --- Determine whether newly probed image dimensions require rebuilding RenderSlots.
-function RenderSlots.shouldRebuildAfterLazyProbe(pw, ph, eff, opts)
+-- Accepts both `shouldRebuildAfterLazyProbe(slot, probed_w, probed_h, cfg, screen_metrics, opts)`
+-- and legacy `shouldRebuildAfterLazyProbe(probed_w, probed_h, cfg, opts)`.
+function RenderSlots.shouldRebuildAfterLazyProbe(slot, probed_w, probed_h, cfg, screen_metrics, opts)
+    local pw, ph, eff_in, metrics_in, options
+    if type(slot) == "number" then
+        pw, ph, eff_in, options = slot, probed_w, probed_h, cfg
+        metrics_in = type(options) == "table" and options.screen_metrics or nil
+    else
+        pw, ph, eff_in, metrics_in, options = probed_w, probed_h, cfg, screen_metrics, opts
+    end
     if type(pw) ~= "number" or type(ph) ~= "number" or pw <= 0 or ph <= 0 then
         return false
     end
-    local cfg = type(eff) == "table" and eff or RenderSlots.DEFAULT_SETTINGS
-    local options = type(opts) == "table" and opts or {}
-    local spread_min = tonumber(options.spread_aspect_threshold) or DEFAULT_SPREAD_ASPECT_THRESHOLD
-    local spread_max = tonumber(options.spread_max_aspect) or DEFAULT_SPREAD_MAX_ASPECT
+    local eff = RenderSlots.mergeDefaults(eff_in)
+    local o = type(options) == "table" and options or {}
+    local metrics = type(metrics_in) == "table" and metrics_in or {}
+    local sw = math.max(1, math.floor(tonumber(metrics.w) or 1404))
+    local sh = math.max(1, math.floor(tonumber(metrics.h) or 1872))
+    local is_landscape = metrics.is_landscape
+    if is_landscape == nil then
+        is_landscape = sw > sh
+    end
+    local spread_min = tonumber(o.spread_aspect_threshold) or DEFAULT_SPREAD_ASPECT_THRESHOLD
+    local spread_max = tonumber(o.spread_max_aspect) or DEFAULT_SPREAD_MAX_ASPECT
+    local tall_step = tonumber(o.tall_strip_step_ratio) or DEFAULT_TALL_STRIP_STEP_RATIO
+
     local aspect = pw / ph
-    return (cfg.split_wide_pages == true and aspect >= spread_min and aspect <= spread_max)
-        or (cfg.dual_page_mode ~= "off" and aspect >= spread_min)
-        or ((ph / pw) >= TALL_STRIP_LANDSCAPE_MIN_ASPECT)
+    local dual_mode = eff.dual_page_mode or "off"
+    local dual_active = (dual_mode == "always") or (dual_mode == "landscape_auto" and is_landscape == true)
+
+    if dual_active then
+        return aspect >= spread_min
+    end
+    if eff.split_wide_pages == true and aspect >= spread_min and aspect <= spread_max then
+        return true
+    end
+    return computeTallStripWindowsIfEligible(pw, ph, sw, sh, is_landscape, spread_min, tall_step) ~= nil
 end
 
 return RenderSlots

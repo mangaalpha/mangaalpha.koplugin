@@ -66,6 +66,171 @@ local function clampInt(v, lo, hi)
     return n
 end
 
+local function clamp01(v)
+    if type(v) ~= "number" or v ~= v or v <= 0 then
+        return 0.0
+    end
+    if v >= 1.0 then
+        return 1.0
+    end
+    return v
+end
+
+local function normalizeRect01(rect, ref_w, ref_h)
+    if type(rect) ~= "table" then
+        return nil
+    end
+    local rx = tonumber(rect.x) or 0
+    local ry = tonumber(rect.y) or 0
+    local rw = tonumber(rect.w)
+    local rh = tonumber(rect.h)
+    if not rw or not rh or rw <= 0 or rh <= 0 then
+        return nil
+    end
+    local is_norm = (rect.normalized == true)
+        or (ref_w > 2 and ref_h > 2 and rx >= 0 and ry >= 0 and rx <= 1.0 and ry <= 1.0 and rw <= 1.0 and rh <= 1.0)
+    if is_norm then
+        local x0 = clamp01(rx)
+        local y0 = clamp01(ry)
+        local w0 = clamp01(math.min(rw, 1.0 - x0))
+        local h0 = clamp01(math.min(rh, 1.0 - y0))
+        if w0 <= 0 or h0 <= 0 then
+            return nil
+        end
+        return { x = x0, y = y0, w = w0, h = h0 }
+    end
+    local sw = tonumber(rect.space_w) or ref_w
+    local sh = tonumber(rect.space_h) or ref_h
+    if not sw or not sh or sw <= 0 or sh <= 0 then
+        return nil
+    end
+    local x0 = clamp01(rx / sw)
+    local y0 = clamp01(ry / sh)
+    local w0 = clamp01(math.min(rw / sw, 1.0 - x0))
+    local h0 = clamp01(math.min(rh / sh, 1.0 - y0))
+    if w0 <= 0 or h0 <= 0 then
+        return nil
+    end
+    return { x = x0, y = y0, w = w0, h = h0 }
+end
+
+local function intersectNormRect(a, b)
+    if not b then
+        return a
+    end
+    local x0 = math.max(a.x, b.x)
+    local y0 = math.max(a.y, b.y)
+    local x1 = math.min(a.x + a.w, b.x + b.w)
+    local y1 = math.min(a.y + a.h, b.y + b.h)
+    if x1 <= x0 or y1 <= y0 then
+        return a
+    end
+    return { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
+end
+
+local function composeNormRect(outer, inner)
+    local fx = clamp01(outer.x + inner.x * outer.w)
+    local fy = clamp01(outer.y + inner.y * outer.h)
+    local fw = clamp01(math.min(inner.w * outer.w, 1.0 - fx))
+    local fh = clamp01(math.min(inner.h * outer.h, 1.0 - fy))
+    return { x = fx, y = fy, w = fw, h = fh }
+end
+
+--- Map a viewport rectangle in parent_bb coordinates back to full /raw original image coordinates,
+--- inverting rotate_deg (0/90/180/270 matching KOReader Blitbuffer:rotatedCopy) and composing
+--- half_rect, crop_rect, and auto_crop_rect recorded from decodeAndTransform.
+function QuadrantZoom.mapViewportToRawRegion(current_rect, parent_w, parent_h, orig_w, orig_h, opts)
+    local pw = math.max(1, math.floor(tonumber(parent_w) or 1))
+    local ph = math.max(1, math.floor(tonumber(parent_h) or 1))
+    local rw_orig = math.max(1, math.floor(tonumber(orig_w) or pw))
+    local rh_orig = math.max(1, math.floor(tonumber(orig_h) or ph))
+
+    local u = clamp01((tonumber(current_rect.x) or 0) / pw)
+    local v = clamp01((tonumber(current_rect.y) or 0) / ph)
+    local uw = clamp01((tonumber(current_rect.w) or pw) / pw)
+    local vh = clamp01((tonumber(current_rect.h) or ph) / ph)
+
+    local o = type(opts) == "table" and opts or {}
+    local sm = type(o.source_meta) == "table" and o.source_meta or o
+    local rot = math.floor(tonumber(sm.rotate_deg or o.rotate_deg) or 0) % 360
+    if rot < 0 then
+        rot = rot + 360
+    end
+
+    -- Step 1: Invert parent rotation back to pre-rotation cropped space [0, 1]^2.
+    local pu, pv, puw, pvh
+    if rot == 90 then
+        pu = clamp01(1.0 - (v + vh))
+        pv = u
+        puw = vh
+        pvh = uw
+    elseif rot == 180 then
+        pu = clamp01(1.0 - (u + uw))
+        pv = clamp01(1.0 - (v + vh))
+        puw = uw
+        pvh = vh
+    elseif rot == 270 then
+        pu = v
+        pv = clamp01(1.0 - (u + uw))
+        puw = vh
+        pvh = uw
+    else
+        pu, pv, puw, pvh = u, v, uw, vh
+    end
+
+    -- Step 2: Compose parent's source sub-rect in full /raw normalized [0, 1]^2 space.
+    local ref_w = (tonumber(sm.orig_w) and tonumber(sm.orig_w) > 0) and tonumber(sm.orig_w) or rw_orig
+    local ref_h = (tonumber(sm.orig_h) and tonumber(sm.orig_h) > 0) and tonumber(sm.orig_h) or rh_orig
+    local src_box = { x = 0.0, y = 0.0, w = 1.0, h = 1.0 }
+
+    local orig_crop_rect = sm.orig_crop_rect or o.orig_crop_rect
+    if type(orig_crop_rect) == "table" then
+        -- ImagePipeline.decodeAndTransform already maps fused half_rect + crop_rect + auto_crop
+        -- into exact orig_w x orig_h coordinates (even when used_lowmem == true).
+        src_box = intersectNormRect(src_box, normalizeRect01(orig_crop_rect, ref_w, ref_h))
+    else
+        local half_rect = sm.half_rect or o.half_rect
+        if type(half_rect) == "table" then
+            src_box = intersectNormRect(src_box, normalizeRect01(half_rect, ref_w, ref_h))
+        end
+
+        local strip_rect = sm.strip_crop_rect
+        if type(strip_rect) == "table" then
+            src_box = intersectNormRect(src_box, normalizeRect01(strip_rect, ref_w, ref_h))
+        end
+
+        local crop_rect = sm.crop_rect or o.crop_rect
+        if type(crop_rect) == "table" then
+            local crop_is_explicit_space = (crop_rect.normalized == true)
+                or (tonumber(crop_rect.space_w) ~= nil and tonumber(crop_rect.space_h) ~= nil)
+            if crop_is_explicit_space or sm.used_lowmem ~= true then
+                src_box = intersectNormRect(src_box, normalizeRect01(crop_rect, ref_w, ref_h))
+            end
+        end
+
+        local auto_crop_rect = sm.auto_crop_rect or o.auto_crop_rect
+        if type(auto_crop_rect) == "table" then
+            local norm_ac = normalizeRect01(auto_crop_rect, ref_w, ref_h)
+            if norm_ac then
+                if auto_crop_rect.relative == true then
+                    src_box = composeNormRect(src_box, norm_ac)
+                else
+                    src_box = intersectNormRect(src_box, norm_ac)
+                end
+            end
+        end
+    end
+
+    local final_norm = composeNormRect(src_box, { x = pu, y = pv, w = puw, h = pvh })
+
+    local raw_x = clampInt(math.floor(final_norm.x * rw_orig + 0.5), 0, math.max(0, rw_orig - 1))
+    local raw_y = clampInt(math.floor(final_norm.y * rh_orig + 0.5), 0, math.max(0, rh_orig - 1))
+    local raw_w = clampInt(math.max(1, math.floor(final_norm.w * rw_orig + 0.5)), 1, math.max(1, rw_orig - raw_x))
+    local raw_h = clampInt(math.max(1, math.floor(final_norm.h * rh_orig + 0.5)), 1, math.max(1, rh_orig - raw_y))
+
+    return { x = raw_x, y = raw_y, w = raw_w, h = raw_h }
+end
+
 local function copyRect(r)
     if type(r) ~= "table" then
         return nil
@@ -401,19 +566,24 @@ function QuadrantZoom:upgradeToRaw(raw_bytes, orig_w, orig_h, opts)
     if rw_orig <= 0 then rw_orig = self.parent_w end
     if rh_orig <= 0 then rh_orig = self.parent_h end
 
-    local r = self.current_rect
-    local norm_x = r.x / math.max(1, self.parent_w)
-    local norm_y = r.y / math.max(1, self.parent_h)
-    local norm_w = r.w / math.max(1, self.parent_w)
-    local norm_h = r.h / math.max(1, self.parent_h)
-
-    local raw_x = clampInt(math.floor(norm_x * rw_orig + 0.5), 0, math.max(0, rw_orig - 1))
-    local raw_y = clampInt(math.floor(norm_y * rh_orig + 0.5), 0, math.max(0, rh_orig - 1))
-    local raw_w = clampInt(math.max(1, math.floor(norm_w * rw_orig + 0.5)), 1, math.max(1, rw_orig - raw_x))
-    local raw_h = clampInt(math.max(1, math.floor(norm_h * rh_orig + 0.5)), 1, math.max(1, rh_orig - raw_y))
-
-    local raw_region = { x = raw_x, y = raw_y, w = raw_w, h = raw_h }
-    local hd_bb, meta, err = pipeline.decodeRegionCrop(raw_bytes, raw_region, opts)
+    local raw_region = QuadrantZoom.mapViewportToRawRegion(
+        self.current_rect,
+        self.parent_w,
+        self.parent_h,
+        rw_orig,
+        rh_orig,
+        opts
+    )
+    local crop_opts = nil
+    if type(opts) == "table" then
+        crop_opts = {}
+        for k, v in pairs(opts) do
+            if k ~= "source_meta" and k ~= "auto_crop_rect" and k ~= "strip_crop_rect" then
+                crop_opts[k] = v
+            end
+        end
+    end
+    local hd_bb, meta, err = pipeline.decodeRegionCrop(raw_bytes, raw_region, crop_opts)
     if not hd_bb then
         return nil, nil, err or "HD region decode failed"
     end
@@ -426,7 +596,7 @@ function QuadrantZoom:upgradeToRaw(raw_bytes, orig_w, orig_h, opts)
     self.hd_region = raw_region
     self.hd_meta = meta
     self.is_hd = true
-    self.zoom_factor = rw_orig / math.max(1, raw_w)
+    self.zoom_factor = rw_orig / math.max(1, raw_region.w)
 
     return hd_bb, meta, nil
 end

@@ -858,7 +858,7 @@ function NativeEpubBridge:_handleEndOfBook(session)
         launcher.setReturnToBookshelf(true)
     end
 
-    if type(session.next_book) == "table" then
+    if next_is_epub or next_is_comic then
         local transferred_owned = nil
         if next_is_epub and session._owned_api_client and not self:_isClientClosed(session._owned_api_client) then
             transferred_owned = session._owned_api_client
@@ -888,7 +888,7 @@ function NativeEpubBridge:_handleEndOfBook(session)
         elseif next_is_comic then
             session.on_open_next_comic(session.next_book, next_ctx)
         end
-        -- Return true so KOReader's default end-of-book dialog does not fire twice.
+        -- Return true ONLY when MangaAlpha actually took over next-volume continuation.
         return true
     end
 

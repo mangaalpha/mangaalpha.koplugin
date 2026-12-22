@@ -708,38 +708,48 @@ function Methods:_syncScreensaverCover(opts)
     local pool = self.pool or (type(self.api_client) == "table" and self.api_client.pool) or nil
 
     if type(raw_bytes) == "string" and #raw_bytes > 0 then
-        local has_active = false
-        if storage and type(storage.findActiveScreensaverCover) == "function" then
-            local ok_f, existing = pcall(storage.findActiveScreensaverCover, self.storage_opts)
-            has_active = ok_f and (type(existing) == "string" and existing ~= "")
-        end
-        if has_active then
+        if cur_book_id ~= "" and self._screensaver_synced_book_id == cur_book_id then
             return false
         end
         if self.plugin and type(self.plugin.updateActiveScreensaverCover) == "function" then
-            pcall(self.plugin.updateActiveScreensaverCover, self.plugin, {
+            local ok_c, saved_path = pcall(self.plugin.updateActiveScreensaverCover, self.plugin, {
                 book_id = cur_book_id,
                 series_id = cur_series_id,
                 api_client = self.api_client,
                 pool = pool,
                 bytes = raw_bytes,
             })
-            return true
+            if ok_c and saved_path ~= false then
+                self._screensaver_synced_book_id = cur_book_id
+            end
+            return ok_c
         elseif storage and type(storage.saveScreensaverCover) == "function" then
-            pcall(storage.saveScreensaverCover, raw_bytes, self.storage_opts)
-            return true
+            local ok_s, saved_path = pcall(storage.saveScreensaverCover, raw_bytes, self.storage_opts)
+            if ok_s and saved_path ~= false then
+                self._screensaver_synced_book_id = cur_book_id
+            end
+            return ok_s
         end
         return false
     end
 
     if self.plugin and type(self.plugin.updateActiveScreensaverCover) == "function" then
-        pcall(self.plugin.updateActiveScreensaverCover, self.plugin, {
+        local ok_c, saved_path = pcall(self.plugin.updateActiveScreensaverCover, self.plugin, {
             book_id = cur_book_id,
             series_id = cur_series_id,
             api_client = self.api_client,
             pool = pool,
+            on_done = function(done_path)
+                if type(done_path) == "string" and done_path ~= ""
+                    and not self._closed and self:getBookId() == cur_book_id then
+                    self._screensaver_synced_book_id = cur_book_id
+                end
+            end,
         })
-        return true
+        if ok_c and type(saved_path) == "string" and saved_path ~= "" then
+            self._screensaver_synced_book_id = cur_book_id
+        end
+        return ok_c
     end
     return false
 end
@@ -813,19 +823,24 @@ function Methods:loadManifest(opts)
 
     self._slot_load_state = "loading"
 
-    self.page_source:getManifest(book_id, function(ok, data, meta_or_err)
+    self.page_source:getManifest(book_id, function(ok, data, meta_or_err, fourth_meta)
         if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
             return
         end
         if not ok then
-            local meta = type(meta_or_err) == "table" and meta_or_err
-                or (type(data) == "table" and data or {})
-            if meta.archive_locked == true or meta.status == 423 then
-                self:_handleArchiveLocked(meta, data)
+            local meta = (type(fourth_meta) == "table" and fourth_meta)
+                or (type(meta_or_err) == "table" and meta_or_err)
+                or (type(data) == "table" and data)
+                or {}
+            if meta.archive_locked == true or tonumber(meta.status) == 423 then
+                local lock_err = (type(data) == "string" and data ~= "" and data)
+                    or (type(meta_or_err) == "string" and meta_or_err ~= "" and meta_or_err)
+                    or meta.error
+                self:_handleArchiveLocked(meta, lock_err)
                 return
             end
-            local err_text = type(data) == "string" and data
-                or (type(meta_or_err) == "string" and meta_or_err)
+            local err_text = (type(data) == "string" and data ~= "" and data)
+                or (type(meta_or_err) == "string" and meta_or_err ~= "" and meta_or_err)
                 or meta.error
                 or "manifest_failed"
             if not options.after_reconnect and not self:_isServerLoopback() and IO.isNetworkError(err_text, meta) then
@@ -905,7 +920,8 @@ function Methods:_buildDecodeOpts(slot, item, meta)
 end
 
 function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes)
-    if not slot.lazy_probe or (item.width and item.width > 0 and item.height and item.height > 0) then
+    if not slot or not slot.lazy_probe or not item
+        or (item.width and item.width > 0 and item.height and item.height > 0) then
         return false
     end
     if not self.image_pipeline or type(self.image_pipeline.probeDimensions) ~= "function" then
@@ -927,19 +943,39 @@ function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes)
     end
     item.width = pw
     item.height = ph
-    slot.lazy_probe = nil
+
+    local any_unprobed = false
+    if type(slot.items) == "table" then
+        for i = 1, #slot.items do
+            local it = slot.items[i]
+            if not (it.width and it.width > 0 and it.height and it.height > 0) then
+                any_unprobed = true
+                break
+            end
+        end
+    end
+    if not any_unprobed then
+        slot.lazy_probe = nil
+    end
 
     local eff = self:getEffectiveSettings()
+    local metrics = self:getScreenMetrics()
     local deps = IO.getDeps(self)
     local sr = deps.StreamReader
-    local needs_rebuild = RenderSlots.shouldRebuildAfterLazyProbe(pw, ph, eff, {
+    local needs_rebuild = RenderSlots.shouldRebuildAfterLazyProbe(slot, pw, ph, eff, metrics, {
         spread_aspect_threshold = type(sr) == "table" and sr.SPREAD_ASPECT_THRESHOLD or nil,
         spread_max_aspect = type(sr) == "table" and sr.SPREAD_MAX_ASPECT or nil,
+        tall_strip_step_ratio = type(sr) == "table" and sr.TALL_STRIP_STEP_RATIO or nil,
     })
 
     if needs_rebuild then
+        local anchor_page = item.page
+        if slot.kind == "dual" and type(slot.items) == "table" and slot.items[1] and slot.items[1].page
+            and self._last_nav_dir ~= -1 then
+            anchor_page = slot.items[1].page
+        end
         local prefer_second = (self._last_nav_dir == -1)
-        self:rebuildSlots(item.page, prefer_second)
+        self:rebuildSlots(anchor_page, prefer_second)
         return true
     end
     return false
@@ -970,6 +1006,30 @@ function Methods:_isSlotFullyDecoded(book_id, slot, gen)
     return true
 end
 
+local function enrichDecodeMeta(dec_meta, decode_opts)
+    local out = {}
+    if type(dec_meta) == "table" then
+        for k, v in pairs(dec_meta) do
+            out[k] = v
+        end
+    end
+    if type(decode_opts) == "table" then
+        if decode_opts.half_rect ~= nil and out.half_rect == nil then
+            out.half_rect = decode_opts.half_rect
+        end
+        if decode_opts.crop_rect ~= nil and out.strip_crop_rect == nil then
+            out.strip_crop_rect = decode_opts.crop_rect
+        end
+        if out.rotate_deg == nil then
+            out.rotate_deg = decode_opts.rotate_deg or 0
+        end
+        if out.auto_crop == nil then
+            out.auto_crop = (decode_opts.auto_crop == true)
+        end
+    end
+    return out
+end
+
 function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts)
     if not self.image_pipeline or type(self.image_pipeline.decodeAndTransform) ~= "function" then
         self.last_error = "image_pipeline_unavailable"
@@ -991,7 +1051,7 @@ function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts
 
     local sk = RenderSlots.slotItemCacheKey(slot, item)
     local protected = self:_getSlotProtectedKeys(book_id, slot, gen)
-    self:_putDecodedStash(book_id, sk, item.page, gen, bb, dec_meta, protected)
+    self:_putDecodedStash(book_id, sk, item.page, gen, bb, enrichDecodeMeta(dec_meta, decode_opts), protected)
 
     -- When page 1 decodes cleanly, pass raw image bytes as screensaver cover fallback if no cover exists yet.
     if item.page == 1 and type(bytes) == "string" and #bytes > 0 then
@@ -1016,15 +1076,15 @@ function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts
             local sib_item = sibling_slot.items[1]
             local sib_sk = RenderSlots.slotItemCacheKey(sibling_slot, sib_item)
             if not self:_getDecodedStash(book_id, sib_sk, gen) then
-                local sib_bb, sib_meta = self.image_pipeline.decodeAndTransform(
-                    bytes,
-                    self:_buildDecodeOpts(sibling_slot, sib_item, meta)
-                )
+                local sib_opts = self:_buildDecodeOpts(sibling_slot, sib_item, meta)
+                local sib_bb, sib_meta = self.image_pipeline.decodeAndTransform(bytes, sib_opts)
                 if type(sib_bb) ~= "nil" and sib_bb ~= false then
                     if self._closed or book_id ~= self:getBookId() or gen ~= self:getRenderProfileGen() then
                         Theme.safeFree(sib_bb)
                     else
-                        self:_putDecodedStash(book_id, sib_sk, sib_item.page, gen, sib_bb, sib_meta, protected)
+                        self:_putDecodedStash(
+                            book_id, sib_sk, sib_item.page, gen, sib_bb, enrichDecodeMeta(sib_meta, sib_opts), protected
+                        )
                     end
                 end
             end
@@ -1077,12 +1137,24 @@ function Methods:_onSlotReady(slot, opts)
         if type(self.swipe_governor.performTurnRefresh) == "function" then
             local eff_swipe = (opts and opts.skip_swipe) and "off"
                 or (eff.swipe_mode or eff.swipe_animation or "off")
+            local raw_dir = (opts and opts.direction) or self._last_nav_dir
+            local sweep_dir
+            if raw_dir == "ltr" or raw_dir == "rtl" then
+                sweep_dir = raw_dir
+            else
+                local nav_sign = (tonumber(raw_dir) == -1) and -1 or 1
+                local is_rtl = RenderSlots.isRtl(eff)
+                sweep_dir = ((is_rtl and nav_sign == 1) or ((not is_rtl) and nav_sign == -1)) and "ltr" or "rtl"
+            end
+            local metrics = self:getScreenMetrics()
             pcall(self.swipe_governor.performTurnRefresh, self.swipe_governor, {
                 widget = self,
                 need_full_refresh = need_full,
                 swipe_mode = eff_swipe,
                 swipe_animation = eff_swipe,
-                direction = (opts and opts.direction) or self._last_nav_dir,
+                direction = sweep_dir,
+                screen_w = metrics.w,
+                screen_h = metrics.h,
             })
         else
             self:_setDirty(refresh_mode)
@@ -1183,6 +1255,10 @@ function Methods:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opt
         self.last_error = nil
         self:_putRawCache(book_id, item.page, bytes, meta, used_bypass)
 
+        if self:getCurrentSlot() ~= slot then
+            return
+        end
+
         -- Check lazy dimension probe before decoding!
         if self:_maybeLazyProbeAndReanchor(slot, item, bytes) then
             self:loadCurrentSlot(opts)
@@ -1194,7 +1270,7 @@ function Methods:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opt
             self:_purgeStaleDecodedGen(cur_gen)
         end
         local active_slot = self:getCurrentSlot()
-        if not active_slot or self.current_slot_index ~= slot_idx then
+        if not active_slot or self.current_slot_index ~= slot_idx or active_slot ~= slot then
             return
         end
 
@@ -1382,8 +1458,15 @@ end
 function Methods:onSettingsChanged(opts)
     local cur_slot = self:getCurrentSlot()
     local anchor_page = cur_slot and cur_slot.progress_page or 1
+    local rotated = false
+    if type(self._applyScreenRotation) == "function" then
+        rotated = self:_applyScreenRotation() == true
+    end
     local new_gen = self:getRenderProfileGen()
-    if new_gen ~= self._last_render_gen then
+    if rotated then
+        self:_clearDecodedStash()
+        self._last_render_gen = new_gen
+    elseif new_gen ~= self._last_render_gen then
         self:_purgeStaleDecodedGen(new_gen)
     end
     local eff = self:getEffectiveSettings()
@@ -1392,7 +1475,7 @@ function Methods:onSettingsChanged(opts)
     else
         self:_startWifiKeepalive()
     end
-    if not opts or opts.rebuild_slots ~= false then
+    if rotated or not opts or opts.rebuild_slots ~= false then
         self:rebuildSlots(anchor_page, false)
     end
     if self.chrome and type(self.chrome.syncFromReader) == "function" then
@@ -1610,7 +1693,7 @@ function Methods:setCurrentPageAsCover(cb)
     end
     if self.page_source and type(self.page_source.fetchSlotBytes) == "function" then
         self.page_source:fetchSlotBytes(book_id, { page = page_num, lane = "interactive" },
-            { lane = "interactive" }, function(ok, bytes, _meta, err)
+            { lane = "interactive", bypass_low_bw = true }, function(ok, bytes, _meta, err)
                 if not ok or type(bytes) ~= "string" then
                     if type(cb) == "function" then
                         cb(false, err or "fetch_cover_bytes_failed")

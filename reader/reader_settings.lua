@@ -52,7 +52,7 @@ ReaderSettings.DEFAULTS = {
     rotate_wide_pages = false,
     rotate_wide_180 = false,
     dual_page_mode = "landscape_auto",
-    cover_first = false,
+    cover_first = true,
     tap_zone_scheme = "default_lr",
     tap_zone_invert = "none",
 
@@ -184,6 +184,11 @@ local LEVELS_PRESETS = {
     },
 }
 
+local LEVELS_PRESET_ALIASES = {
+    off = "original",
+    eink_contrast = "clean_contrast",
+}
+
 -- Bidirectional alias normalization between canonical cloud/storage keys and ReaderChrome/StreamReader keys.
 local KEY_TO_CANONICAL = {
     levels_enabled = "level_enabled",
@@ -194,13 +199,32 @@ local KEY_TO_CANONICAL = {
     swipe_animation = "swipe_mode",
     show_tap_zone_guide = "show_tap_guide",
     rotate_wide_reverse = "rotate_wide_180",
+    zoom_start_position = "zoom_start",
+    screen_rotation = "rotation_mode",
+    landscape_zoom_wide = "landscape_auto_zoom_wide",
 }
+
+local CANONICAL_TO_ALIASES = {}
+for alias_k, canon_k in pairs(KEY_TO_CANONICAL) do
+    local list = CANONICAL_TO_ALIASES[canon_k]
+    if not list then
+        list = {}
+        CANONICAL_TO_ALIASES[canon_k] = list
+    end
+    list[#list + 1] = alias_k
+end
 
 local function canonicalizeKeyAndValue(key, value)
     local canon = KEY_TO_CANONICAL[key] or key
     local val = value
     if canon == "reading_mode" and val == "vertical" then
         val = "vertical_paged"
+    elseif canon == "rotation_mode" then
+        if val == "auto" then
+            val = "follow"
+        elseif val == "portrait_reversed" then
+            val = "portrait_inverted"
+        end
     elseif canon == "refresh_policy" then
         if val == "smart" then
             val = "smart_ghosting"
@@ -209,6 +233,17 @@ local function canonicalizeKeyAndValue(key, value)
         end
     end
     return canon, val
+end
+
+local function toUiAliasValue(alias_key, canon_val)
+    if alias_key == "screen_rotation" then
+        if canon_val == "follow" then
+            return "auto"
+        elseif canon_val == "portrait_inverted" then
+            return "portrait_reversed"
+        end
+    end
+    return canon_val
 end
 
 -- ============================================================================
@@ -659,6 +694,27 @@ function ReaderSettings:getRenderProfileGen()
     return self.render_profile_gen
 end
 
+local function readLayerCanonical(layer_tbl, canon_key)
+    if type(layer_tbl) ~= "table" then
+        return nil
+    end
+    if layer_tbl[canon_key] ~= nil then
+        local _, v = canonicalizeKeyAndValue(canon_key, layer_tbl[canon_key])
+        return v
+    end
+    local aliases = CANONICAL_TO_ALIASES[canon_key]
+    if aliases then
+        for i = 1, #aliases do
+            local ak = aliases[i]
+            if layer_tbl[ak] ~= nil then
+                local _, v = canonicalizeKeyAndValue(ak, layer_tbl[ak])
+                return v
+            end
+        end
+    end
+    return nil
+end
+
 --- Evaluate effective settings for a series_id.
 -- Hardware keys strictly read ONLY cfg.devices[device_id].device_prefs -> DEFAULTS.
 -- Reader/filter keys strictly follow series > device > global > DEFAULTS.
@@ -672,41 +728,43 @@ function ReaderSettings:getEffective(series_id)
         and self.cfg.series[sid] or nil
 
     local keys_seen = {}
-    for k in pairs(ReaderSettings.DEFAULTS) do
-        keys_seen[k] = true
-    end
-    for k in pairs(global_tbl) do
-        keys_seen[k] = true
-    end
-    for k in pairs(dev_prefs) do
-        keys_seen[k] = true
-    end
-    if series_tbl then
-        for k in pairs(series_tbl) do
-            keys_seen[k] = true
+    local function addKeys(tbl)
+        if type(tbl) ~= "table" then
+            return
+        end
+        for k in pairs(tbl) do
+            keys_seen[KEY_TO_CANONICAL[k] or k] = true
         end
     end
+    addKeys(ReaderSettings.DEFAULTS)
+    addKeys(global_tbl)
+    addKeys(dev_prefs)
+    addKeys(series_tbl)
 
     local effective = {}
     local is_series_override = {}
 
     for k in pairs(keys_seen) do
         if ReaderSettings.DEVICE_ONLY_KEYS[k] then
-            if dev_prefs[k] ~= nil then
-                effective[k] = deepCopy(dev_prefs[k])
+            local dv = readLayerCanonical(dev_prefs, k)
+            if dv ~= nil then
+                effective[k] = deepCopy(dv)
             else
                 effective[k] = deepCopy(ReaderSettings.DEFAULTS[k])
             end
             is_series_override[k] = false
         else
-            if series_tbl ~= nil and series_tbl[k] ~= nil then
-                effective[k] = deepCopy(series_tbl[k])
+            local sv = readLayerCanonical(series_tbl, k)
+            local dv = readLayerCanonical(dev_prefs, k)
+            local gv = readLayerCanonical(global_tbl, k)
+            if sv ~= nil then
+                effective[k] = deepCopy(sv)
                 is_series_override[k] = true
-            elseif dev_prefs[k] ~= nil then
-                effective[k] = deepCopy(dev_prefs[k])
+            elseif dv ~= nil then
+                effective[k] = deepCopy(dv)
                 is_series_override[k] = false
-            elseif global_tbl[k] ~= nil then
-                effective[k] = deepCopy(global_tbl[k])
+            elseif gv ~= nil then
+                effective[k] = deepCopy(gv)
                 is_series_override[k] = false
             else
                 effective[k] = deepCopy(ReaderSettings.DEFAULTS[k])
@@ -717,8 +775,8 @@ function ReaderSettings:getEffective(series_id)
 
     -- Expose legacy/UI aliases in effective view while keeping stored cfg & cloud keys strictly canonical.
     for alias_key, canon_key in pairs(KEY_TO_CANONICAL) do
-        if effective[alias_key] == nil and effective[canon_key] ~= nil then
-            effective[alias_key] = deepCopy(effective[canon_key])
+        if effective[canon_key] ~= nil then
+            effective[alias_key] = deepCopy(toUiAliasValue(alias_key, effective[canon_key]))
             is_series_override[alias_key] = is_series_override[canon_key] == true
         end
     end
@@ -726,18 +784,9 @@ function ReaderSettings:getEffective(series_id)
     return effective, is_series_override
 end
 
---- Update a setting in the appropriate layer and schedule 250ms debounced atomic save + cloud sync.
-function ReaderSettings:setSetting(scope, series_id, key, value)
-    if type(key) ~= "string" or key == "" then
-        return false, "invalid_setting_key"
-    end
-    key, value = canonicalizeKeyAndValue(key, value)
-    local allowed = VALID_ENUMS[key]
-    if allowed and not allowed[value] then
-        return false, "invalid_setting_value:" .. tostring(key)
-    end
-
+function ReaderSettings:_writeCanonicalEntry(scope, sid, key, value)
     local prev_val
+    local layer
     if ReaderSettings.DEVICE_ONLY_KEYS[key] then
         -- Device-only preferences never leak into cfg.global or cfg.series.
         local node = self:_ensureOwnDeviceNode()
@@ -746,41 +795,139 @@ function ReaderSettings:setSetting(scope, series_id, key, value)
         if key == "server_offload" and type(value) == "table" then
             node.server_offload = deepCopy(value)
         end
-        self._dirty.device = true
-        self._dirty_rev.device = self:_nextRev()
+        layer = "device"
     elseif scope == "series" then
-        local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
-        if not sid then
-            return false, "missing_series_id"
-        end
         self.cfg.series = type(self.cfg.series) == "table" and self.cfg.series or {}
         if type(self.cfg.series[sid]) ~= "table" then
             self.cfg.series[sid] = {}
         end
         prev_val = self.cfg.series[sid][key]
         self.cfg.series[sid][key] = deepCopy(value)
-        self._dirty.series[sid] = true
-        self._dirty_rev.series[sid] = self:_nextRev()
-        self._deleted_series[sid] = nil
-        self._dirty_rev.deleted_series[sid] = nil
+        layer = "series"
     elseif scope == "device" then
         local node = self:_ensureOwnDeviceNode()
         prev_val = node.device_prefs[key]
         node.device_prefs[key] = deepCopy(value)
-        self._dirty.device = true
-        self._dirty_rev.device = self:_nextRev()
+        layer = "device"
     else
         self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
         prev_val = self.cfg.global[key]
         self.cfg.global[key] = deepCopy(value)
+        layer = "global"
+    end
+    local visual_changed = (VISUAL_KEYS[key] == true) and (not valuesEqual(prev_val, value))
+    return layer, visual_changed
+end
+
+--- Update multiple settings atomically in one batch with a single render_profile_gen bump
+--- and a single debounced atomic save + cloud sync.
+-- Accepts both `setBatch(scope, series_id, kvs)` and `setBatch(scope, kvs)`.
+function ReaderSettings:setBatch(scope, series_id, kvs)
+    if type(series_id) == "table" and kvs == nil then
+        kvs = series_id
+        series_id = nil
+    end
+    if type(kvs) ~= "table" then
+        return false, "invalid_batch_table"
+    end
+
+    local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
+    local entries = {}
+    for raw_k, raw_v in pairs(kvs) do
+        if type(raw_k) ~= "string" or raw_k == "" then
+            return false, "invalid_setting_key"
+        end
+        local canon_k, canon_v = canonicalizeKeyAndValue(raw_k, raw_v)
+        local allowed = VALID_ENUMS[canon_k]
+        if allowed and not allowed[canon_v] then
+            return false, "invalid_setting_value:" .. tostring(canon_k)
+        end
+        if not ReaderSettings.DEVICE_ONLY_KEYS[canon_k] and scope == "series" and not sid then
+            return false, "missing_series_id"
+        end
+        entries[#entries + 1] = { key = canon_k, value = canon_v }
+    end
+
+    if #entries == 0 then
+        return true, nil
+    end
+
+    local touched_global = false
+    local touched_device = false
+    local touched_series = false
+    local visual_changed = false
+
+    for i = 1, #entries do
+        local e = entries[i]
+        local layer, v_changed = self:_writeCanonicalEntry(scope, sid, e.key, e.value)
+        if layer == "device" then
+            touched_device = true
+        elseif layer == "series" then
+            touched_series = true
+        else
+            touched_global = true
+        end
+        if v_changed then
+            visual_changed = true
+        end
+    end
+
+    if touched_device then
+        self._dirty.device = true
+        self._dirty_rev.device = self:_nextRev()
+    end
+    if touched_series and sid then
+        self._dirty.series[sid] = true
+        self._dirty_rev.series[sid] = self:_nextRev()
+        self._deleted_series[sid] = nil
+        self._dirty_rev.deleted_series[sid] = nil
+    end
+    if touched_global then
         self._dirty.global = true
         self._dirty_rev.global = self:_nextRev()
     end
 
-    if VISUAL_KEYS[key] and not valuesEqual(prev_val, value) then
+    if visual_changed then
         self.render_profile_gen = self.render_profile_gen + 1
     end
 
+    self:_scheduleDebouncedSync()
+    return true, nil
+end
+
+--- Update a setting in the appropriate layer and schedule 250ms debounced atomic save + cloud sync.
+function ReaderSettings:setSetting(scope, series_id, key, value)
+    if type(key) ~= "string" or key == "" then
+        return false, "invalid_setting_key"
+    end
+    if value ~= nil then
+        return self:setBatch(scope, series_id, { [key] = value })
+    end
+    local canon_k, canon_v = canonicalizeKeyAndValue(key, value)
+    local allowed = VALID_ENUMS[canon_k]
+    if allowed and not allowed[canon_v] then
+        return false, "invalid_setting_value:" .. tostring(canon_k)
+    end
+    local sid = (series_id ~= nil and tostring(series_id) ~= "") and tostring(series_id) or nil
+    if not ReaderSettings.DEVICE_ONLY_KEYS[canon_k] and scope == "series" and not sid then
+        return false, "missing_series_id"
+    end
+    local layer, visual_changed = self:_writeCanonicalEntry(scope, sid, canon_k, canon_v)
+    if layer == "device" then
+        self._dirty.device = true
+        self._dirty_rev.device = self:_nextRev()
+    elseif layer == "series" and sid then
+        self._dirty.series[sid] = true
+        self._dirty_rev.series[sid] = self:_nextRev()
+        self._deleted_series[sid] = nil
+        self._dirty_rev.deleted_series[sid] = nil
+    else
+        self._dirty.global = true
+        self._dirty_rev.global = self:_nextRev()
+    end
+    if visual_changed then
+        self.render_profile_gen = self.render_profile_gen + 1
+    end
     self:_scheduleDebouncedSync()
     return true, nil
 end
@@ -791,14 +938,17 @@ function ReaderSettings:clearSeriesKey(series_id, key)
     if not sid or type(key) ~= "string" or key == "" then
         return false, "invalid_args"
     end
-    key = KEY_TO_CANONICAL[key] or key
+    local canon_key = KEY_TO_CANONICAL[key] or key
     local series_tbl = type(self.cfg.series) == "table" and self.cfg.series[sid] or nil
-    if type(series_tbl) ~= "table" or series_tbl[key] == nil then
+    if type(series_tbl) ~= "table" or (series_tbl[canon_key] == nil and series_tbl[key] == nil) then
         return true, nil
     end
 
-    series_tbl[key] = nil
-    if VISUAL_KEYS[key] then
+    series_tbl[canon_key] = nil
+    if key ~= canon_key then
+        series_tbl[key] = nil
+    end
+    if VISUAL_KEYS[canon_key] then
         self.render_profile_gen = self.render_profile_gen + 1
     end
 
@@ -870,21 +1020,25 @@ function ReaderSettings:resetSeriesOverrides(series_id, cb)
     return true, nil
 end
 
---- Apply a named levels preset ("original" or "clean_contrast": 12/88/46).
+--- Apply a named levels preset ("original"/"off" or "clean_contrast"/"eink_contrast": 12/88/46)
+--- in a single batched write (1 render_profile_gen bump & 1 debounced sync).
 function ReaderSettings:applyLevelsPreset(scope, series_id, preset_name)
-    local preset = LEVELS_PRESETS[preset_name]
+    if preset_name == nil and type(series_id) == "string" and scope ~= "series"
+        and (LEVELS_PRESETS[series_id] ~= nil or LEVELS_PRESET_ALIASES[series_id] ~= nil) then
+        preset_name = series_id
+        series_id = nil
+    end
+    local resolved = LEVELS_PRESET_ALIASES[preset_name] or preset_name
+    local preset = LEVELS_PRESETS[resolved]
     if not preset then
         return false, "unknown_levels_preset"
     end
-    local keys = { "level_enabled", "level_black", "level_white", "level_center" }
-    for i = 1, #keys do
-        local k = keys[i]
-        local ok, err = self:setSetting(scope, series_id, k, preset[k])
-        if not ok then
-            return false, err
-        end
-    end
-    return true, nil
+    return self:setBatch(scope, series_id, {
+        level_enabled = preset.level_enabled,
+        level_black = preset.level_black,
+        level_white = preset.level_white,
+        level_center = preset.level_center,
+    })
 end
 
 --- Immediately persist config atomically to disk, then push dirty koreader.* keys to server.

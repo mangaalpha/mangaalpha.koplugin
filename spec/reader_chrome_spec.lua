@@ -1196,4 +1196,324 @@ describe("ReaderChrome bars, menus, tap guide, overlays & 3-Tab zero-scroll sett
         assert.is_true(reader._closed)
         assert.is_true(closed_called)
     end)
+
+    it("handles real RemotePageSource 4-arg manifest errors (423 unlock, 404/500 no reconnect) (B-P1-1)", function()
+        local ApiClient = require("api_client")
+        local PageSource = require("reader.page_source")
+
+        local function runManifestCase(http_res)
+            local ui = makeFakeUIManager()
+            local reconnects = 0
+            local pool = {
+                enqueue = function(_self, _req, on_done)
+                    on_done(http_res)
+                    return 1
+                end,
+                cancel = function() return true end,
+            }
+            local client = ApiClient.new({
+                server_url = "https://manga.example.com",
+                api_key = "test-key",
+                pool = pool,
+            })
+            local real_src = PageSource.RemotePageSource.new(client)
+            local reader = StreamReader.new({
+                book = { id = "bk-real", title = "RealSrc" },
+                page_source = real_src,
+                image_pipeline = makeMockImagePipeline(),
+                reader_settings = makeMockReaderSettings({ keep_wifi_alive = false }),
+                api_client = client,
+                http_worker = {
+                    runWhenConnected = function(cb)
+                        reconnects = reconnects + 1
+                        cb()
+                    end,
+                },
+                ui_manager = ui,
+                screen = { w = 1072, h = 1448, dpi = 300 },
+            })
+            reader:open()
+            return reader, reconnects
+        end
+
+        -- 1. HTTP 423 -> opens unlock dialog, zero Wi-Fi reconnects!
+        local r423, rec423 = runManifestCase({
+            ok = false, status = 423, headers = { ["content-type"] = "application/json" },
+            body = "{\"code\":\"ARCHIVE_LOCKED\"}",
+        })
+        assert.is_true(r423._archive_locked)
+        assert.is_table(r423.chrome.active_unlock_dialog)
+        assert.are.equal(0, rec423)
+        r423:onCloseWidget()
+
+        -- 2. HTTP 404 -> immediate error panel, zero Wi-Fi reconnects!
+        local r404, rec404 = runManifestCase({
+            ok = false, status = 404, headers = {}, body = "Not Found",
+        })
+        assert.are.equal("error", r404._slot_load_state)
+        assert.are.equal(0, rec404)
+        r404:onCloseWidget()
+
+        -- 3. HTTP 500 -> immediate error panel, zero Wi-Fi reconnects!
+        local r500, rec500 = runManifestCase({
+            ok = false, status = 500, headers = {}, body = "Internal Error",
+        })
+        assert.are.equal("error", r500._slot_load_state)
+        assert.are.equal(0, rec500)
+        r500:onCloseWidget()
+    end)
+
+    it("applies real Screen:setRotationMode, restores orig mode on close, syncs drawer & batches mode/preset (B-P1-3/4)", function()
+        local ReaderSettings = require("reader.reader_settings")
+        local tmp_dir = makeTempDir("ma_chrome_rot")
+        local ok_test, err_test = pcall(function()
+            local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+            Storage.ensureZones(storage_opts)
+            local ui = makeFakeUIManager()
+
+            local cur_rot = 0
+            local rot_calls = {}
+            local mock_screen = {
+                DEVICE_ROTATED_UPRIGHT = 0,
+                DEVICE_ROTATED_CLOCKWISE = 1,
+                DEVICE_ROTATED_UPSIDE_DOWN = 2,
+                dpi = 300,
+                getWidth = function() return (cur_rot == 1) and 1872 or 1404 end,
+                getHeight = function() return (cur_rot == 1) and 1404 or 1872 end,
+                getRotationMode = function() return cur_rot end,
+                setRotationMode = function(_self, mode)
+                    cur_rot = mode
+                    rot_calls[#rot_calls + 1] = mode
+                end,
+            }
+
+            local real_rs = ReaderSettings.new({
+                storage = Storage,
+                storage_opts = storage_opts,
+                device_id = "dev-rot",
+                scheduler = ui,
+                screen = mock_screen,
+            })
+            local pipe = makeMockImagePipeline()
+            local src = makeMockPageSource({
+                b1 = {
+                    book_id = "b1",
+                    total_pages = 4,
+                    pages = {
+                        { number = 1, width = 1000, height = 1400 },
+                        { number = 2, width = 1000, height = 1400 },
+                        { number = 3, width = 1000, height = 1400 },
+                        { number = 4, width = 1000, height = 1400 },
+                    },
+                },
+            })
+            local reader = StreamReader.new({
+                book = { id = "b1", title = "RotVol", seriesId = "s1" },
+                series = { id = "s1", title = "RotSeries" },
+                page_source = src,
+                image_pipeline = pipe,
+                reader_settings = real_rs,
+                storage = Storage,
+                storage_opts = storage_opts,
+                ui_manager = ui,
+                screen = mock_screen,
+                device = makeMockDevice(false),
+            })
+            reader:open()
+            assert.are.equal(0, cur_rot)
+            assert.are.equal(1404, reader.dimen.w)
+
+            -- Switch screen_rotation to landscape -> calls Screen:setRotationMode(1), updates dimen, builds dual slots!
+            reader.chrome:_applySettingValue("series", "screen_rotation", "landscape", true)
+            assert.are.equal(1, cur_rot)
+            assert.are.equal(1872, reader.dimen.w)
+            assert.are.equal(1404, reader.dimen.h)
+            assert.are.equal("dual", reader.slots[2].kind)
+
+            -- Switch to portrait_reversed -> setRotationMode(2) and drawer option label matches "反向竖屏".
+            reader.chrome:_applySettingValue("series", "screen_rotation", "portrait_reversed", true)
+            assert.are.equal(2, cur_rot)
+            local tab0 = reader.chrome:buildSettingsTabBlocks(ReaderChrome.TAB_READING_MODE, 600)
+            assert.are.equal("反向竖屏", tab0[2].value_button.text)
+
+            -- Change zoom_start_position via drawer -> canonical zoom_start updates & drawer shows "居中".
+            reader.chrome:_applySettingValue("series", "zoom_start_position", "center", false)
+            assert.are.equal("center", real_rs:getEffective("s1").zoom_start)
+            tab0 = reader.chrome:buildSettingsTabBlocks(ReaderChrome.TAB_READING_MODE, 600)
+            assert.are.equal("居中", tab0[4].value_button.text)
+
+            -- Levels preset "eink_contrast" & quick layout toggle each trigger ONLY ONE onSettingsChanged/decode!
+            local settings_calls = 0
+            local orig_on_chg = reader.onSettingsChanged
+            reader.onSettingsChanged = function(self_r, o)
+                settings_calls = settings_calls + 1
+                return orig_on_chg(self_r, o)
+            end
+            local decodes_before = #pipe.decode_calls
+            reader.chrome:_applyLevelsPreset("series", "eink_contrast")
+            assert.are.equal(1, settings_calls)
+            assert.are.equal(decodes_before + 1, #pipe.decode_calls)
+
+            local decodes_before_mode = #pipe.decode_calls
+            reader.chrome:_cycleQuickLayoutMode()
+            assert.are.equal(2, settings_calls)
+            assert.are.equal(decodes_before_mode + 1, #pipe.decode_calls)
+
+            -- Closing reader MUST unconditionally restore original host rotation mode (0)!
+            reader:onCloseWidget()
+            assert.are.equal(0, cur_rot)
+            assert.are.equal(0, rot_calls[#rot_calls])
+        end)
+        removeDirRecursive(tmp_dir)
+        assert.is_true(ok_test, tostring(err_test))
+    end)
+
+    it("passes physical ltr/rtl sweep direction + screen_w/h and avoids zoom failure ghosting (B-P2-1)", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({ reading_mode = "default_rtl", swipe_animation = "fast", keep_wifi_alive = false })
+        local gov = makeMockSwipeGovernor()
+        local src = makeMockPageSource({
+            b1 = {
+                book_id = "b1",
+                total_pages = 3,
+                pages = {
+                    { number = 1, width = 1000, height = 1400 },
+                    { number = 2, width = 1000, height = 1400 },
+                    { number = 3, width = 1000, height = 1400 },
+                },
+            },
+        })
+        local reader = StreamReader.new({
+            book = { id = "b1", title = "SwipeDir" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            swipe_governor = gov,
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1264, h = 1680, dpi = 300 },
+        })
+        reader:open()
+        reader:nextSlot() -- RTL forward -> physical "ltr"
+        local r_fwd = gov.refresh_calls[#gov.refresh_calls]
+        assert.are.equal("ltr", r_fwd.direction)
+        assert.are.equal(1264, r_fwd.screen_w)
+        assert.are.equal(1680, r_fwd.screen_h)
+
+        reader:prevSlot() -- RTL backward -> physical "rtl"
+        assert.are.equal("rtl", gov.refresh_calls[#gov.refresh_calls].direction)
+
+        rs:setSetting("global", nil, "reading_mode", "ltr")
+        reader:nextSlot() -- LTR forward -> physical "rtl"
+        assert.are.equal("rtl", gov.refresh_calls[#gov.refresh_calls].direction)
+        reader:prevSlot() -- LTR backward -> physical "ltr"
+        assert.are.equal("ltr", gov.refresh_calls[#gov.refresh_calls].direction)
+
+        -- _handleZoomHdAction when enterQuadrantZoom returns false keeps bars visible & marks UI dirty!
+        reader.chrome:showBars()
+        reader.enterQuadrantZoom = function() return false end
+        local dirty_before = #ui.dirty
+        assert.is_false(reader.chrome:_handleZoomHdAction())
+        assert.is_true(reader.chrome:isBarsVisible())
+        assert.is_true(#ui.dirty > dirty_before)
+        assert.are.equal("ui", ui.dirty[#ui.dirty].mode)
+        reader:onCloseWidget()
+    end)
+
+    it("overlays error and reconnecting panels even when one side of a dual-page slot already decoded (B-P2-2)", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({
+            dual_page_mode = "landscape_auto",
+            cover_first = true,
+            keep_wifi_alive = false,
+        })
+        local fail_p3 = true
+        local src = {
+            getManifest = function(_self, bid, cb)
+                cb(true, {
+                    book_id = bid,
+                    total_pages = 3,
+                    pages = {
+                        { number = 1, width = 900, height = 1300 },
+                        { number = 2, width = 900, height = 1300 },
+                        { number = 3, width = 900, height = 1300 },
+                    },
+                })
+            end,
+            fetchSlotBytes = function(_self, _bid, slot_item, _profile, cb)
+                if slot_item.page == 3 and fail_p3 then
+                    cb(false, nil, { status = 500 }, "HTTP 500 page 3 failed")
+                    return
+                end
+                cb(true, "\255\216\255\224JPEG_" .. tostring(slot_item.page), { status = 200 }, nil)
+            end,
+            cancelPrefetch = function() end,
+        }
+        local reader = StreamReader.new({
+            book = { id = "b_dual_err", title = "DualErr" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1872, h = 1404, dpi = 300 },
+        })
+        reader:open()
+        reader:nextSlot() -- dual(2,3): page 2 decoded, page 3 failed with HTTP 500!
+        assert.are.equal("error", reader._slot_load_state)
+
+        local screen_bb = makeMockBlitbuffer(1872, 1404, "dual_err_screen")
+        reader:paintTo(screen_bb, 0, 0)
+        assert.is_true(#screen_bb.blits >= 1) -- page 2 rendered
+        assert.are.equal("status_error", reader._last_paint_layout.kind)
+        assert.are.equal("dual", reader._last_paint_layout.underlay.kind)
+        assert.is_table(reader._error_panel_buttons)
+        assert.is_table(reader._error_panel_buttons.retry)
+        assert.is_table(reader._error_panel_buttons.back)
+
+        -- Same guarantee for reconnecting overlay when one side is already rendered.
+        reader._slot_load_state = "reconnecting"
+        reader:paintTo(makeMockBlitbuffer(1872, 1404, "dual_rec_screen"), 0, 0)
+        assert.are.equal("status_reconnecting", reader._last_paint_layout.kind)
+        assert.are.equal("dual", reader._last_paint_layout.underlay.kind)
+        reader:onCloseWidget()
+    end)
+
+    it("passes bypass_low_bw=true when setCurrentPageAsCover refetches uncached page bytes (B-P2-3)", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({ keep_wifi_alive = false })
+        local uploads = {}
+        local api = makeMockApiClient()
+        api.uploadBookCover = function(_self, book_id, bytes, filename, mime, cb)
+            uploads[#uploads + 1] = { book_id = book_id, bytes = bytes, filename = filename, mime = mime }
+            if cb then cb(true, { ok = true }, { status = 200 }) end
+        end
+        local src = makeMockPageSource({
+            b_cov = {
+                book_id = "b_cov",
+                total_pages = 1,
+                pages = { { number = 1, width = 1000, height = 1400 } },
+            },
+        })
+        local reader = StreamReader.new({
+            book = { id = "b_cov", title = "CoverBypass" },
+            is_admin = true,
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            api_client = api,
+            ui_manager = ui,
+            screen = { w = 1072, h = 1448, dpi = 300 },
+        })
+        reader:open()
+        reader:_clearRawCache()
+        local before_fetches = #src.fetch_calls
+        local done_ok = false
+        assert.is_true(reader:setCurrentPageAsCover(function(ok) done_ok = ok end))
+        assert.is_true(done_ok)
+        assert.are.equal(1, #uploads)
+        assert.are.equal(before_fetches + 1, #src.fetch_calls)
+        local cov_fetch = src.fetch_calls[#src.fetch_calls]
+        assert.are.equal("interactive", cov_fetch.render_profile.lane)
+        assert.is_true(cov_fetch.render_profile.bypass_low_bw)
+        reader:onCloseWidget()
+    end)
 end)

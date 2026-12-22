@@ -1540,14 +1540,22 @@ describe("MangaReader zoom upscaling, CAS progress, format fallback, lockscreen 
         reader:onCloseWidget()
     end)
 
-    it("syncs screensaver cover on init, switchVolume, and page-1 bytes fallback", function()
+    it("syncs screensaver cover on init, switchVolume, and page-1 bytes fallback without stale disk short-circuit", function()
         local ui = makeFakeUIManager()
         local rs = makeMockReaderSettings()
         local cover_calls = {}
         local active_cover_path = nil
+        local return_saved_for = {}
         local mock_plugin = {
             updateActiveScreensaverCover = function(_self, payload)
                 cover_calls[#cover_calls + 1] = payload
+                if return_saved_for[payload.book_id] and payload.bytes == nil then
+                    if type(payload.on_done) == "function" then
+                        payload.on_done(return_saved_for[payload.book_id])
+                    end
+                    return return_saved_for[payload.book_id], ".jpg"
+                end
+                return nil
             end,
         }
         local spy_storage = {}
@@ -1561,10 +1569,12 @@ describe("MangaReader zoom upscaling, CAS progress, format fallback, lockscreen 
         local books = {
             { id = "bk1", title = "V1", seriesId = "ser1" },
             { id = "bk2", title = "V2", seriesId = "ser1" },
+            { id = "bk3", title = "V3", seriesId = "ser1" },
         }
         local src = makeMockPageSource({
             bk1 = { book_id = "bk1", total_pages = 1, pages = { { number = 1, width = 800, height = 1200 } } },
             bk2 = { book_id = "bk2", total_pages = 1, pages = { { number = 1, width = 800, height = 1200 } } },
+            bk3 = { book_id = "bk3", total_pages = 1, pages = { { number = 1, width = 800, height = 1200 } } },
         })
         local reader = StreamReader.new({
             book = books[1],
@@ -1579,24 +1589,42 @@ describe("MangaReader zoom upscaling, CAS progress, format fallback, lockscreen 
             ui_manager = ui,
             screen = { w = 1072, h = 1448, dpi = 300 },
         })
+        assert.is_true(StreamReader.MangaReader.covers_fullscreen)
+        assert.is_true(reader.covers_fullscreen)
 
-        -- init() called updateActiveScreensaverCover for bk1
+        -- init() called updateActiveScreensaverCover for bk1 (thumbnail pending/nil -> not yet synced).
         assert.are.equal(1, #cover_calls)
         assert.are.equal("bk1", cover_calls[1].book_id)
         assert.is_nil(cover_calls[1].bytes)
 
-        -- open() decodes page 1 -> active_cover_path is nil -> fallback sends page 1 bytes!
+        -- open() decodes page 1 -> sends bk1 page-1 bytes and marks _screensaver_synced_book_id = "bk1".
         reader:open()
         assert.are.equal(2, #cover_calls)
         assert.are.equal("bk1", cover_calls[2].book_id)
         assert.is_string(cover_calls[2].bytes)
+        assert.are.equal("bk1", reader._screensaver_synced_book_id)
 
-        -- switchVolume to bk2 with active_cover_path already set -> calls for bk2 on switch, skips bytes fallback!
-        active_cover_path = "/tmp/active_cover.jpg"
+        -- Same volume page-1 fallback is skipped once already synced.
+        assert.is_false(reader:_syncScreensaverCover({ bytes = "DUP_P1" }))
+        assert.are.equal(2, #cover_calls)
+
+        -- switchVolume to bk2 while bk1's old cover still sits on disk: MUST clear synced id & overwrite via bk2 page 1!
+        active_cover_path = "/tmp/old_bk1_cover.jpg"
         reader:switchVolume(books[2], 2)
-        assert.are.equal(3, #cover_calls)
+        assert.are.equal(4, #cover_calls)
         assert.are.equal("bk2", cover_calls[3].book_id)
         assert.is_nil(cover_calls[3].bytes)
+        assert.are.equal("bk2", cover_calls[4].book_id)
+        assert.is_string(cover_calls[4].bytes)
+        assert.are.equal("bk2", reader._screensaver_synced_book_id)
+
+        -- switchVolume to bk3 where thumbnail succeeds immediately -> skips redundant bk3 page-1 bytes fallback.
+        return_saved_for.bk3 = "/tmp/bk3_cover.jpg"
+        reader:switchVolume(books[3], 3)
+        assert.are.equal(5, #cover_calls)
+        assert.are.equal("bk3", cover_calls[5].book_id)
+        assert.is_nil(cover_calls[5].bytes)
+        assert.are.equal("bk3", reader._screensaver_synced_book_id)
 
         reader:onCloseWidget()
     end)
@@ -1695,5 +1723,240 @@ describe("MangaReader zoom upscaling, CAS progress, format fallback, lockscreen 
         -- Close stops keepalive immediately!
         reader:close()
         assert.are.equal("stop", ka_events[#ka_events])
+    end)
+
+    it("cancels 5s tap guide timer, 24ms swipe timer & Kindle MTK fast mode on onSuspend (B-P1-5)", function()
+        local EinkSwipeGovernor = require("reader.eink_swipe_governor")
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({
+            refresh_policy = "follow_koreader",
+            swipe_mode = "fast",
+            keep_wifi_alive = false,
+        })
+        local fast_toggles = {}
+        local mtk_dev = {
+            hasColorScreen = function() return false end,
+            isKindle = function() return true end,
+            isMTK = function() return true end,
+        }
+        local mtk_screen = {
+            w = 1236, h = 1648, dpi = 300, dither_alignment_constraint = 16,
+            _MTK_ToggleFastMode = function(_self, on) fast_toggles[#fast_toggles + 1] = on end,
+        }
+        local gov = EinkSwipeGovernor.new({
+            device = mtk_dev, screen = mtk_screen, ui_manager = ui, scheduler = ui,
+            refresh_policy = "follow_koreader", swipe_mode = "fast",
+        })
+        local src = makeMockPageSource({
+            b_sus = {
+                book_id = "b_sus", total_pages = 2,
+                pages = { { number = 1, width = 1000, height = 1400 }, { number = 2, width = 1000, height = 1400 } },
+            },
+        })
+        local reader = StreamReader.new({
+            book = { id = "b_sus", title = "SuspendVol" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            swipe_governor = gov,
+            reader_settings = rs,
+            ui_manager = ui,
+            device = mtk_dev,
+            screen = mtk_screen,
+        })
+
+        reader:open()
+        reader.chrome:showTapZoneGuide()
+        assert.is_true(reader.chrome:isTapZoneGuideVisible())
+        reader:nextSlot()
+        assert.is_true(gov:isSwipePending())
+        assert.are.same({ true }, fast_toggles)
+
+        -- onSuspend MUST cancel pending MTK swipe, release waveform lock, and dismiss 5s tap guide!
+        reader:onSuspend()
+        assert.is_false(gov:isSwipePending())
+        assert.are.same({ true, false }, fast_toggles)
+        assert.is_false(reader.chrome:isTapZoneGuideVisible())
+        assert.are.equal(0, ui:activeTimerCount())
+
+        reader:onCloseWidget()
+    end)
+
+    it("lazy-probes both items of landscape dual slots and rebuilds portrait tall strips <1.85 aspect (B-P1-7)", function()
+        local ui = makeFakeUIManager()
+        local rs_dual = makeMockReaderSettings({
+            dual_page_mode = "landscape_auto",
+            cover_first = true,
+            keep_wifi_alive = false,
+        })
+        local pipe_dual = makeMockImagePipeline({
+            probe_fn = function(bytes)
+                if bytes:find("_P3", 1, true) then
+                    return 2400, 1400, "jpeg" -- second item in dual(2,3) turns out to be wide!
+                end
+                return 1000, 1400, "jpeg"
+            end,
+        })
+        local src_dual = makeMockPageSource({
+            b_dual = {
+                book_id = "b_dual",
+                total_pages = 4,
+                pages = {
+                    { number = 1, width = 1000, height = 1400 },
+                    { number = 2, width = 0, height = 0 },
+                    { number = 3, width = 0, height = 0 },
+                    { number = 4, width = 1000, height = 1400 },
+                },
+            },
+        })
+        local reader_dual = StreamReader.new({
+            book = { id = "b_dual", title = "DualLazy" },
+            page_source = src_dual,
+            image_pipeline = pipe_dual,
+            reader_settings = rs_dual,
+            ui_manager = ui,
+            screen = { w = 1872, h = 1404, dpi = 300 },
+        })
+        reader_dual:open()
+        assert.are.equal("dual", reader_dual.slots[2].kind)
+        assert.is_true(reader_dual.slots[2].lazy_probe)
+
+        -- Turning to slot 2 probes p2 (normal) then p3 (wide 2400x1400) -> splits into single(2) + wide single(3)!
+        reader_dual:nextSlot()
+        assert.are.equal("single", reader_dual:getCurrentSlot().kind)
+        assert.are.equal(2, reader_dual:getCurrentSlot().progress_page)
+        assert.are.equal("single", reader_dual.slots[3].kind)
+        assert.is_true(reader_dual.slots[3].is_wide)
+        assert.are.equal(3, reader_dual.slots[3].progress_page)
+        reader_dual:onCloseWidget()
+
+        -- Portrait tall page (1000x1820 on 1404x1872): ph/pw=1.82 (<1.85), scaled_ratio=1.365 (>1.35) -> strip rebuild!
+        local rs_port = makeMockReaderSettings({ dual_page_mode = "off", keep_wifi_alive = false })
+        local pipe_tall = makeMockImagePipeline({
+            probe_fn = function()
+                return 1000, 1820, "jpeg"
+            end,
+        })
+        local src_tall = makeMockPageSource({
+            b_tall = {
+                book_id = "b_tall",
+                total_pages = 1,
+                pages = { { number = 1, width = 0, height = 0 } },
+            },
+        })
+        local reader_tall = StreamReader.new({
+            book = { id = "b_tall", title = "TallLazy" },
+            page_source = src_tall,
+            image_pipeline = pipe_tall,
+            reader_settings = rs_port,
+            ui_manager = ui,
+            screen = { w = 1404, h = 1872, dpi = 300 },
+        })
+        reader_tall:open()
+        assert.are.equal("strip", reader_tall:getCurrentSlot().kind)
+        assert.is_true(#reader_tall.slots >= 2)
+        reader_tall:onCloseWidget()
+    end)
+
+    it("maps split/strip/cropped/rotated viewports accurately on upgradeZoomToRaw and passes levels/max_w/max_h (B-P1-8)", function()
+        -- 1. Pure coordinate checks: split right half, strip, auto_crop, and rotate_deg=90/270.
+        local r_split = QuadrantZoom.mapViewportToRawRegion(
+            { x = 440, y = 0, w = 560, h = 840 }, 1000, 1500, 3200, 2000,
+            { half_rect = { x = 0.5, y = 0.0, w = 0.5, h = 1.0, normalized = true } }
+        )
+        assert.are.equal(2304, r_split.x)
+        assert.are.equal(896, r_split.w)
+        assert.are.equal(0, r_split.y)
+        assert.are.equal(1120, r_split.h)
+
+        local r_rot90 = QuadrantZoom.mapViewportToRawRegion(
+            { x = 0, y = 0, w = 560, h = 1120 }, 1000, 2000, 2000, 1000,
+            { rotate_deg = 90 }
+        )
+        assert.are.same({ x = 880, y = 0, w = 1120, h = 560 }, r_rot90)
+        local r_rot270 = QuadrantZoom.mapViewportToRawRegion(
+            { x = 0, y = 0, w = 560, h = 1120 }, 1000, 2000, 2000, 1000,
+            { rotate_deg = 270 }
+        )
+        assert.are.same({ x = 0, y = 440, w = 1120, h = 560 }, r_rot270)
+        local r_strip = QuadrantZoom.mapViewportToRawRegion(
+            { x = 0, y = 440, w = 560, h = 560 }, 1000, 1000, 1000, 4000,
+            { strip_crop_rect = { x = 0, y = 0.35, w = 1.0, h = 0.40, normalized = true } }
+        )
+        assert.are.same({ x = 0, y = 2104, w = 560, h = 896 }, r_strip)
+
+        local r_crop = QuadrantZoom.mapViewportToRawRegion(
+            { x = 0, y = 0, w = 560, h = 840 }, 1000, 1500, 2000, 3000,
+            { crop_rect = { x = 200, y = 300, w = 1600, h = 2400 }, orig_w = 2000, orig_h = 3000, used_lowmem = false }
+        )
+        assert.are.same({ x = 200, y = 300, w = 896, h = 1344 }, r_crop)
+
+        -- 2. End-to-end MangaReader:upgradeZoomToRaw forwards split half_rect + max_w/h + levels + rotate_deg.
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({
+            reading_mode = "default_rtl",
+            split_wide_pages = true,
+            dual_page_mode = "off",
+            levels_enabled = true,
+            levels_black_point = 12,
+            levels_white_point = 88,
+            levels_gamma = 46,
+            invert_colors = true,
+            keep_wifi_alive = false,
+        })
+        local crop_calls = {}
+        local pipe = makeMockImagePipeline({
+            probe_fn = function()
+                return 3200, 2000, "jpeg"
+            end,
+        })
+        local orig_dec = pipe.decodeAndTransform
+        function pipe.decodeAndTransform(bytes, dec_opts)
+            local bb, meta, err = orig_dec(bytes, dec_opts)
+            function bb:viewport(vx, vy, vw, vh)
+                return makeMockBlitbuffer(vw, vh, "vp_" .. vx .. "_" .. vy)
+            end
+            meta.orig_w = 3200
+            meta.orig_h = 2000
+            return bb, meta, err
+        end
+        function pipe.decodeRegionCrop(_bytes, region, opts)
+            crop_calls[#crop_calls + 1] = { region = region, opts = opts }
+            return makeMockBlitbuffer(800, 1000, "hd_split"), { region = region }, nil
+        end
+        local src = makeMockPageSource({
+            b_hd = {
+                book_id = "b_hd",
+                total_pages = 1,
+                pages = { { number = 1, width = 3200, height = 2000 } },
+            },
+        })
+        local qz = QuadrantZoom.new({ image_pipeline = pipe })
+        local reader = StreamReader.new({
+            book = { id = "b_hd", title = "SplitHD" },
+            page_source = src,
+            image_pipeline = pipe,
+            quadrant_zoom = qz,
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1404, h = 1872, dpi = 300 },
+        })
+        reader:open()
+        assert.are.equal("split", reader:getCurrentSlot().kind)
+        assert.are.equal("right", reader:getCurrentSlot().items[1].side)
+        assert.is_true(reader:enterQuadrantZoom(1))
+        local ok_up = false
+        reader:upgradeZoomToRaw(function(ok) ok_up = ok end)
+        assert.is_true(ok_up)
+        assert.are.equal(1, #crop_calls)
+        -- Right half of 3200px wide image starts at x >= 1600; TR quadrant starts strictly > 2200!
+        assert.is_true(crop_calls[1].region.x >= 2200)
+        assert.is_true(crop_calls[1].region.x + crop_calls[1].region.w <= 3200)
+        assert.are.equal(1404, crop_calls[1].opts.max_w)
+        assert.are.equal(1872, crop_calls[1].opts.max_h)
+        assert.is_table(crop_calls[1].opts.levels)
+        assert.is_true(crop_calls[1].opts.levels.level_enabled)
+        assert.is_true(crop_calls[1].opts.levels.invert)
+        assert.are.equal(0, crop_calls[1].opts.rotate_deg)
+        reader:onCloseWidget()
     end)
 end)
