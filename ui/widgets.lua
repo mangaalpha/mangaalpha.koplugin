@@ -79,10 +79,11 @@ function Widgets.computeGridLayout(metrics, grid_density, opts)
     local is_landscape = m.is_landscape == true
 
     -- Wide-screen / landscape column bonus (UD-01: physical inches, never hardcoded device pixels).
+    -- 10"+ portrait tablets (e.g. Kindle Scribe 10.2" width_in=6.2") get +1 col so 2 full rows fit cleanly.
     local bonus_cols = 0
     if is_landscape and width_in >= 7.0 then
         bonus_cols = 2
-    elseif is_landscape or width_in >= 6.5 then
+    elseif is_landscape or width_in >= 6.0 then
         bonus_cols = 1
     end
     local cols = base_cols + bonus_cols

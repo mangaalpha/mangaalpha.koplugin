@@ -807,9 +807,14 @@ local function runFullMode()
             end, 20.0)
             assert(epub_ready, "native ReaderUI did not open streaming EPUB")
             local epub_texts = {}
-            appendNonEmptyText(epub_texts, epub_book.name)
-            if type(epub_book.metadata) == "table" then
-                appendNonEmptyText(epub_texts, epub_book.metadata.title)
+            if is_synthetic_server then
+                appendNonEmptyText(epub_texts, "第一章 起点 — Chapter 1: Beginning")
+                appendNonEmptyText(epub_texts, "English words, 12345 & 日本語テスト。")
+            else
+                appendNonEmptyText(epub_texts, epub_book.name)
+                if type(epub_book.metadata) == "table" then
+                    appendNonEmptyText(epub_texts, epub_book.metadata.title)
+                end
             end
             captureScreen("08_epub_reader.png", {
                 step = "epub_reader",

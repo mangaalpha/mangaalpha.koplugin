@@ -1622,9 +1622,9 @@ function EinkShell:_rebuildShelfUI()
         + measureWidgetH(status_widget)
         + measureWidgetH(pager)
         + measureWidgetH(tab_bar)
-    local max_grid_h = math.max(120, screen_h - actual_chrome_h)
+    local target_grid_h = math.max(120, screen_h - actual_chrome_h)
     if actual_chrome_h > 0 and self.grid_layout and type(self.grid_layout.content_h) == "number"
-        and self.grid_layout.content_h > max_grid_h then
+        and self.grid_layout.content_h ~= target_grid_h then
         self:_computeGridLayout(actual_chrome_h)
         if self.grid and type(self.grid.setItems) == "function" then
             self.grid:setItems(self.items, self.grid_layout)

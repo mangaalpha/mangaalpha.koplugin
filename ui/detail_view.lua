@@ -843,46 +843,22 @@ end
 -- KOReader Widget Tree Composition Helper (with pure-Lua headless fallback)
 -- ============================================================================
 
-function Util.buildRootTree(view)
+function Util.buildHeaderFrame(view)
     local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
     local VerticalGroup = Util.tryRequire("ui/widget/verticalgroup")
     local HorizontalGroup = Util.tryRequire("ui/widget/horizontalgroup")
     local TextWidget = Util.tryRequire("ui/widget/textwidget")
     local TextBoxWidget = Util.tryRequire("ui/widget/textboxwidget")
-    local LineWidget = Util.tryRequire("ui/widget/linewidget")
     local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
     local Font = Util.tryRequire("ui/font")
+
+    if not (FrameContainer and VerticalGroup and HorizontalGroup and TextWidget and Blitbuffer and Font) then
+        return nil
+    end
 
     local metrics = view.metrics
     local theme = view.theme
     local ts = view.text_scale
-
-    if not (FrameContainer and VerticalGroup and HorizontalGroup and TextWidget and Blitbuffer and Font) then
-        return {
-            _kind = "DetailViewRoot",
-            width = metrics.w,
-            height = metrics.h,
-            radius = theme.RADIUS,
-            has_bottom_tabs = false,
-            has_header_cover = false,
-            has_author_list = false,
-            has_tag_cloud = false,
-            header = {
-                back_button = view._back_button,
-                title = view.series_title,
-                stats_text = view.stats_text,
-                synopsis_preview = view.synopsis_preview,
-                synopsis_button = view._synopsis_button,
-                continue_button = view._continue_button,
-                version_mode = view.version_bar_mode,
-                version_chips = view._version_chips,
-                version_modal_button = view._version_modal_button,
-            },
-            grid = view.grid,
-            pager_bar = view.pager_bar,
-        }
-    end
-
     local pad = 16
     local content_w = math.max(200, metrics.w - pad * 2)
     local cta_w = math.max(140, math.floor(content_w * 0.28))
@@ -931,8 +907,7 @@ function Util.buildRootTree(view)
         header_rows[#header_rows + 1] = view._version_modal_button
     end
 
-    local root_group = VerticalGroup:new{ align = "left" }
-    root_group[#root_group + 1] = FrameContainer:new{
+    return FrameContainer:new{
         background = Blitbuffer.COLOR_WHITE,
         bordersize = 0,
         radius = theme.RADIUS,
@@ -940,6 +915,46 @@ function Util.buildRootTree(view)
         width = metrics.w,
         header_rows,
     }
+end
+
+function Util.buildRootTree(view, prebuilt_header_frame)
+    local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
+    local VerticalGroup = Util.tryRequire("ui/widget/verticalgroup")
+    local LineWidget = Util.tryRequire("ui/widget/linewidget")
+    local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
+
+    local metrics = view.metrics
+    local theme = view.theme
+    local header_frame = prebuilt_header_frame or Util.buildHeaderFrame(view)
+
+    if not (FrameContainer and VerticalGroup and Blitbuffer and header_frame) then
+        return {
+            _kind = "DetailViewRoot",
+            width = metrics.w,
+            height = metrics.h,
+            radius = theme.RADIUS,
+            has_bottom_tabs = false,
+            has_header_cover = false,
+            has_author_list = false,
+            has_tag_cloud = false,
+            header = {
+                back_button = view._back_button,
+                title = view.series_title,
+                stats_text = view.stats_text,
+                synopsis_preview = view.synopsis_preview,
+                synopsis_button = view._synopsis_button,
+                continue_button = view._continue_button,
+                version_mode = view.version_bar_mode,
+                version_chips = view._version_chips,
+                version_modal_button = view._version_modal_button,
+            },
+            grid = view.grid,
+            pager_bar = view.pager_bar,
+        }
+    end
+
+    local root_group = VerticalGroup:new{ align = "left" }
+    root_group[#root_group + 1] = header_frame
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
             background = Blitbuffer.COLOR_BLACK,
@@ -1524,10 +1539,40 @@ function DetailView:rebuild()
 
     self:_buildVersionControls()
 
+    self.pager_bar = self.widgets.EinkPagerBar:new{
+        page = self.page,
+        total_pages = self.total_pages,
+        width = self.metrics.w,
+        text_scale = self.text_scale,
+        on_prev = function()
+            self:onPrevPage()
+        end,
+        on_next = function()
+            self:onNextPage()
+        end,
+        on_jump = function()
+            self:openJumpPageDialog()
+        end,
+    }
+
+    local header_frame = Util.buildHeaderFrame(self)
     local dpi_scale = math.max(1.0, (tonumber(self.metrics.dpi) or 160) / 160)
     local footer_h = math.ceil(64 * dpi_scale * self.text_scale)
+    if type(self.pager_bar) == "table" and type(self.pager_bar.getSize) == "function" then
+        local ok_ps, psz = pcall(self.pager_bar.getSize, self.pager_bar)
+        if ok_ps and type(psz) == "table" and type(psz.h) == "number" and psz.h > 0 then
+            footer_h = math.ceil(psz.h)
+        end
+    end
     local header_h = self:_computeHeaderReservedHeight()
-    local avail_h = math.max(160, self.metrics.h - header_h - footer_h)
+    if type(header_frame) == "table" and type(header_frame.getSize) == "function" then
+        local ok_hs, hsz = pcall(header_frame.getSize, header_frame)
+        if ok_hs and type(hsz) == "table" and type(hsz.h) == "number" and hsz.h > 0 then
+            header_h = math.ceil(hsz.h)
+        end
+    end
+    local dividers_h = (self.theme.BORDER_THIN or 1) * 2
+    local avail_h = math.max(160, self.metrics.h - header_h - footer_h - dividers_h)
     self.grid_layout = self.widgets.computeGridLayout(self.metrics, self.grid_density, {
         content_w = self.metrics.w,
         content_h = avail_h,
@@ -1581,6 +1626,7 @@ function DetailView:rebuild()
         local layout_changed = self._last_grid_cols ~= self.grid_layout.cols
             or self._last_grid_rows ~= self.grid_layout.rows
             or self._last_grid_page_size ~= self.grid_layout.page_size
+            or self._last_grid_content_h ~= self.grid_layout.content_h
         if self._last_grid_books ~= self.books or layout_changed then
             self.grid:setItems(self.books, self.grid_layout)
             if layout_changed and self._last_grid_books == self.books and #self.books > 0 then
@@ -1592,24 +1638,9 @@ function DetailView:rebuild()
     self._last_grid_cols = self.grid_layout.cols
     self._last_grid_rows = self.grid_layout.rows
     self._last_grid_page_size = self.grid_layout.page_size
+    self._last_grid_content_h = self.grid_layout.content_h
 
-    self.pager_bar = self.widgets.EinkPagerBar:new{
-        page = self.page,
-        total_pages = self.total_pages,
-        width = self.metrics.w,
-        text_scale = self.text_scale,
-        on_prev = function()
-            self:onPrevPage()
-        end,
-        on_next = function()
-            self:onNextPage()
-        end,
-        on_jump = function()
-            self:openJumpPageDialog()
-        end,
-    }
-
-    self[1] = Util.buildRootTree(self)
+    self[1] = Util.buildRootTree(self, header_frame)
     self.layout = self:getFocusLayout()
 end
 

@@ -61,10 +61,14 @@ local HOST = {
     tj_checked = false,
     tj_lib = nil,
     tj_init_fn = nil,
+    tj_has_scale = false,
+    tj_has_crop = false,
     ko_mupdf_checked = false,
     ko_mupdf_mod = nil,
     webp_checked = false,
     webp_lib = nil,
+    ko_webp_checked = false,
+    ko_webp_mod = nil,
     mupdf_checked = false,
     mupdf_lib = nil,
     mupdf_ver = nil,
@@ -1454,9 +1458,63 @@ local function ensureTurboJpeg()
         end
     end
 
+    -- Android's libkoreader-monolibtic.so only exports the core 11 tj3* symbols declared
+    -- in KOReader's ffi/turbojpeg_h.lua, omitting tj3GetScalingFactors / tj3SetScalingFactor
+    -- and tj3SetCroppingRegion. Probe them safely so Android degrades cleanly to direct
+    -- tj3Decompress8 + Blitbuffer crop/scale instead of failing with undefined symbol.
+    local has_scale = pcall(function()
+        return lib.tj3GetScalingFactors ~= nil and lib.tj3SetScalingFactor ~= nil
+    end)
+    local has_crop = pcall(function()
+        return lib.tj3SetCroppingRegion ~= nil
+    end)
+
     HOST.tj_lib = lib
     HOST.tj_init_fn = init_fn
+    HOST.tj_has_scale = has_scale
+    HOST.tj_has_crop = has_crop
     return lib, init_fn
+end
+
+--- Scan JPEG header segments (before SOS) for an Adobe APP14 ("Adobe\0") marker.
+-- Adobe APP14 CMYK/YCCK JPEGs store inverted (255-C, 255-M, 255-Y, 255-K) channels in libjpeg-turbo.
+local function hasAdobeApp14Marker(bytes)
+    local len = #bytes
+    local pos = 3
+    while pos <= len - 1 do
+        if bytes:byte(pos) ~= 0xFF then
+            local next_ff = bytes:find("\255", pos, true)
+            if not next_ff then
+                return false
+            end
+            pos = next_ff
+        end
+        while pos <= len and bytes:byte(pos) == 0xFF do
+            pos = pos + 1
+        end
+        if pos > len then
+            return false
+        end
+        local marker = bytes:byte(pos)
+        pos = pos + 1
+        if marker == 0xDA or marker == 0xD9 then
+            return false
+        elseif marker == 0x00 or marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7) then
+            pos = pos + 0
+        else
+            local seg_len = readU16BE(bytes, pos)
+            if not seg_len or seg_len < 2 then
+                return false
+            end
+            if marker == 0xEE and seg_len >= 14 and pos + 13 <= len then
+                if bytes:sub(pos + 2, pos + 7) == "Adobe\0" then
+                    return true
+                end
+            end
+            pos = pos + seg_len
+        end
+    end
+    return false
 end
 
 local function tjScaledDim(dim, num, denom)
@@ -1519,12 +1577,8 @@ function DEC.decodeJpegTurbo(bytes, opts)
         if orig_w <= 0 or orig_h <= 0 then
             return nil, nil, "invalid JPEG dimensions", true
         end
-        -- Raw CMYK JPEGs (without YCCK) may carry non-Adobe ICC transforms; let MuPDF handle them safely
-        -- since tj3DecompressHeader already proved the JPEG header is structurally valid.
-        if colorspace == TJCS_CMYK then
-            return nil, nil, "cmyk_fallback_to_mupdf", false
-        end
-        local is_ycck = (colorspace == TJCS_YCCK)
+        local is_cmyk_family = (colorspace == TJCS_YCCK or colorspace == TJCS_CMYK)
+        local is_adobe_cmyk = is_cmyk_family and ((colorspace == TJCS_YCCK) or hasAdobeApp14Marker(bytes))
 
         local want_color = (opts.want_color == true)
         local has_bgr = (opts.has_bgr == true)
@@ -1542,8 +1596,8 @@ function DEC.decodeJpegTurbo(bytes, opts)
         local dec_w, dec_h = orig_w, orig_h
         local used_lowmem = false
 
-        -- Select DCT scaling factor unless caller forbids scaling (applied_ops.fitted / dithered).
-        -- For region crops, keep 1:1 unless the requested crop region itself exceeds byte/workspace budgets.
+        -- Select DCT scaling factor unless caller forbids scaling (applied_ops.fitted / dithered)
+        -- or host TurboJPEG lacks tj3GetScalingFactors (Android libkoreader-monolibtic.so).
         local region_exceeds_budget = false
         if type(opts.region) == "table" then
             local rrw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
@@ -1551,8 +1605,9 @@ function DEC.decodeJpegTurbo(bytes, opts)
             region_exceeds_budget = (rrw * rrh * bpp > budget_bytes)
                 or (rrw * rrh * 4 > ImagePipeline.LOWMEM_WORK_MAX_BYTES)
         end
-        if not opts.skip_scale and ((not opts.region and (dst_w < orig_w or dst_h < orig_h or needs_lowmem))
-            or region_exceeds_budget) then
+        if HOST.tj_has_scale and not opts.skip_scale
+            and ((not opts.region and (dst_w < orig_w or dst_h < orig_h or needs_lowmem))
+                or region_exceeds_budget) then
             local target_w, target_h = dst_w, dst_h
             if region_exceeds_budget and type(opts.region) == "table" then
                 local rrw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
@@ -1618,6 +1673,7 @@ function DEC.decodeJpegTurbo(bytes, opts)
         end
 
         local trim_x = 0
+        local post_crop_rect = nil
         local want_w, want_h = dec_w, dec_h
 
         if type(opts.region) == "table" then
@@ -1630,37 +1686,46 @@ function DEC.decodeJpegTurbo(bytes, opts)
             local rw = UTIL.clampInt(math.max(1, math.floor(raw_rw * dec_w / orig_w + 0.5)), 1, dec_w - rx)
             local rh = UTIL.clampInt(math.max(1, math.floor(raw_rh * dec_h / orig_h + 0.5)), 1, dec_h - ry)
 
-            -- TurboJPEG requires croppingRegion.x to be evenly divisible by scaled MCU width.
-            local mcu_w = math.max(1, tjScaledDim(tjMcuWidthForSubsamp(subsamp), sf_num, sf_denom))
-            local aligned_x = math.floor(rx / mcu_w) * mcu_w
-            trim_x = rx - aligned_x
-            local aligned_w = math.min(dec_w - aligned_x, rw + trim_x)
+            if HOST.tj_has_crop then
+                -- TurboJPEG requires croppingRegion.x to be evenly divisible by scaled MCU width.
+                local mcu_w = math.max(1, tjScaledDim(tjMcuWidthForSubsamp(subsamp), sf_num, sf_denom))
+                local aligned_x = math.floor(rx / mcu_w) * mcu_w
+                trim_x = rx - aligned_x
+                local aligned_w = math.min(dec_w - aligned_x, rw + trim_x)
 
-            local crop_struct = ffi.new("ma_tjregion", { aligned_x, ry, aligned_w, rh })
-            if tj.tj3SetCroppingRegion(handle, crop_struct) < 0 then
-                return nil, nil, "tj3SetCroppingRegion failed"
+                local crop_struct = ffi.new("ma_tjregion", { aligned_x, ry, aligned_w, rh })
+                if tj.tj3SetCroppingRegion(handle, crop_struct) < 0 then
+                    return nil, nil, "tj3SetCroppingRegion failed"
+                end
+                dec_w = aligned_w
+                dec_h = rh
+                want_w = rw
+                want_h = rh
+                used_lowmem = true
+            else
+                -- Android libkoreader-monolibtic.so omits tj3SetCroppingRegion: crop after decode.
+                post_crop_rect = { x = rx, y = ry, w = rw, h = rh }
+                used_lowmem = true
             end
-            dec_w = aligned_w
-            dec_h = rh
-            want_w = rw
-            want_h = rh
-            used_lowmem = true
+        end
+
+        -- Guard against OOM when host TurboJPEG lacks DCT scaling (e.g. Android monolibtic).
+        local est_work = dec_w * dec_h * (is_cmyk_family and 4 or bpp)
+        if est_work <= 0 or est_work > ImagePipeline.LOWMEM_WORK_MAX_BYTES then
+            return nil, nil, "ycck scratch buffer exceeds work memory cap", false
         end
 
         out_bb = BB.new(dec_w, dec_h, bb_type)
-        if is_ycck then
-            -- Japanese print-scan manga frequently uses YCCK JPEGs (TJCS_YCCK=4): TurboJPEG cannot
-            -- directly convert YCCK->RGB/GRAY, so decode DCT-scaled TJPF_CMYK (4 Bpp) and convert
-            -- libjpeg-turbo's YCCK output (C,M,Y=ink, K=255-K_ink) into target RGB/BGR/GRAY.
+        if is_cmyk_family then
+            -- Print-scan Japanese manga frequently uses Adobe APP14 YCCK/CMYK JPEGs: TurboJPEG
+            -- cannot directly convert YCCK/CMYK->RGB/GRAY, so decode TJPF_CMYK (4 Bpp) into an
+            -- explicit C-heap scratch buffer and convert directly into RGB/BGR/GRAY.
+            -- Adobe APP14 stores inverted channels (C_inv=255-C_ink, ..., K_inv=255-K_ink), so
+            -- RGB = (c*k/255, m*k/255, y*k/255); non-Adobe CMYK uses ((255-c)*(255-k)/255).
             -- INVARIANT(§1.1): Allocate C-heap scratch buffer via malloc and explicitly free in all
-            -- branches rather than pinning multi-MiB arrays in LuaJIT's 32-bit ARMv7 GC arena.
+            -- branches rather than pinning multi-MiB arrays in LuaJIT's 32-bit GC arena.
             local cmyk_stride = dec_w * 4
             local cmyk_bytes = cmyk_stride * dec_h
-            if cmyk_bytes <= 0 or cmyk_bytes > ImagePipeline.LOWMEM_WORK_MAX_BYTES then
-                UTIL.safeFree(out_bb)
-                out_bb = nil
-                return nil, nil, "ycck scratch buffer exceeds work memory cap", false
-            end
             pcall(ffi.cdef, "void *malloc(size_t size); void free(void *ptr);")
             cmyk_ptr = ffi.C.malloc(cmyk_bytes)
             if cmyk_ptr == nil then
@@ -1686,10 +1751,18 @@ function DEC.decodeJpegTurbo(bytes, opts)
                     local drow = dst_base + y * dst_stride
                     for x = 0, dec_w - 1 do
                         local so = x * 4
-                        local k = srow[so + 3]
-                        local r = math.floor((255 - srow[so]) * k / 255)
-                        local g = math.floor((255 - srow[so + 1]) * k / 255)
-                        local b = math.floor((255 - srow[so + 2]) * k / 255)
+                        local r, g, b
+                        if is_adobe_cmyk then
+                            local k = srow[so + 3]
+                            r = math.floor(srow[so] * k / 255)
+                            g = math.floor(srow[so + 1] * k / 255)
+                            b = math.floor(srow[so + 2] * k / 255)
+                        else
+                            local nk = 255 - srow[so + 3]
+                            r = math.floor((255 - srow[so]) * nk / 255)
+                            g = math.floor((255 - srow[so + 1]) * nk / 255)
+                            b = math.floor((255 - srow[so + 2]) * nk / 255)
+                        end
                         local doff = x * 3
                         drow[doff + r_off] = r
                         drow[doff + 1] = g
@@ -1702,10 +1775,18 @@ function DEC.decodeJpegTurbo(bytes, opts)
                     local drow = dst_base + y * dst_stride
                     for x = 0, dec_w - 1 do
                         local so = x * 4
-                        local k = srow[so + 3]
-                        local r = math.floor((255 - srow[so]) * k / 255)
-                        local g = math.floor((255 - srow[so + 1]) * k / 255)
-                        local b = math.floor((255 - srow[so + 2]) * k / 255)
+                        local r, g, b
+                        if is_adobe_cmyk then
+                            local k = srow[so + 3]
+                            r = math.floor(srow[so] * k / 255)
+                            g = math.floor(srow[so + 1] * k / 255)
+                            b = math.floor(srow[so + 2] * k / 255)
+                        else
+                            local nk = 255 - srow[so + 3]
+                            r = math.floor((255 - srow[so]) * nk / 255)
+                            g = math.floor((255 - srow[so + 1]) * nk / 255)
+                            b = math.floor((255 - srow[so + 2]) * nk / 255)
+                        end
                         drow[x] = math.floor((77 * r + 150 * g + 29 * b) / 256)
                     end
                 end
@@ -1718,7 +1799,10 @@ function DEC.decodeJpegTurbo(bytes, opts)
             return nil, nil, "tj3Decompress8 failed", true
         end
 
-        if trim_x > 0 or dec_w ~= want_w then
+        if post_crop_rect ~= nil then
+            local cropped_bb = UTIL.cropBlitbuffer(out_bb, post_crop_rect)
+            out_bb = cropped_bb
+        elseif trim_x > 0 or dec_w ~= want_w then
             local cropped_bb = UTIL.cropBlitbuffer(out_bb, { x = trim_x, y = 0, w = want_w, h = want_h })
             out_bb = cropped_bb
         end
@@ -2298,8 +2382,102 @@ local function ensureLibWebp()
         { "webp", "7", "webp" },
         { "libwebp.so.7", "libwebp.so" }
     )
+    -- Android's libkoreader-monolibtic.so only exports WebPAnimDecoder* (ffi/webp.lua),
+    -- omitting WebPGetFeaturesInternal / WebPDecode. Verify required direct symbols exist.
+    if lib ~= nil then
+        local has_direct = pcall(function()
+            return lib.WebPInitDecoderConfigInternal ~= nil
+                and lib.WebPGetFeaturesInternal ~= nil
+                and lib.WebPDecode ~= nil
+                and lib.WebPFreeDecBuffer ~= nil
+        end)
+        if not has_direct then
+            lib = nil
+        end
+    end
     HOST.webp_lib = lib
     return lib
+end
+
+local function ensureKoWebp()
+    if HOST.ko_webp_checked then
+        return HOST.ko_webp_mod
+    end
+    HOST.ko_webp_checked = true
+    local mod = safeRequire("ffi/webp")
+    if type(mod) == "table" and type(mod.fromData) == "function" then
+        HOST.ko_webp_mod = mod
+    end
+    return HOST.ko_webp_mod
+end
+
+--- Safe WebP fallback via KOReader's built-in ffi/webp (WebPAnimDecoder*, available in Android
+--- libkoreader-monolibtic.so). Explicitly calls webp:close() on all normal & error paths (§1.1).
+function DEC.decodeWebpKoDemux(bytes, opts)
+    local BB = UTIL.getBlitbuffer()
+    local ko_webp = ensureKoWebp()
+    if not BB or not ko_webp or not ffi then
+        return nil, nil, "ffi/webp unavailable", false
+    end
+
+    local ok_open, wdoc = pcall(ko_webp.fromData, bytes, #bytes)
+    if not ok_open or wdoc == nil then
+        return nil, nil, "ffi/webp.fromData failed: " .. tostring(wdoc), true
+    end
+
+    local out_bb = nil
+    local ok, res_bb, res_meta, res_err = pcall(function()
+        local frame_bb = wdoc:getFrameImage(1, true)
+        local info = UTIL.inspectBlitbuffer(frame_bb)
+        if not info or info.w <= 0 or info.h <= 0 then
+            return nil, nil, "empty ffi/webp frame"
+        end
+        local pw, ph = info.w, info.h
+        local slice_x, slice_y, slice_w, slice_h = 0, 0, pw, ph
+        if type(opts.region) == "table" then
+            slice_x = UTIL.clampInt(opts.region.x or 0, 0, pw - 1)
+            slice_y = UTIL.clampInt(opts.region.y or 0, 0, ph - 1)
+            slice_w = UTIL.clampInt(opts.region.w or (pw - slice_x), 1, pw - slice_x)
+            slice_h = UTIL.clampInt(opts.region.h or (ph - slice_y), 1, ph - slice_y)
+        end
+
+        local want_color = (opts.want_color == true)
+        local has_bgr = (opts.has_bgr == true)
+        local bpp = want_color and 3 or 1
+        local dst_w, dst_h, needs_lowmem = ImagePipeline.computeBudgetedTarget(
+            slice_w, slice_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+        )
+        if opts.skip_scale then
+            dst_w, dst_h = slice_w, slice_h
+        end
+        local used_lowmem = (type(opts.region) == "table") or needs_lowmem or (dst_w < slice_w) or (dst_h < slice_h)
+
+        local samples = ffi.cast("const uint8_t *", frame_bb.data)
+        out_bb = UTIL.copySamplesToBlitbuffer(
+            samples, info.stride, info.bpp, false,
+            slice_x, slice_y, slice_w, slice_h,
+            dst_w, dst_h, want_color, has_bgr, BB
+        )
+        local final_bb = out_bb
+        out_bb = nil
+        return final_bb, {
+            orig_w = pw,
+            orig_h = ph,
+            used_lowmem = used_lowmem,
+            decoder = "ffi/webp",
+        }, nil
+    end)
+
+    -- INVARIANT(§1.1): Always close WebPAnimDecoder and free any uncommitted Blitbuffer.
+    pcall(wdoc.close, wdoc)
+    if out_bb ~= nil then
+        UTIL.safeFree(out_bb)
+    end
+
+    if not ok then
+        return nil, nil, tostring(res_bb), true
+    end
+    return res_bb, res_meta, res_err, true
 end
 
 function DEC.decodeWebpDirect(bytes, opts)
@@ -2725,8 +2903,13 @@ local function dispatchDecode(bytes, fmt, dec_opts, custom_decoders)
     elseif fmt == "png" then
         bb, meta, err = DEC.decodePngSafe(bytes, dec_opts)
     elseif fmt == "webp" then
-        -- Never fall back to MuPDF on WebP: MuPDF 1.27.2's WebP loader SIGSEGVs on malformed bitstreams.
-        bb, meta, err = DEC.decodeWebpDirect(bytes, dec_opts)
+        -- Prefer libwebp.so.7 direct scaling/cropping; fall back to KOReader's ffi/webp
+        -- (WebPAnimDecoder*, exported in Android libkoreader-monolibtic.so) ONLY when direct
+        -- symbols are absent. NEVER fall back to MuPDF on WebP (MuPDF 1.27.2 SIGSEGVs on corrupt WebP).
+        bb, meta, err, attempted = DEC.decodeWebpDirect(bytes, dec_opts)
+        if not bb and not attempted then
+            bb, meta, err = DEC.decodeWebpKoDemux(bytes, dec_opts)
+        end
     elseif fmt == "gif" then
         local gw, gh = probeGifDimensions(bytes)
         if gw and gh and #bytes >= 14 then

@@ -1041,6 +1041,28 @@ function Chrome:_buildTopBar(metrics)
     self.back_button = back_btn
 end
 
+function Chrome:_computeBottomBarMetrics()
+    local jump_pt = Theme.scaleFont(15, self.text_scale)
+    local act_pt = Theme.scaleFont(13, self.text_scale)
+    local jump_lh = type(Theme.lineHeight) == "function" and Theme.lineHeight(jump_pt, true)
+        or math.ceil(jump_pt * 1.4)
+    local act_lh = type(Theme.lineHeight) == "function" and Theme.lineHeight(act_pt, false)
+        or math.ceil(act_pt * 1.4)
+    local pad_x = math.max(8, math.floor(10 * self.text_scale + 0.5))
+    local pad_y = math.max(6, math.floor(math.max(8 * self.text_scale, act_lh * 0.24) + 0.5))
+    local jump_h = math.max(38, math.floor(42 * self.text_scale + 0.5), jump_lh + 16)
+    local act_h = math.max(42, math.floor(46 * self.text_scale + 0.5), act_lh + 18)
+    local bottom_h = Theme.BORDER_THICK + pad_y + jump_h + pad_y + Theme.BORDER_THIN + pad_y + act_h + pad_y
+    return {
+        pad_x = pad_x,
+        pad_y = pad_y,
+        gap = 6,
+        jump_h = jump_h,
+        act_h = act_h,
+        bottom_h = bottom_h,
+    }
+end
+
 function Chrome:_buildJumpBar(eff)
     local this = self
     local slot = (self.reader and type(self.reader.getCurrentSlot) == "function")
@@ -1053,7 +1075,8 @@ function Chrome:_buildJumpBar(eff)
     local has_next_vol = (self.reader and type(self.reader.hasNextVolume) == "function")
         and self.reader:hasNextVolume() or false
 
-    local btn_h = math.max(38, math.floor(42 * self.text_scale + 0.5))
+    local bm = self:_computeBottomBarMetrics()
+    local btn_h = bm.jump_h
 
     local prev_vol_btn = Theme.MonoButton:new{
         id = "prev_vol",
@@ -1174,7 +1197,8 @@ end
 
 function Chrome:_buildActionBar(eff)
     local this = self
-    local btn_h = math.max(42, math.floor(46 * self.text_scale + 0.5))
+    local bm = self:_computeBottomBarMetrics()
+    local btn_h = bm.act_h
     local hold_fl = function()
         this:triggerFrontlightDialog()
     end
@@ -2175,13 +2199,14 @@ function Chrome:paintTo(bb, x, y)
         self.top_bar:paintTo(bb, ox, oy)
     end
 
-    -- 2. Bottom container: slider-free RTL-mirrored jump bar + 5-button action bar.
-    local pad_x = math.floor(10 * self.text_scale + 0.5)
-    local pad_y = math.floor(8 * self.text_scale + 0.5)
-    local gap = 6
-    local jump_h = math.max(38, math.floor(42 * self.text_scale + 0.5))
-    local act_h = math.max(42, math.floor(46 * self.text_scale + 0.5))
-    local bottom_h = Theme.BORDER_THICK + pad_y + jump_h + pad_y + Theme.BORDER_THIN + pad_y + act_h + pad_y
+    -- 2. Bottom container: slider-free RTL-mirrored jump bar + 5-button action bar (DPI-aware heights).
+    local bm = self:_computeBottomBarMetrics()
+    local pad_x = bm.pad_x
+    local pad_y = bm.pad_y
+    local gap = bm.gap
+    local jump_h = bm.jump_h
+    local act_h = bm.act_h
+    local bottom_h = bm.bottom_h
     local bottom_y = oy + sh - bottom_h
     self._bottom_chrome_dimen = Theme.newGeom(ox, bottom_y, sw, bottom_h)
 

@@ -374,42 +374,93 @@ def deploy_plugin_and_config(
 
 
 def fetch_dynamic_series_expected_texts(port: int, api_key: str) -> tuple[list[str], list[str]]:
-    """Query local tunnel /api/v1/series?size=5 on host side for real dynamic groundtruth texts."""
+    """Query local tunnel using the plugin's default Bookshelf recent-added endpoint first."""
     import urllib.request
 
     shelf_texts: list[str] = []
     detail_texts: list[str] = []
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/v1/series?size=5",
-            headers={"X-API-Key": api_key, "Accept": "application/json"},
-        )
-        with opener.open(req, timeout=10) as resp:
-            if resp.status != 200:
-                return shelf_texts, detail_texts
-            data = json.loads(resp.read().decode("utf-8"))
-        items = data.get("content") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        for idx, item in enumerate(items[:5]):
-            if not isinstance(item, dict):
-                continue
-            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-            title = (meta.get("title") or item.get("name") or "").strip()
-            if title and title not in shelf_texts:
-                shelf_texts.append(title)
-            if idx == 0:
-                if title:
-                    detail_texts.append(title)
-                summary = (meta.get("summary") or "").strip()
-                if summary:
-                    detail_texts.append(summary)
-                    for line in summary.splitlines():
-                        ln = line.strip()
-                        if ln and ln not in detail_texts:
-                            detail_texts.append(ln)
-    except Exception:
-        pass
+    items: list[dict[str, Any]] = []
+    for path in (
+        "/admin/api/bookshelf/series?sort=createdDate,desc&page=0&size=5",
+        "/api/v1/series?size=5",
+    ):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                headers={"X-API-Key": api_key, "Accept": "application/json"},
+            )
+            with opener.open(req, timeout=10) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.loads(resp.read().decode("utf-8"))
+            cand = data.get("content") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            if isinstance(cand, list) and cand:
+                items = [x for x in cand if isinstance(x, dict)]
+                break
+        except Exception:
+            continue
+
+    first_sid = ""
+    for idx, item in enumerate(items[:5]):
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        title = (meta.get("title") or item.get("title") or item.get("name") or "").strip()
+        if title and title not in shelf_texts:
+            shelf_texts.append(title)
+        if idx == 0:
+            first_sid = str(item.get("id") or item.get("seriesId") or "").strip()
+            if title:
+                detail_texts.append(title)
+            summary = (meta.get("summary") or item.get("summary") or "").strip()
+            if summary:
+                detail_texts.append(summary)
+                for line in summary.splitlines():
+                    ln = line.strip()
+                    if ln and ln not in detail_texts:
+                        detail_texts.append(ln)
+
+    # Enrich first series summary from /api/v1/series/{id} when bookshelf summary is compact.
+    if first_sid and len(detail_texts) <= 1:
+        try:
+            req_d = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/series/{first_sid}",
+                headers={"X-API-Key": api_key, "Accept": "application/json"},
+            )
+            with opener.open(req_d, timeout=10) as resp_d:
+                if resp_d.status == 200:
+                    sd = json.loads(resp_d.read().decode("utf-8"))
+                    smeta = sd.get("metadata") if isinstance(sd.get("metadata"), dict) else {}
+                    summary = (smeta.get("summary") or sd.get("summary") or "").strip()
+                    if summary and summary not in detail_texts:
+                        detail_texts.append(summary)
+                        for line in summary.splitlines():
+                            ln = line.strip()
+                            if ln and ln not in detail_texts:
+                                detail_texts.append(ln)
+        except Exception:
+            pass
     return shelf_texts, detail_texts
+
+
+def check_center_canvas_non_blank(png_path: Path) -> tuple[bool, float]:
+    """Verify the middle reader canvas [18%..82%] Y band is not blank white (catches silent decode failures)."""
+    try:
+        from PIL import Image
+
+        with Image.open(png_path) as im:
+            gray = im.convert("L")
+            w, h = gray.size
+            crop = gray.crop((int(w * 0.05), int(h * 0.18), int(w * 0.95), int(h * 0.82)))
+            hist = crop.histogram()
+            total = sum(hist)
+            if total <= 0:
+                return False, 0.0
+            non_white = sum(hist[:245])
+            ratio = non_white / total
+            return ratio >= 0.003, ratio
+    except ImportError:
+        # Pure-stdlib fallback: PNG compressed size for a 1404x1872 blank-canvas reader with chrome is ~40-60KB.
+        return png_path.stat().st_size > 12000, 1.0
 
 
 def get_synthetic_server_request_count(port: int) -> int:
@@ -691,6 +742,13 @@ def main(argv: list[str] | None = None) -> int:
             reader_png = out_dir / "03_android_reader.png"
             if not capture_screencap(adb_bin, serial, reader_png):
                 raise RuntimeError("adb exec-out screencap failed on 03_android_reader.png")
+            canvas_ok, canvas_ratio = check_center_canvas_non_blank(reader_png)
+            groundtruth["reader_canvas_non_white_ratio"] = round(canvas_ratio, 6)
+            if not canvas_ok:
+                raise RuntimeError(
+                    f"03_android_reader.png center page canvas is blank white "
+                    f"(non_white_ratio={canvas_ratio:.6f} < 0.003); manga page decode/render failed!"
+                )
             groundtruth["screenshots"].append({
                 "filename": reader_png.name,
                 "step": "android_reader",

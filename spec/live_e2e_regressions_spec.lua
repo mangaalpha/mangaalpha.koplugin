@@ -514,4 +514,93 @@ describe("Live E2E & Fuzz Runtime Regressions", function()
             reader:close()
         end)
     end)
+
+    describe("Bug #14: ReaderChrome DPI-aware bottom bar height scaling", function()
+        it("expands jump bar and action bar heights above 300-DPI lineHeight to prevent border-through-text", function()
+            package.loaded["ui/theme"] = nil
+            local Theme = loadFresh("ui.theme")
+            package.loaded["ui/theme"] = Theme
+            local ReaderChrome = loadFresh("reader/reader_chrome")
+
+            local orig_measure = Theme.measureText
+            -- Simulate 10-inch Scribe 300-DPI where scaleBySize yields ~58-62px line height.
+            Theme.measureText = function(text, size_pt, _bold)
+                local pt = tonumber(size_pt) or 15
+                return math.ceil(#tostring(text or "") * pt * 1.6), math.ceil(pt * 4.0)
+            end
+
+            local chrome = ReaderChrome.new({
+                screen = {
+                    getWidth = function() return 1860 end,
+                    getHeight = function() return 2480 end,
+                    getDPI = function() return 300 end,
+                },
+                text_scale = 1.0,
+            })
+            local bm = chrome:_computeBottomBarMetrics()
+            local lh15 = Theme.lineHeight(15, true)
+            local lh13 = Theme.lineHeight(13, false)
+            assert.is_true(bm.jump_h >= lh15 + 16)
+            assert.is_true(bm.act_h >= lh13 + 18)
+            assert.is_true(bm.bottom_h >= bm.jump_h + bm.act_h + 4 * bm.pad_y)
+
+            Theme.measureText = orig_measure
+            package.loaded["ui/theme"] = nil
+            package.loaded["ui.theme"] = nil
+            loadFresh("ui.theme")
+        end)
+    end)
+
+    describe("Bug #15 & #16: Kindle Scribe 10-inch DetailView zero-clip & Portrait 2-row shelf grid", function()
+        it("allocates 4 columns x 2 rows on 10.2-inch portrait tablets (width_in=6.20) with zero overflow", function()
+            local Widgets = loadFresh("ui/widgets")
+            local layout = Widgets.computeGridLayout(
+                { w = 1860, h = 2480, dpi = 300, is_landscape = false },
+                "standard",
+                { content_w = 1860, content_h = 2080, text_scale = 1.0 }
+            )
+            assert.are.equal(4, layout.cols)
+            assert.are.equal(2, layout.rows)
+            assert.are.equal(8, layout.page_size)
+            assert.is_true(layout.total_h <= 2080)
+        end)
+
+        it("recovers EinkShell grid content_h cleanly after transient status_message clears", function()
+            local EinkShell = loadFresh("ui/eink_shell")
+            local sh = EinkShell:new({
+                auth = { server_url = "http://127.0.0.1:25600", api_key = "k" },
+                screen = {
+                    getWidth = function() return 1860 end,
+                    getHeight = function() return 2480 end,
+                    getDPI = function() return 300 end,
+                },
+            })
+            sh:_computeGridLayout()
+            sh.status_message = "正在加载..."
+            sh:_rebuildShelfUI()
+            local h_with_status = sh.grid_layout.content_h
+
+            sh.status_message = nil
+            sh:_rebuildShelfUI()
+            local h_without_status = sh.grid_layout.content_h
+            assert.is_true(h_without_status >= h_with_status)
+        end)
+
+        it("clamps DetailView grid height using actual header & pager heights so pager never clips", function()
+            local DetailView = loadFresh("ui/detail_view")
+            local dv = DetailView:new({
+                series = { id = "s-scribe", name = "Scribe Series", metadata = { summary = "Line 1\nLine 2" } },
+                books = { { id = "b1", name = "Vol 1" } },
+                screen = {
+                    getWidth = function() return 1860 end,
+                    getHeight = function() return 2480 end,
+                    getDPI = function() return 300 end,
+                },
+            })
+            local header_h = dv:_computeHeaderReservedHeight()
+            local pager_h = dv.pager_bar:getSize().h
+            assert.is_true(dv.grid_layout.total_h <= dv.grid_layout.content_h)
+            assert.is_true(header_h + dv.grid_layout.content_h + pager_h <= 2480)
+        end)
+    end)
 end)
