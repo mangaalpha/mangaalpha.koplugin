@@ -603,4 +603,104 @@ describe("Live E2E & Fuzz Runtime Regressions", function()
             assert.is_true(header_h + dv.grid_layout.content_h + pager_h <= 2480)
         end)
     end)
+
+    describe("Bug #18: Safe cover decoding via ImagePipeline (avoids Kobo 32bpp BGR MuPDF CMYK SIGSEGV)", function()
+        it("upscales small covers aspect-ratio-preservingly and frees superseded buffers without leaking", function()
+            local ImagePipeline = loadFresh("reader/image_pipeline")
+            local tmp_path = os.tmpname()
+            local fh = assert(io.open(tmp_path, "wb"))
+            fh:write("\255\216\255\217")
+            fh:close()
+
+            local freed_count = 0
+            local function makeDummyBB(w, h)
+                local data = {}
+                for i = 1, w * h do
+                    data[i] = 128
+                end
+                return {
+                    w = w,
+                    h = h,
+                    stride = w,
+                    data = data,
+                    bpp = 1,
+                    is_rgb = false,
+                    getWidth = function(self) return self.w end,
+                    getHeight = function(self) return self.h end,
+                    free = function(self)
+                        if not self._freed then
+                            self._freed = true
+                            freed_count = freed_count + 1
+                        end
+                    end,
+                }
+            end
+
+            local orig_bb = makeDummyBB(70, 100)
+            local bb, meta, err = ImagePipeline.decodeCoverFile(tmp_path, 210, 300, {
+                want_color = false,
+                has_bgr = true,
+                _decoders = {
+                    jpeg = function()
+                        return orig_bb, { orig_w = 70, orig_h = 100, decoder = "stub-jpeg" }, nil
+                    end,
+                },
+            })
+            os.remove(tmp_path)
+
+            assert.is_nil(err)
+            assert.is_table(bb)
+            assert.are.equal(210, bb:getWidth())
+            assert.are.equal(300, bb:getHeight())
+            assert.are.equal(210, meta.out_w)
+            assert.are.equal(300, meta.out_h)
+            assert.are.equal(1, freed_count)
+            bb:free()
+        end)
+
+        it("routes EinkShell and DetailView cover decoding through ImagePipeline rather than RenderImage", function()
+            local saved_ip = package.loaded["reader/image_pipeline"]
+            local saved_ri = package.loaded["ui/renderimage"]
+            local ip_calls = 0
+            local ri_calls = 0
+
+            package.loaded["reader/image_pipeline"] = {
+                decodeCoverFile = function(path, cw, ch)
+                    ip_calls = ip_calls + 1
+                    return { path = path, w = cw, h = ch, free = function() end }
+                end,
+            }
+            package.loaded["ui/renderimage"] = {
+                renderImageFile = function()
+                    ri_calls = ri_calls + 1
+                    error("RenderImage must not be called when ImagePipeline is present")
+                end,
+            }
+
+            local EinkShell = loadFresh("ui/eink_shell")
+            local DetailView = loadFresh("ui/detail_view")
+            local sh = EinkShell:new({
+                auth = { server_url = "http://127.0.0.1:25600", api_key = "k" },
+                screen_w = 1404,
+                screen_h = 1872,
+            })
+            local dv = DetailView:new({
+                series = { id = "s1", name = "S1" },
+                books = {},
+                screen_w = 1404,
+                screen_h = 1872,
+            })
+
+            local bb1 = sh:_decodeCoverFile("/tmp/fake_cover.jpg", { id = "s1" })
+            local bb2 = dv:_decodeCoverFile("/tmp/fake_book_cover.jpg")
+
+            package.loaded["reader/image_pipeline"] = saved_ip
+            package.loaded["ui/renderimage"] = saved_ri
+
+            assert.is_table(bb1)
+            assert.is_table(bb2)
+            assert.are.equal(2, ip_calls)
+            assert.are.equal(0, ri_calls)
+        end)
+    end)
 end)

@@ -2096,6 +2096,8 @@ end
 -- ============================================================================
 
 function EinkShell:_decodeCoverFile(cache_path, item)
+    local cw = self.grid_layout and self.grid_layout.cover_w or 240
+    local ch = self.grid_layout and self.grid_layout.cover_h or 340
     if type(self.decode_cover_fn) == "function" then
         local ok, bb = pcall(self.decode_cover_fn, cache_path, item, self.grid_layout)
         if ok then
@@ -2103,10 +2105,19 @@ function EinkShell:_decodeCoverFile(cache_path, item)
         end
         return nil
     end
+    -- Route cover decoding through ImagePipeline first: handles Adobe YCCK/CMYK JPEGs
+    -- natively without hitting KOReader ffi/mupdf.lua's Kobo 32bpp BGR over-read SIGSEGV,
+    -- avoids MuPDF malformed-WebP crashes, and works on Android monolithic builds.
+    local ImagePipeline = H.safeRequire("reader/image_pipeline")
+    if ImagePipeline and type(ImagePipeline.decodeCoverFile) == "function" then
+        local ok, bb = pcall(ImagePipeline.decodeCoverFile, cache_path, cw, ch)
+        if ok and bb ~= nil then
+            return bb
+        end
+        return nil
+    end
     local RenderImage = H.safeRequire("ui/renderimage")
     if RenderImage and type(RenderImage.renderImageFile) == "function" then
-        local cw = self.grid_layout and self.grid_layout.cover_w or 240
-        local ch = self.grid_layout and self.grid_layout.cover_h or 340
         local ok, bb = pcall(RenderImage.renderImageFile, RenderImage, cache_path, false, cw, ch)
         if ok then
             return bb

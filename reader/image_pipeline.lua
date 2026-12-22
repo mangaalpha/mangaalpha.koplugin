@@ -3236,4 +3236,75 @@ function ImagePipeline.decodeRegionCrop(bytes, region, opts)
     return bb, meta, nil
 end
 
+--- Safe cover/thumbnail file decoder routed through ImagePipeline.decodeAndTransform.
+--- Avoids KOReader's upstream ffi/mupdf.lua 32bpp BGR CMYK/YCCK buffer over-read SIGSEGV
+--- on Kobo, MuPDF 1.27.2 malformed-WebP SIGSEGV, and Android monolithic symbol gaps,
+--- while scaling small covers up aspect-ratio-preservingly to fit (cover_w, cover_h).
+-- @tparam string file_path
+-- @tparam number|nil cover_w
+-- @tparam number|nil cover_h
+-- @tparam table|nil opts
+-- @treturn BlitBuffer|nil bb
+-- @treturn table|nil meta
+-- @treturn string|nil err
+function ImagePipeline.decodeCoverFile(file_path, cover_w, cover_h, opts)
+    if type(file_path) ~= "string" or file_path == "" then
+        return nil, nil, "invalid cover file path"
+    end
+    local fh = io.open(file_path, "rb")
+    if not fh then
+        return nil, nil, "cannot open cover file"
+    end
+    local bytes = fh:read("*a")
+    fh:close()
+    if type(bytes) ~= "string" or #bytes == 0 then
+        return nil, nil, "empty cover file"
+    end
+
+    local cw = tonumber(cover_w) and math.max(1, math.floor(tonumber(cover_w))) or nil
+    local ch = tonumber(cover_h) and math.max(1, math.floor(tonumber(cover_h))) or nil
+
+    local merged = {}
+    if type(opts) == "table" then
+        for k, v in pairs(opts) do
+            merged[k] = v
+        end
+    end
+    merged.max_w = cw
+    merged.max_h = ch
+    if merged.is_high_ram == nil then
+        merged.is_high_ram = false
+    end
+    merged.auto_crop = false
+    merged.half_rect = nil
+    merged.crop_rect = nil
+
+    local bb, meta, err = ImagePipeline.decodeAndTransform(bytes, merged)
+    if not bb then
+        return nil, nil, err
+    end
+
+    if cw and ch then
+        local bw = bb.getWidth and bb:getWidth() or bb.w or 0
+        local bh = bb.getHeight and bb:getHeight() or bb.h or 0
+        if bw > 0 and bh > 0 and bw < cw and bh < ch then
+            local scale = math.min(cw / bw, ch / bh)
+            local tw = math.max(1, math.min(cw, math.floor(bw * scale + 0.5)))
+            local th = math.max(1, math.min(ch, math.floor(bh * scale + 0.5)))
+            if tw ~= bw or th ~= bh then
+                local ok_scale, scaled = pcall(UTIL.scaleBlitbuffer, bb, tw, th)
+                if ok_scale and scaled ~= nil then
+                    bb = scaled
+                    if type(meta) == "table" then
+                        meta.out_w = bb.getWidth and bb:getWidth() or tw
+                        meta.out_h = bb.getHeight and bb:getHeight() or th
+                    end
+                end
+            end
+        end
+    end
+
+    return bb, meta, nil
+end
+
 return ImagePipeline

@@ -1249,6 +1249,17 @@ function DetailView:_decodeCoverFile(file_path)
         end
         return nil
     end
+    -- Route cover decoding through ImagePipeline first: handles Adobe YCCK/CMYK JPEGs
+    -- natively without hitting KOReader ffi/mupdf.lua's Kobo 32bpp BGR over-read SIGSEGV,
+    -- avoids MuPDF malformed-WebP crashes, and works on Android monolithic builds.
+    local ImagePipeline = Util.tryRequire("reader/image_pipeline")
+    if ImagePipeline and type(ImagePipeline.decodeCoverFile) == "function" then
+        local ok, bb = pcall(ImagePipeline.decodeCoverFile, file_path, cover_w, cover_h)
+        if ok and bb ~= nil then
+            return bb
+        end
+        return nil
+    end
     local RenderImage = Util.tryRequire("ui/renderimage")
     if RenderImage and type(RenderImage.renderImageFile) == "function" then
         local ok, bb = pcall(RenderImage.renderImageFile, RenderImage, file_path, false, cover_w, cover_h)
