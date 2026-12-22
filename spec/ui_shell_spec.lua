@@ -1684,5 +1684,44 @@ describe("Wave K-2 SetupLoginView & EinkShell", function()
             assert.is_true(shell._exited)
             assert.are.equal(1, closed_calls)
         end)
+
+        it("fits at least 2 balanced rows (6 cards) on 7.8-inch portrait (1404x1872@300DPI) with top status bar + sub-bar", function()
+            assert.is_true(Storage.saveAuth({
+                server_url = "http://127.0.0.1:25600",
+                api_key = "fk115_demo_01",
+                insecure_tls = false,
+            }, storage_opts))
+
+            local Theme = require("ui.theme")
+            local Widgets = require("ui.widgets")
+            local ui_mgr = makeMockUIManager()
+            local net_mgr = makeMockNetworkMgr(true)
+            local pool = HttpWorker.Pool.new({
+                transport = function(_req, cbs)
+                    cbs.on_done({ ok = true, status = 200, headers = {}, body = '{"content":[],"totalPages":1}' })
+                end,
+            })
+            local api_client = ApiClient.new({ pool = pool })
+
+            local shell = EinkShell:new{
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = ui_mgr,
+                network_mgr = net_mgr,
+                device = makeMockDevice(true),
+                screen = makeMockScreen(1404, 1872, 300),
+                theme = Theme,
+                widgets = Widgets,
+            }
+            -- Simulate real status bar + sub-bar + pager + 6-Tab chrome height (~320px at 300 DPI)
+            local layout = shell:_computeGridLayout(340)
+            assert.are.equal(3, layout.cols)
+            assert.is_true(layout.rows >= 2)
+            assert.is_true(layout.page_size >= 6)
+            shell:onCloseWidget()
+        end)
     end)
 end)

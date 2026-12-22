@@ -615,7 +615,7 @@ local function runFullMode()
         end
     end
 
-    -- Verify 6-Tab main shell + top system status bar contract (UD-05)
+    -- Verify 6-Tab main shell + top system status bar contract (UD-05) + portrait >= 2 balanced rows
     assert(type(shell.TABS) == "table" and #shell.TABS == 6 and shell.TABS[6] == "settings",
         "expected 6-Tab EinkShell with settings as 6th tab, got: " .. tostring(shell.TABS and #shell.TABS))
     assert(type(shell._status_bar) == "table", "expected top system status bar widget on EinkShell")
@@ -623,6 +623,11 @@ local function runFullMode()
     local st_right = type(shell._formatStatusRight) == "function" and shell:_formatStatusRight() or ""
     assert(type(st_left) == "string" and st_left ~= "", "expected top system status bar time text")
     assert(type(st_right) == "string" and st_right ~= "", "expected top system status bar Wi-Fi/battery text")
+    if sh > sw and type(shell.grid_layout) == "table" then
+        assert((tonumber(shell.grid_layout.rows) or 0) >= 2,
+            string.format("expected portrait bookshelf >= 2 rows (avoid half-blank shelf), got %sx%s",
+                tostring(shell.grid_layout.rows), tostring(shell.grid_layout.cols)))
+    end
 
     captureScreen("01_bookshelf.png", {
         step = "bookshelf",
