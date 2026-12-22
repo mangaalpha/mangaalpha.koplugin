@@ -63,6 +63,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
     "dist_package_integrity": (
         "_meta.lua",
         "*.lua",
+        "net/**",
         "ui/**",
         "reader/**",
         "LICENSE",
@@ -72,12 +73,14 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
     ),
     "lua_ffi_fuzz_soak": (
         "*.lua",
+        "net/**",
         "ui/**",
         "reader/**",
         "scripts/fuzz/**",
     ),
     "eink_3platform_real_visual": (
         "*.lua",
+        "net/**",
         "ui/**",
         "reader/**",
         "scripts/kobo-shim/**",
@@ -85,6 +88,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
     ),
     "gcp_arm64_heavy": (
         "*.lua",
+        "net/**",
         "ui/**",
         "reader/**",
         "scripts/fuzz/**",
@@ -96,12 +100,14 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
 KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
     "arm64-lua-fuzz": (
         "*.lua",
+        "net/**",
         "ui/**",
         "reader/**",
         "scripts/fuzz/**",
     ),
     "arm64-lowram-soak": (
         "*.lua",
+        "net/**",
         "ui/**",
         "reader/**",
         "scripts/fuzz/**",
@@ -111,6 +117,7 @@ KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
     ),
     "arm64-android14-apk": (
         "*.lua",
+        "net/**",
         "ui/**",
         "reader/**",
         "scripts/e2e/**",

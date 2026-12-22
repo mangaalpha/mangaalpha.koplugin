@@ -30,7 +30,7 @@ INCLUDE_TOP_FILES = [
     "api_client.lua",
     "diag_logger.lua",
 ]
-INCLUDE_DIRS = ["ui", "reader"]
+INCLUDE_DIRS = ["net", "ui", "reader"]
 
 files = []
 for name in INCLUDE_TOP_FILES:

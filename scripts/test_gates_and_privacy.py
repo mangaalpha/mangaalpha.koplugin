@@ -118,6 +118,7 @@ def _populate_mini_plugin_repo(repo: Path, *, version: str = "0.1.0", include_ko
         anchor = "-- INVARIANT(§1.1)\n" if mod == "main.lua" else ""
         _write(repo / mod, f"{anchor}local M = {{}}\nM.TEST_CONST = 42\nreturn M\n")
 
+    _write(repo / "net" / "http_transport.lua", "local M = {}\nreturn M\n")
     _write(repo / "ui" / "theme.lua", "local M = {}\nreturn M\n")
     _write(repo / "reader" / "stream_reader.lua", "local M = {}\nreturn M\n")
     _write(
@@ -285,6 +286,21 @@ class TestComputeRequiredGates(unittest.TestCase):
             ["fast_ci", "lua_ffi_fuzz_soak", "gcp_arm64_heavy"],
         )
         self.assertEqual(data["required_gcp_stages"], ["arm64-lua-fuzz", "arm64-lowram-soak"])
+
+    def test_net_transport_change_triggers_all_five_gates_and_lua_android_gcp_stages(self) -> None:
+        _write(
+            self.repo / "net" / "http_transport.lua",
+            "local M = {}\nM.TRANSPORT_REV = 2\nreturn M\n",
+        )
+        c2 = _commit_all(self.repo, "update net/http_transport.lua")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["required_gates"], list(ga.GATE_ORDER))
+        self.assertEqual(
+            data["required_gcp_stages"],
+            ["arm64-lua-fuzz", "arm64-lowram-soak", "arm64-android14-apk"],
+        )
+        self.assertNotIn("c-shim-asan", data["required_gcp_stages"])
 
     def test_include_release_gates_forces_all_gates_and_stages(self) -> None:
         _write(self.repo / "docs" / "NOTES.md", "# Docs only\n")

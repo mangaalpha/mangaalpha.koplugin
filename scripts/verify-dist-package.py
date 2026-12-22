@@ -44,7 +44,7 @@ INCLUDE_TOP_FILES: tuple[str, ...] = (
     "diag_logger.lua",
 )
 
-INCLUDE_LUA_DIRS: tuple[str, ...] = ("ui", "reader")
+INCLUDE_LUA_DIRS: tuple[str, ...] = ("net", "ui", "reader")
 
 FORBIDDEN_DIRS: frozenset[str] = frozenset({
     "scripts",
