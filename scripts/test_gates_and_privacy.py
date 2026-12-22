@@ -115,7 +115,8 @@ def _populate_mini_plugin_repo(repo: Path, *, version: str = "0.1.0", include_ko
         "api_client.lua",
         "diag_logger.lua",
     ):
-        _write(repo / mod, f"local M = {{}}\nM.TEST_CONST = 42\nreturn M\n")
+        anchor = "-- INVARIANT(§1.1)\n" if mod == "main.lua" else ""
+        _write(repo / mod, f"{anchor}local M = {{}}\nM.TEST_CONST = 42\nreturn M\n")
 
     _write(repo / "ui" / "theme.lua", "local M = {}\nreturn M\n")
     _write(repo / "reader" / "stream_reader.lua", "local M = {}\nreturn M\n")
@@ -127,6 +128,23 @@ def _populate_mini_plugin_repo(repo: Path, *, version: str = "0.1.0", include_ko
         "| ID | Binding | Reason |\n"
         "| :--- | :--- | :--- |\n"
         "| **AT-01** | `main.lua: TEST_CONST = 42` | Fixture constant |\n",
+    )
+    _write(
+        repo / "docs" / "INVARIANTS.md",
+        "# Invariants\n\n"
+        "### 1.1 Explicit Resource Free\n"
+        "- Always free native buffers on all code paths.\n",
+    )
+    _write(
+        repo / "docs" / "INVARIANTS_RETIRED.md",
+        "# Retired Invariants\n\n"
+        "| 退役节号 | 原简短标题 | 退役日期/版本 | 退役原因与替代方案 |\n"
+        "| :--- | :--- | :--- | :--- |\n"
+        "| `§1.7` | Meta Discipline | 2026-12-23 | Moved to unnumbered meta section |\n",
+    )
+    _write(
+        repo / "docs" / "release-notes" / f"v{version}.md",
+        f"# Release v{version}\n\n- Fixture release notes.\n",
     )
     _write(
         repo / "spec" / "smoke_spec.lua",
@@ -144,6 +162,7 @@ def _populate_mini_plugin_repo(repo: Path, *, version: str = "0.1.0", include_ko
         "scripts/package-zip.sh",
         "scripts/privacy-scan.py",
         "scripts/verify-decisions.py",
+        "scripts/verify-invariants.py",
         "scripts/verify-dist-package.py",
         "scripts/compute-required-gates.py",
         "scripts/lib/gate_attestation.py",
@@ -1076,6 +1095,182 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
                 manifest["screenshots"][0]["expected_texts"],
                 ["Sample Title", "Line 1 summary", "Line 2 summary"],
             )
+
+
+class TestVerifyInvariantsAndReleaseNotesLock(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-invariants-")
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        _populate_mini_plugin_repo(self.repo, version="0.1.0", include_kobo_shim=False)
+        self.c1 = _commit_all(self.repo, "baseline c1")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_verify_invariants(self, *extra: str) -> subprocess.CompletedProcess[str]:
+        return _run(
+            [sys.executable, str(SCRIPTS_DIR / "verify-invariants.py"), "--repo", str(self.repo), *extra],
+            cwd=self.repo,
+        )
+
+    def test_clean_repo_passes_and_line_limits_are_enforced(self) -> None:
+        res_ok = self._run_verify_invariants()
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+        # Production file > 1,800 lines -> blocked
+        _write(
+            self.repo / "ui" / "huge_panel.lua",
+            "-- INVARIANT(§1.1)\n" + "\n".join(f"-- L{i}" for i in range(1801)) + "\nreturn {}\n",
+        )
+        res_prod = self._run_verify_invariants()
+        self.assertNotEqual(res_prod.returncode, 0)
+        self.assertIn("[line-limit]", res_prod.stderr)
+        self.assertIn("ui/huge_panel.lua", res_prod.stderr)
+        (self.repo / "ui" / "huge_panel.lua").unlink()
+
+        # Spec file > 2,000 lines -> blocked
+        _write(
+            self.repo / "spec" / "huge_spec.lua",
+            "\n".join(f"-- S{i}" for i in range(2005)) + "\n",
+        )
+        res_spec = self._run_verify_invariants()
+        self.assertNotEqual(res_spec.returncode, 0)
+        self.assertIn("[line-limit]", res_spec.stderr)
+        self.assertIn("spec/huge_spec.lua", res_spec.stderr)
+
+    def test_bidirectional_ref_count_retired_unknown_bullet_and_heading_guards(self) -> None:
+        # Unknown §9.9 anchor -> blocked
+        _write(self.repo / "ui" / "theme.lua", "-- INVARIANT(§9.9)\nreturn {}\n")
+        res_unk = self._run_verify_invariants()
+        self.assertNotEqual(res_unk.returncode, 0)
+        self.assertIn("[anchor-unknown]", res_unk.stderr)
+
+        # Retired §1.7 anchor -> blocked
+        _write(self.repo / "ui" / "theme.lua", "-- INVARIANT(§1.7)\nreturn {}\n")
+        res_ret = self._run_verify_invariants()
+        self.assertNotEqual(res_ret.returncode, 0)
+        self.assertIn("[anchor-retired]", res_ret.stderr)
+        _write(self.repo / "ui" / "theme.lua", "return {}\n")
+
+        # Zombie ### 1.2 section with 0 refs -> blocked
+        _write(
+            self.repo / "docs" / "INVARIANTS.md",
+            "# Invariants\n\n### 1.1 Active\n- Active rule.\n\n### 1.2 Zombie\n- Never referenced.\n",
+        )
+        res_zombie = self._run_verify_invariants()
+        self.assertNotEqual(res_zombie.returncode, 0)
+        self.assertIn("[zombie-invariant]", res_zombie.stderr)
+
+        # Bullet > 1,350 UTF-8 bytes -> blocked
+        long_bullet = "- " + ("超长红线条目必须被拦截" * 50)
+        self.assertGreater(len(long_bullet.encode("utf-8")), 1350)
+        _write(
+            self.repo / "docs" / "INVARIANTS.md",
+            f"# Invariants\n\n### 1.1 Active\n{long_bullet}\n",
+        )
+        res_bullet = self._run_verify_invariants()
+        self.assertNotEqual(res_bullet.returncode, 0)
+        self.assertIn("[bullet-size]", res_bullet.stderr)
+
+        # Heading with version or wave codename -> blocked
+        _write(
+            self.repo / "docs" / "INVARIANTS.md",
+            "# Invariants\n\n## Wave-2 Rules v0.1.0\n\n### 1.1 Active\n- Short rule.\n",
+        )
+        res_hdr = self._run_verify_invariants()
+        self.assertNotEqual(res_hdr.returncode, 0)
+        self.assertIn("[heading-discipline]", res_hdr.stderr)
+
+    def test_blind_spot_300_line_guard_and_pass_seal_support(self) -> None:
+        body = "\n".join(f"local x{i % 20} = {i}" for i in range(305)) + "\nreturn {}\n"
+        _write(self.repo / "ui" / "blind.lua", body)
+        res_blind = self._run_verify_invariants()
+        self.assertNotEqual(res_blind.returncode, 0)
+        self.assertIn("[blind-spot]", res_blind.stderr)
+        self.assertIn("ui/blind.lua", res_blind.stderr)
+
+        # Valid pass seal with matching sha256 clears the blind-spot check
+        digest = hashlib.sha256((self.repo / "ui" / "blind.lua").read_bytes()).hexdigest()
+        _write(
+            self.repo / "docs" / "invariants" / "seals" / "ui_blind.json",
+            json.dumps({"file": "ui/blind.lua", "status": "pass", "sha256": digest}),
+        )
+        res_sealed = self._run_verify_invariants()
+        self.assertEqual(res_sealed.returncode, 0, res_sealed.stderr)
+
+        # Stale seal sha256 fails closed
+        _write(
+            self.repo / "docs" / "invariants" / "seals" / "ui_blind.json",
+            json.dumps({"file": "ui/blind.lua", "status": "pass", "sha256": "0" * 64}),
+        )
+        res_stale = self._run_verify_invariants()
+        self.assertNotEqual(res_stale.returncode, 0)
+        self.assertIn("[blind-spot]", res_stale.stderr)
+
+    def test_test_anti_regression_discipline(self) -> None:
+        # 1. Version-numbered spec filename -> blocked
+        _write(self.repo / "spec" / "v010_regression_spec.lua", "describe('x', function() end)\n")
+        res_vfile = self._run_verify_invariants()
+        self.assertNotEqual(res_vfile.returncode, 0)
+        self.assertIn("version-numbered", res_vfile.stderr)
+        (self.repo / "spec" / "v010_regression_spec.lua").unlink()
+
+        # 2. Hardcoded current _meta.lua version literal in spec -> blocked
+        _write(
+            self.repo / "spec" / "smoke_spec.lua",
+            'describe("smoke", function()\n  it("checks", function()\n    assert.are.equal("v0.1.0", "v0.1.0")\n  end)\nend)\n',
+        )
+        res_ver = self._run_verify_invariants()
+        self.assertNotEqual(res_ver.returncode, 0)
+        self.assertIn("hardcodes current _meta.lua version", res_ver.stderr)
+
+        # 3. >= 300-char multi-line source-regex assertion in spec -> blocked
+        long_pat = "\n".join(["function%s+foo%s*%(.-%)%s*end"] * 15)
+        self.assertGreaterEqual(len(long_pat), 300)
+        _write(
+            self.repo / "spec" / "smoke_spec.lua",
+            f'describe("smoke", function()\n  it("regex", function()\n    local src = ""\n    assert.is_truthy(src:match([[\n{long_pat}\n]]))\n  end)\nend)\n',
+        )
+        res_rx = self._run_verify_invariants()
+        self.assertNotEqual(res_rx.returncode, 0)
+        self.assertIn("multi-line match() pattern", res_rx.stderr)
+
+    def test_pre_push_lock3_blocks_missing_or_empty_release_notes(self) -> None:
+        receipts = self.root / "receipts"
+
+        def run_tag_push(tag: str, sha: str) -> subprocess.CompletedProcess[str]:
+            env = dict(os.environ)
+            env["KO_GATE_RECEIPTS_DIR"] = str(receipts)
+            env["KO_PRIVACY_DENYLIST"] = str(self.root / "no-such-denylist.txt")
+            env["KO_AUTO_BASE_SKIP_GH"] = "1"
+            env["KO_PREPUSH_SKIP_GH_CI"] = "1"
+            env["KO_PREPUSH_REMOTE_MAIN_SHA"] = sha
+            return _run(
+                ["bash", str(self.repo / "scripts" / "git-hooks" / "pre-push"), "origin"],
+                cwd=self.repo,
+                env=env,
+                stdin_text=f"refs/tags/{tag} {sha} refs/tags/{tag} {'0' * 40}\n",
+            )
+
+        # Missing release-notes file -> blocked by Lock 3
+        (self.repo / "docs" / "release-notes" / "v0.1.0.md").unlink()
+        c_missing = _commit_all(self.repo, "remove release notes")
+        _git(self.repo, "tag", "-f", "v0.1.0", c_missing)
+        res_miss = run_tag_push("v0.1.0", c_missing)
+        self.assertNotEqual(res_miss.returncode, 0)
+        self.assertIn("Lock 3", res_miss.stderr)
+        self.assertIn("docs/release-notes/v0.1.0.md", res_miss.stderr)
+
+        # Whitespace-only release-notes file -> blocked by Lock 3
+        _write(self.repo / "docs" / "release-notes" / "v0.1.0.md", "   \n\t\n")
+        c_empty = _commit_all(self.repo, "empty release notes")
+        _git(self.repo, "tag", "-f", "v0.1.0", c_empty)
+        res_empty = run_tag_push("v0.1.0", c_empty)
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn("Lock 3", res_empty.stderr)
+        self.assertIn("empty", res_empty.stderr)
 
 
 if __name__ == "__main__":

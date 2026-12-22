@@ -4,14 +4,15 @@
 # Layer 1 (non-exemptible, runs on EVERY push):
 #   1. Full-history + tracked-tree privacy & secret scan (auto-probing local denylist).
 #   2. docs/DECISIONS.md AT-* constant ledger verification.
-#   3. luacheck .
-#   4. Full-repo LuaJIT bytecode loadfile (60-upvalue & syntax guard).
-#   5. busted --lua=luajit
+#   3. scripts/verify-invariants.py (line caps, INVARIANTS ref-count GC, blind-spots, test discipline).
+#   4. luacheck .
+#   5. Full-repo LuaJIT bytecode loadfile (60-upvalue & syntax guard).
+#   6. busted --lua=luajit
 #
 # Layer 2 (triggered when pushing any release tag refs/tags/v*):
 #   Lock 1: No mixed push (forbid pushing refs/heads/* alongside refs/tags/v*).
 #   Lock 2: Exact main alignment (tag commit SHA == remote origin/main SHA).
-#   Lock 3: Strict SemVer vX.Y.Z == _meta.lua version + verify-dist-package.py.
+#   Lock 3: Strict SemVer vX.Y.Z == _meta.lua version + non-empty docs/release-notes/vX.Y.Z.md + verify-dist-package.py.
 #   Lock 4: Cloud CI workflow ci.yml completed+success with run_attempt == 1.
 #   Gate Verification: compute-required-gates.py --auto-base --verify-receipts.
 set -euo pipefail
@@ -64,6 +65,9 @@ python3 "${REPO_ROOT}/scripts/privacy-scan.py" --repo "${REPO_ROOT}"
 
 echo "[pre-push] [Layer 1] Verifying docs/DECISIONS.md AT-* constants..."
 python3 "${REPO_ROOT}/scripts/verify-decisions.py"
+
+echo "[pre-push] [Layer 1] Verifying INVARIANTS ref-count GC, line caps & test discipline..."
+python3 "${REPO_ROOT}/scripts/verify-invariants.py" --repo "${REPO_ROOT}"
 
 echo "[pre-push] [Layer 1] Running luacheck..."
 (cd "${REPO_ROOT}" && luacheck .)
@@ -142,6 +146,16 @@ print(m.group(1).strip() if m else "")
 
   if [[ -z "${META_VERSION}" || "${META_VERSION}" != "${EXPECTED_VERSION}" ]]; then
     echo "[pre-push BLOCKED] [Lock 3] _meta.lua version ('${META_VERSION}') does not strictly match release tag '${TAG_NAME}' (expected '${EXPECTED_VERSION}')." >&2
+    exit 1
+  fi
+
+  RELEASE_NOTES_PATH="docs/release-notes/${TAG_NAME}.md"
+  if ! git -C "${REPO_ROOT}" cat-file -e "${TAG_COMMIT_SHA}:${RELEASE_NOTES_PATH}" 2>/dev/null; then
+    echo "[pre-push BLOCKED] [Lock 3] Missing required release notes file '${RELEASE_NOTES_PATH}' in tagged commit ${TAG_COMMIT_SHA}." >&2
+    exit 1
+  fi
+  if ! git -C "${REPO_ROOT}" show "${TAG_COMMIT_SHA}:${RELEASE_NOTES_PATH}" | grep -q '[^[:space:]]'; then
+    echo "[pre-push BLOCKED] [Lock 3] Release notes file '${RELEASE_NOTES_PATH}' in tagged commit ${TAG_COMMIT_SHA} is empty." >&2
     exit 1
   fi
 

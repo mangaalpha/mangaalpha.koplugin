@@ -64,22 +64,25 @@ for tool in python3 git luacheck luajit busted; do
 done
 
 if [[ -n "$FREEZE_SHA" ]]; then
-  echo "[verify-fast-ci] [0/6] Freeze check against ${FREEZE_SHA}..."
+  echo "[verify-fast-ci] [0/7] Freeze check against ${FREEZE_SHA}..."
   git -C "$REPO_ROOT" diff --exit-code "$FREEZE_SHA" -- \
     _meta.lua main.lua storage.lua usb_auth.lua launcher.lua \
-    http_worker.lua api_client.lua diag_logger.lua ui/ reader/
+    http_worker.lua api_client.lua diag_logger.lua net/ ui/ reader/
 fi
 
-echo "[verify-fast-ci] [1/6] Running privacy & secret scan..."
+echo "[verify-fast-ci] [1/7] Running privacy & secret scan..."
 python3 "${REPO_ROOT}/scripts/privacy-scan.py" --repo "${REPO_ROOT}"
 
-echo "[verify-fast-ci] [2/6] Verifying docs/DECISIONS.md AT-* constants..."
+echo "[verify-fast-ci] [2/7] Verifying docs/DECISIONS.md AT-* constants..."
 python3 "${REPO_ROOT}/scripts/verify-decisions.py"
 
-echo "[verify-fast-ci] [3/6] Running luacheck..."
+echo "[verify-fast-ci] [3/7] Verifying INVARIANTS ref-count GC, line caps & test discipline..."
+python3 "${REPO_ROOT}/scripts/verify-invariants.py" --repo "${REPO_ROOT}"
+
+echo "[verify-fast-ci] [4/7] Running luacheck..."
 (cd "${REPO_ROOT}" && luacheck .)
 
-echo "[verify-fast-ci] [4/6] Running LuaJIT loadfile check (60-upvalue & syntax guard)..."
+echo "[verify-fast-ci] [5/7] Running LuaJIT loadfile check (60-upvalue & syntax guard)..."
 (
   cd "${REPO_ROOT}"
   lua_count=0
@@ -90,10 +93,10 @@ echo "[verify-fast-ci] [4/6] Running LuaJIT loadfile check (60-upvalue & syntax 
   echo "luajit loadfile: OK (${lua_count} files)"
 )
 
-echo "[verify-fast-ci] [5/6] Running busted (LuaJIT 2.1)..."
+echo "[verify-fast-ci] [6/7] Running busted (LuaJIT 2.1)..."
 (cd "${REPO_ROOT}" && busted --lua=luajit -v)
 
-echo "[verify-fast-ci] [6/6] Running Python gate & privacy contract unit tests..."
+echo "[verify-fast-ci] [7/7] Running Python gate & privacy contract unit tests..."
 (cd "${REPO_ROOT}" && python3 -m unittest scripts/test_gates_and_privacy.py)
 
 if [[ "$NO_RECEIPT" -eq 0 ]]; then
@@ -114,6 +117,7 @@ details = {
     "checks": [
         "privacy-scan",
         "verify-decisions",
+        "verify-invariants",
         "luacheck",
         "luajit-loadfile-60upvalue",
         "busted-luajit",

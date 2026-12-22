@@ -704,7 +704,7 @@ describe("Live E2E & Fuzz Runtime Regressions", function()
         end)
     end)
 
-    describe("Bug #19: v0.1.0 Polish — MonoBottomSheet repaint/fixed_height, 6-Tab status bar, and 7.8-inch DetailView", function()
+    describe("Bug #19: Real-Device Polish — MonoBottomSheet repaint/fixed_height, 6-Tab status bar, and 7.8-inch DetailView", function()
         it("keeps MonoBottomSheet fixed_height, repaints on setBlocks, and fits 6 covers on 7.8-inch DetailView", function()
             package.loaded["ui/theme"] = nil
             local Theme = loadFresh("ui.theme")

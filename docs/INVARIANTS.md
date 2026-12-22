@@ -22,5 +22,5 @@
 ### 1.6 KOReader / LuaJIT 语法防呆
 `Device:has*()` / `can*()` 必须冒号带括号调用（不带括号恒真）；禁以 `_` 命名忽略参数遮蔽 `_()`；禁超 60 Upvalue 巨型闭包；禁调有单位 Bug 的 `UIManager:debounce`；`_meta.lua` 禁含 `name`。
 
-### 1.7 按需入册反膨胀纪律
+## 入册与反膨胀纪律
 单文件自明逻辑与模块接口留在源码注释与 `busted` 单测；仅当「改 A 会静默破坏 B」的跨模块隐藏假设才挂 `-- INVARIANT(§X.Y)` 入册（总纲近 `6 KB` 再拆 `docs/invariants/*.md`）。

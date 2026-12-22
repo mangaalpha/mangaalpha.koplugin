@@ -577,9 +577,10 @@ describe("ui/settings_view.lua", function()
         }
 
         local joined = table.concat(view.rendered_texts, "\n")
+        local meta = dofile("_meta.lua")
         assert.is_truthy(joined:find("https://manga.example.com:8443", 1, true))
         assert.is_truthy(joined:find("reader_admin（管理员）", 1, true))
-        assert.is_truthy(joined:find("MangaAlpha KOReader 插件 v0.1.0", 1, true))
+        assert.is_truthy(joined:find("MangaAlpha KOReader 插件 v" .. tostring(meta.version), 1, true))
         assert.is_nil(joined:find(secret_key, 1, true), "plaintext api_key must never appear in UI")
         assert.is_nil(joined:find("fk115_", 1, true), "api_key prefix must never appear in UI")
 

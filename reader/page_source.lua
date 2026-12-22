@@ -12,6 +12,8 @@ Decouples reader/stream_reader.lua from HTTP transport so future offline
 comic archives can swap in an OfflinePageSource with zero reader changes.
 --]]--
 
+-- INVARIANT(§1.3, §1.5)
+
 local PageSource = {}
 
 -- ============================================================================

@@ -1,0 +1,23 @@
+# `ui/` Sub-Agent Rules（电纸书高对比度黑白壳层）
+
+修改 `ui/` 下任何 Lua 模块前，必须先读本指南与 [docs/INVARIANTS.md](../docs/INVARIANTS.md)（单生产文件硬上限 **`<= 1,800` 行**）。
+
+## 模块职责边界
+
+| 模块 | 职责与边界 |
+| :--- | :--- |
+| `eink_shell.lua` | `EinkShell` 主类与 `StatusBarWidget`（左整分钟时钟 + 右 Wi-Fi/电量 + 前台 Wi-Fi 保活）、筛选持久化、6-Tab 内嵌 `SettingsView` 布局与退出清理 |
+| `shell_fallbacks.lua` | 通用工具函数与离线无头兜底组件（`FallbackTheme` / `Widgets` / `Coalescer` / `StaticGrid` / `PagerBar` / `ModalSheet`） |
+| `shell_catalog_io.lua` | 在途请求取消与封面 `Blitbuffer` 显式释放、列表归一化/分页、离线重连、5-Tab/书库数据拉取、冷封面磁盘缓存与子视图跳转混入 |
+| `detail_view.lua` / `detail_helpers.lua` | 作品详情控制器、多版本与分卷加载（含 `req_page_size` 竞态自愈与双排 6 封面）；纯工具与无头/KOReader 组件拼装 |
+| `settings_view.lua` / `settings_blocks.lua` | 6-Tab 内嵌设置主控制器（含顶行常驻 `[搜索漫画]`/`[退出 MangaAlpha]`、零滚动分页、`mangaalpha.txt` 导入、NickelMenu 装卸）；脱敏与三子栏块构造 |
+| `modal_sheet.lua` / `bottom_sheet.lua` | `paginateBlocks`、`MonoDialog` 双线框弹窗与 4 大工厂；`MonoBottomSheet` 定高零滚动底置抽屉与物理键翻页 |
+| `theme.lua` / `mono_controls.lua` | 双环境宿主加载器、1-bit `0dp` 配色/边框常量、离线几何焦点基类与物理英寸度量；`MonoButton`/`Chip`/`ToggleRow`/`Stepper`/`Header`/`Divider` 六大控件 |
+| `widgets.lua` / `setup_login_view.lua` | 静态翻页封面网格（`prefer_min_rows = 2`）、分页栏与 `200/450ms` 封面合批刷屏；首次配对页（`mangaalpha.txt` 导入 / 手输 Key / 账密换签） |
+
+## 四条硬红线
+
+1. **状态栏与定时器退订（`§1.6`）**：顶部紧凑系统状态栏时钟按整分钟边界调度（非 1s 轮询），桌面 SDL 假 `0%` 电量不显示；`onSuspend` 与关闭壳层必退订时钟与 Wi-Fi 保活定时器，严禁后台唤醒或悬空回调。
+2. **底置抽屉防墨水屏叠影（`§1.1` / `§1.6`）**：`MonoBottomSheet` 切 Tab / 改内容时 `setBlocks`/`setPinnedBlocks` 必触发 `_requestRepaint()`；多页抽屉启用 `fixed_height = true`，关闭或高度收缩时必调 `UIManager:setDirty("all", "ui")` 清全屏残影。
+3. **`FocusManager` 零空行焦点矩阵与 FFI 判空**：所有含 `layout` 的视图严禁出现空焦点行或越界索引；凡检查可能为 LuaJIT FFI `cdata`（如 `Color8`）的值，一律用 `type(val) ~= "nil"` 替代 `val ~= nil`。
+4. **纯黑白 1:1 壳层与封面显式释放（`§1.1` / `§1.4`）**：主壳按需显隐筛选子栏并持久化 4 项书架偏好，封面缓冲在切页/清网格/关视图时必显式 `:free()`，磁盘缓存严禁写入 `/tmp`。
