@@ -22,7 +22,7 @@ KOREADER_ARM64_SHA256="${KOREADER_ARM64_SHA256:-68b399a99a88bf3f036f5e8b67d04321
 KOREADER_ANDROID_APK="koreader-android-arm64-${KOREADER_VERSION}.apk"
 KOREADER_ANDROID_APK_URL="${KOREADER_ANDROID_APK_URL:-https://github.com/koreader/koreader/releases/download/${KOREADER_VERSION}/${KOREADER_ANDROID_APK}}"
 KOREADER_ANDROID_APK_SHA256="${KOREADER_ANDROID_APK_SHA256:-89cecbe06eacd2ff7d91e37152d6beeb52809f2ca38060b6515ed8b00d152412}"
-REDROID_IMAGE="${REDROID_IMAGE:-redroid/redroid:14.0.0_64only}"
+REDROID_IMAGE="${REDROID_IMAGE:-redroid/redroid:14.0.0_64only-latest}"
 
 OUT_DIR="$REPO_ROOT/build/heavy-verify"
 FUZZ_SECONDS=120
@@ -324,7 +324,11 @@ ensure_koreader_arm64_root() {
         tar -xJf "$tarball" -C "$unpack_dir"
     fi
 
-    if [[ -d "$unpack_dir/koreader" ]]; then
+    local found_luajit=""
+    found_luajit="$(find "$unpack_dir" -maxdepth 4 -type f -name luajit -executable 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$found_luajit" ]]; then
+        KOREADER_ROOT="$(dirname "$found_luajit")"
+    elif [[ -d "$unpack_dir/koreader" ]]; then
         KOREADER_ROOT="$unpack_dir/koreader"
     else
         KOREADER_ROOT="$unpack_dir"
@@ -410,8 +414,14 @@ run_stage_arm64_android14_apk() {
     }
     trap cleanup_android_stage EXIT RETURN
 
+    local api_key="fk115_synth_01"
+    local plugin_zip="$stage_out/mangaalpha.koplugin.zip"
+    if [[ "$HARNESS_SELFTEST" -ne 1 ]]; then
+        bash "$REPO_ROOT/scripts/package-zip.sh" "$plugin_zip"
+    fi
+
     echo "Starting synthetic MangaAlpha server on 127.0.0.1:${server_port}..."
-    python3 "$server_script" --host 127.0.0.1 --port "$server_port" \
+    python3 "$server_script" --host 127.0.0.1 --port "$server_port" --api-key "$api_key" --quiet \
         >"$OUT_DIR/logs/synthetic-ma-server.log" 2>&1 &
     server_pid=$!
 
@@ -445,13 +455,13 @@ PY
         -p "127.0.0.1:${adb_port}:5555" \
         "$REDROID_IMAGE" \
         androidboot.redroid_gpu_mode=guest \
-        androidboot.redroid_width=1080 \
-        androidboot.redroid_height=1920 \
-        androidboot.redroid_dpi=320 >/dev/null
+        androidboot.redroid_width=1404 \
+        androidboot.redroid_height=1872 \
+        androidboot.redroid_dpi=300 >/dev/null
 
     echo "Waiting for redroid Android 14 boot completion on $serial..."
     local booted=0
-    for attempt in $(seq 1 60); do
+    for attempt in $(seq 1 90); do
         adb connect "$serial" >/dev/null 2>&1 || true
         local prop
         prop="$(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
@@ -462,40 +472,32 @@ PY
         sleep 2
     done
     if [[ "$booted" -ne 1 ]]; then
-        echo "ERROR: redroid container failed to finish Android boot within 120s" >&2
+        echo "ERROR: redroid container failed to finish Android boot within 180s" >&2
         docker logs --tail 50 "$container_name" >&2 || true
         return 1
     fi
 
-    adb -s "$serial" reverse "tcp:${server_port}" "tcp:${server_port}"
+    local abi
+    abi="$(adb -s "$serial" shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r\n' || true)"
+    echo "Redroid booted cleanly: abi=${abi} serial=${serial}"
 
     local -a driver_args=(
         "--serial" "$serial"
         "--apk" "$apk_path"
-        "--server-url" "http://127.0.0.1:${server_port}"
-        "--screenshots-dir" "$screenshots_dir"
+        "--server-port" "$server_port"
+        "--api-key" "$api_key"
+        "--out-dir" "$screenshots_dir"
+        "--slot-name" "redroid-arm64-api34"
+        "--is-synthetic"
     )
-    local driver_help
-    driver_help="$(python3 "$driver_script" --help 2>&1 || true)"
-    if grep -q -- "--out-dir" <<<"$driver_help"; then
-        driver_args+=("--out-dir" "$stage_out")
-    fi
     if [[ "$HARNESS_SELFTEST" -eq 1 ]]; then
         driver_args+=("--harness-selftest")
-        local canary_dir="$REPO_ROOT/scripts/e2e/selftest_canary.koplugin"
-        if [[ -d "$canary_dir" ]] && grep -q -- "--canary-plugin" <<<"$driver_help"; then
-            driver_args+=("--canary-plugin" "$canary_dir")
-        fi
+    else
+        driver_args+=("--plugin-zip" "$plugin_zip")
     fi
 
     echo "Running Android 14 KOReader E2E driver..."
-    ANDROID_SERIAL="$serial" \
-    KOREADER_APK_PATH="$apk_path" \
-    SYNTHETIC_SERVER_URL="http://127.0.0.1:${server_port}" \
-    SCREENSHOTS_DIR="$screenshots_dir" \
-    HARNESS_SELFTEST="$HARNESS_SELFTEST" \
-    CANARY_PLUGIN_DIR="$REPO_ROOT/scripts/e2e/selftest_canary.koplugin" \
-        python3 "$driver_script" "${driver_args[@]}"
+    python3 "$driver_script" "${driver_args[@]}"
 }
 
 # ---- Execution planning ----

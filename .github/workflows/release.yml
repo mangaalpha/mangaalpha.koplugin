@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-package:
+    name: Verify CI Attempt-1 & Build Release Assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify strict SemVer tag, _meta.lua version & release notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "ERROR: Tag '$TAG_NAME' does not match strict SemVer ^vX.Y.Z$" >&2
+            exit 1
+          fi
+          EXPECTED_VER="${TAG_NAME#v}"
+          META_VER="$(python3 - <<'PY'
+          import pathlib, re
+          raw = pathlib.Path("_meta.lua").read_text(encoding="utf-8")
+          raw = re.sub(r"--\[\[.*?\]\]", "", raw, flags=re.DOTALL)
+          raw = re.sub(r"--[^\n]*", "", raw)
+          m = re.search(r"""(?<![A-Za-z0-9_])version\s*=\s*["']([^"']+)["']""", raw)
+          print(m.group(1).strip() if m else "")
+          PY
+          )"
+          if [[ "$META_VER" != "$EXPECTED_VER" ]]; then
+            echo "ERROR: _meta.lua version ('$META_VER') != tag version ('$EXPECTED_VER')" >&2
+            exit 1
+          fi
+          NOTES_FILE="docs/release-notes/${TAG_NAME}.md"
+          if [[ ! -s "$NOTES_FILE" ]]; then
+            echo "ERROR: Missing or empty release notes file: $NOTES_FILE" >&2
+            exit 1
+          fi
+          echo "Verified tag=$TAG_NAME version=$META_VER notes=$NOTES_FILE"
+
+      - name: Verify commit passed CI on Attempt-1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          CI_JSON="$(gh api "repos/${REPO_SLUG}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}")"
+          CI_JSON="$CI_JSON" python3 - "$COMMIT_SHA" <<'PY'
+          import json, os, sys
+          sha = sys.argv[1].strip().lower()
+          data = json.loads(os.environ["CI_JSON"])
+          runs = data.get("workflow_runs") or []
+          ok_runs = [
+              r for r in runs
+              if isinstance(r, dict)
+              and str(r.get("head_sha", "")).lower() == sha
+              and r.get("status") == "completed"
+              and r.get("conclusion") == "success"
+              and r.get("run_attempt") == 1
+          ]
+          if not ok_runs:
+              print(f"ERROR: No completed+success Attempt-1 ci.yml run found for {sha}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified CI Attempt-1 green: run_id={ok_runs[0].get('id')} sha={sha}")
+          PY
+
+      - name: Install LuaJIT, luacheck, and busted
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends luajit luarocks liblua5.1-0-dev build-essential
+          sudo luarocks --lua-version=5.1 install luacheck 1.2.0
+          sudo luarocks --lua-version=5.1 install busted 2.3.0
+
+      - name: Run full fast gates and ASan C shim verification
+        run: |
+          set -euo pipefail
+          luacheck .
+          while IFS= read -r -d '' f; do
+            LUA_CHECK_FILE="$f" luajit -e 'assert(loadfile(assert(os.getenv("LUA_CHECK_FILE"))))'
+          done < <(find . -name '*.lua' -not -path './.git/*' -print0)
+          busted --lua=luajit -v
+          python3 scripts/verify-decisions.py
+          python3 scripts/privacy-scan.py --tree-only
+          python3 -m unittest -v scripts/test_gates_and_privacy.py
+          bash scripts/kobo-shim/build-shim.sh --asan
+
+      - name: Package deterministic dual-asset zips and SHA256SUMS
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          bash scripts/package-zip.sh dist/mangaalpha.koplugin.zip
+          python3 scripts/verify-dist-package.py --no-receipt
+          cp -f dist/mangaalpha.koplugin.zip "release-assets/mangaalpha.koplugin.zip"
+          cp -f dist/mangaalpha.koplugin.zip "release-assets/mangaalpha.koplugin-${TAG_NAME}.zip"
+          (
+            cd release-assets
+            sha256sum "mangaalpha.koplugin.zip" "mangaalpha.koplugin-${TAG_NAME}.zip" > SHA256SUMS
+            cat SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: koplugin-release-assets
+          path: |
+            release-assets/mangaalpha.koplugin.zip
+            release-assets/mangaalpha.koplugin-*.zip
+            release-assets/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-draft:
+    name: Create Draft GitHub Release
+    needs: verify-and-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: koplugin-release-assets
+          path: release-assets
+
+      - name: Verify SHA256SUMS and create --draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS
+          )
+          NOTES_FILE="docs/release-notes/${TAG_NAME}.md"
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            echo "ERROR: Release '${TAG_NAME}' already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "${TAG_NAME}" \
+            --draft \
+            --title "MangaAlpha KOReader Plugin ${TAG_NAME}" \
+            --notes-file "${NOTES_FILE}" \
+            "release-assets/mangaalpha.koplugin.zip" \
+            "release-assets/mangaalpha.koplugin-${TAG_NAME}.zip" \
+            "release-assets/SHA256SUMS"

@@ -1,11 +1,14 @@
 # MangaAlpha KOReader Plugin (`mangaalpha.koplugin`)
 
-> **Early Development (WIP)** — 本仓库正处于 `v0.1.0` 早期建设阶段，尚未发布正式安装包，请等待 `v0.1.0` Release 上线后再安装使用。  
-> This repository is under active early development. Please wait for the `v0.1.0` release before installing on e-ink devices.
+官方通用 **KOReader** 插件，直连 [MangaAlpha](https://github.com/xJogger/MangaAlpha)（`v4.8.0+` 开箱即用）在线漫画与电子书服务端，界面与交互 1:1 对齐 MangaAlpha 安卓电纸书专版。
 
-官方通用 **KOReader** 插件，直连 [MangaAlpha](https://github.com/xJogger/MangaAlpha) 在线漫画与电子书服务端，界面与交互 1:1 对齐 MangaAlpha 安卓电纸书专版。
+## 快速安装（3 步上手）
 
-## 核心设计目标
+1. 前往 [Releases](https://github.com/mangaalpha/mangaalpha.koplugin/releases/latest) 下载 `mangaalpha.koplugin.zip`（永久固定直链：`https://github.com/mangaalpha/mangaalpha.koplugin/releases/latest/download/mangaalpha.koplugin.zip`），可搭配 `SHA256SUMS` 校验完整性。
+2. 解压得到 `mangaalpha.koplugin/` 目录，拷入设备的 `koreader/plugins/` 目录（Kobo 为 `.adds/koreader/plugins/`，Kindle 为 `extensions/koreader/plugins/` 或 `koreader/plugins/`，Android 为 `/sdcard/koreader/plugins/`）。
+3. **免打字快速配对（推荐）**：在设备根目录新建 `mangaalpha.txt`，写入两行（第 1 行服务端地址，第 2 行个人 `X-API-Key`；自签内网 HTTPS 可附第 3 行 `insecure_tls=1`），打开 KOReader 顶部菜单「工具 → MangaAlpha」即可自动导入并焚毁明文文件。
+
+## 核心特性
 
 - **全机型通用适配**：基于物理屏幕尺寸、真实内存探测、驱动波形分流与 `FocusManager` 按键焦点矩阵，兼容 6 寸入门机、7~8 寸主流/彩墨屏、10.3 寸 Kindle Scribe / Kobo Elipsa 大屏、PocketBook、Android 墨水屏及无触屏实体按键机。
 - **零打字快速配对**：支持全平台优盘 / MTP 根目录放入两行 `mangaalpha.txt`（服务地址 + 个人 `X-API-Key`，可选第 3 行 `insecure_tls=1`），导入后真原子落盘并自动焚毁明文；亦支持手动输入 API Key 或账号密码一键换签个人密钥。
