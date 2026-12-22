@@ -1290,7 +1290,7 @@ describe("ui/settings_view.lua", function()
         local orig_reserved = detail._computeHeaderReservedHeight
         detail._computeHeaderReservedHeight = function(self_d)
             if self_d.version_bar_mode == "chips" then
-                return 600
+                return 950
             end
             return orig_reserved(self_d)
         end
@@ -1302,5 +1302,262 @@ describe("ui/settings_view.lua", function()
         assert.are.equal(2, #list_calls)
         assert.are.equal(detail.grid_layout.page_size, list_calls[2].size)
         assert.are.equal(math.ceil(6 / detail.grid_layout.page_size), detail.total_pages)
+    end)
+
+    it("supports embedded SettingsView with top actions, lockscreen_manga_cover, and keep_wifi_alive strictly in device_prefs", function()
+        local Theme = require("ui.theme")
+        local initial_cfg = Storage.loadConfig(storage_opts)
+        initial_cfg.global.reading_direction = "rtl"
+        assert(Storage.saveConfig(initial_cfg, storage_opts))
+
+        local search_opened = 0
+        local exit_clicked = 0
+        local lockscreen_events = {}
+        local wifi_events = {}
+        local plugin_restored = 0
+
+        local embedded_view = SettingsView:new{
+            embedded = true,
+            viewport_w = 1072,
+            viewport_h = 1280,
+            device_id = "kobo-aura-one",
+            storage_opts = storage_opts,
+            theme = Theme,
+            screen = makeMockScreen(1072, 1448, 300),
+            on_open_search = function() search_opened = search_opened + 1 end,
+            on_exit_app = function() exit_clicked = exit_clicked + 1 end,
+            on_lockscreen_cover_toggled = function(v) lockscreen_events[#lockscreen_events + 1] = v end,
+            on_keep_wifi_alive_toggled = function(v) wifi_events[#wifi_events + 1] = v end,
+        }
+
+        assert.is_true(embedded_view.embedded)
+        assert.is_false(embedded_view.covers_fullscreen)
+        assert.is_nil(embedded_view._header_widget)
+        assert.is_nil(embedded_view._back_button)
+        assert.are.equal(1280, embedded_view:getSize().h)
+        assert.is_not_nil(embedded_view._search_action_button)
+        assert.is_not_nil(embedded_view._exit_app_button)
+        assert.are.equal("搜索漫画", embedded_view._search_action_button.text)
+        assert.are.equal("退出 MangaAlpha", embedded_view._exit_app_button.text)
+        assert.are.equal(Theme.BORDER_THICK, embedded_view._exit_app_button.bordersize)
+
+        -- Paint and dispatch real coordinates via onTap on [搜索漫画], [退出 MangaAlpha], and sub-tabs.
+        local bb = { paintRect = function() end, paintText = function() end, blitFrom = function() end }
+        embedded_view:paintTo(bb, 0, 44)
+        local sb = embedded_view._search_action_button.dimen
+        local eb = embedded_view._exit_app_button.dimen
+        assert.is_true(embedded_view:onTap({ pos = { x = sb.x + 10, y = sb.y + 10 } }))
+        assert.is_true(embedded_view:onTap({ pos = { x = eb.x + 10, y = eb.y + 10 } }))
+        assert.are.equal(1, search_opened)
+        assert.are.equal(1, exit_clicked)
+
+        -- Default values are true; switch to display tab and toggle lockscreen_manga_cover -> false.
+        assert.is_true(embedded_view.device_prefs.lockscreen_manga_cover)
+        assert.is_true(embedded_view.device_prefs.keep_wifi_alive)
+        embedded_view:setPage("display")
+        assert.is_not_nil(embedded_view._lockscreen_cover_toggle)
+        assert.is_true(embedded_view._lockscreen_cover_toggle.checked)
+        assert.is_true((embedded_view:setDevicePref("lockscreen_manga_cover", false)))
+        assert.are.same({ false }, lockscreen_events)
+
+        -- Switch to plugin tab and toggle keep_wifi_alive -> false.
+        embedded_view:setPage("plugin")
+        assert.is_not_nil(embedded_view._keep_wifi_alive_toggle)
+        assert.is_true(embedded_view._keep_wifi_alive_toggle.checked)
+        assert.is_true((embedded_view:setDevicePref("keep_wifi_alive", false)))
+        assert.are.same({ false }, wifi_events)
+
+        -- Verify strict isolation under cfg.devices[device_id].device_prefs; cfg.global untouched!
+        local saved = Storage.loadConfig(storage_opts)
+        assert.is_false(saved.devices["kobo-aura-one"].device_prefs.lockscreen_manga_cover)
+        assert.is_false(saved.devices["kobo-aura-one"].device_prefs.keep_wifi_alive)
+        assert.are.same({ reading_direction = "rtl" }, saved.global)
+        assert.is_nil(saved.global.lockscreen_manga_cover)
+        assert.is_nil(saved.global.keep_wifi_alive)
+
+        -- Fallback to plugin:restoreLockscreenCover() when on_lockscreen_cover_toggled is omitted.
+        local fallback_view = SettingsView:new{
+            embedded = true,
+            viewport_h = 400,
+            device_id = "kobo-aura-one",
+            storage_opts = storage_opts,
+            theme = Theme,
+            plugin = { restoreLockscreenCover = function() plugin_restored = plugin_restored + 1 end },
+            screen = makeMockScreen(1072, 1448, 300),
+        }
+        assert.is_true((fallback_view:setDevicePref("lockscreen_manga_cover", false)))
+        assert.are.equal(1, plugin_restored)
+        assert.is_true(fallback_view:onNextPage())
+        assert.is_true(fallback_view:onPrevPage())
+        assertZeroEmptyFocusRows(fallback_view:getFocusLayout())
+    end)
+
+    it("resolves DetailView async pagination race without 1/1 lock and fits 6 covers on 7.8-inch 300-DPI", function()
+        local Theme = require("ui.theme")
+        local Widgets = require("ui.widgets")
+
+        -- 1. 7.8-inch (1404x1872 @ 300 DPI) with 2-line synopsis must cleanly fit rows=2, cols=3, page_size=6.
+        local aura_screen = makeMockScreen(1404, 1872, 300)
+        local dv_78 = DetailView:new{
+            series_id = "ser-78",
+            series = {
+                id = "ser-78",
+                booksCount = 6,
+                metadata = {
+                    title = "七点八寸排版验证",
+                    summary = "第一行简介文字长度测试验证排版留白。\n第二行简介文字长度测试验证六封面不裁切。",
+                },
+            },
+            storage_opts = storage_opts,
+            theme = Theme,
+            widgets = Widgets,
+            screen = aura_screen,
+        }
+        assert.are.equal(3, dv_78.grid_layout.cols)
+        assert.are.equal(2, dv_78.grid_layout.rows)
+        assert.are.equal(6, dv_78.grid_layout.page_size)
+        assert.is_true(dv_78.grid_layout.total_h <= dv_78.grid_layout.content_h)
+
+        -- 2. Async race A: getSeriesDetail returns BEFORE _fetchBooksPage and shrinks page_size from 6 -> 3.
+        -- Even when booksCount was NOT on series so stale size=6 response arrives with totalPages=1,
+        -- DetailView MUST recalculate total_pages=2, slice page 1 to 3 items, and reach volumes 4..6 on page 2!
+        local pending_detail_cb = nil
+        local pending_books_cbs = {}
+        local book_reqs = {}
+        local race_api = {
+            getSeriesDetail = function(_self, _sid, cb)
+                pending_detail_cb = cb
+                return "detail-1"
+            end,
+            getSeriesVersions = function(_self, _sid, cb)
+                cb(true, {})
+                return "ver-1"
+            end,
+            listSeriesBooks = function(_self, _sid, params, cb)
+                local idx = #book_reqs + 1
+                book_reqs[idx] = { page = params.page, size = params.size }
+                pending_books_cbs[idx] = cb
+                return "books-" .. idx
+            end,
+        }
+
+        local dv_race = DetailView:new{
+            series_id = "ser-race",
+            api_client = race_api,
+            storage_opts = storage_opts,
+            theme = Theme,
+            widgets = Widgets,
+            screen = aura_screen,
+            auto_load = false,
+        }
+        local orig_hdr_h = dv_race._computeHeaderReservedHeight
+        dv_race._computeHeaderReservedHeight = function(self_d)
+            if self_d.series and self_d.series.metadata and self_d.series.metadata.summary ~= "" then
+                return 800 -- forces page_size shrink from 6 -> 3
+            end
+            return orig_hdr_h(self_d)
+        end
+
+        dv_race:load()
+        assert.are.equal(6, book_reqs[1].size)
+        assert.is_true(dv_race._books_req_in_flight)
+
+        -- Step A: getSeriesDetail returns first WITHOUT booksCount, shrinking page_size from 6 -> 3!
+        pending_detail_cb(true, {
+            id = "ser-race",
+            metadata = { title = "竞态漫画", summary = "很长的简介把首屏缩成单排" },
+        })
+        assert.are.equal(3, dv_race.grid_layout.page_size)
+
+        -- Step B: stale in-flight size=6 response arrives with all 6 books and server-computed totalPages=1!
+        local six_books = {}
+        for i = 1, 6 do
+            six_books[i] = { id = "v-" .. i, metadata = { title = "第" .. i .. "卷" }, media = { pagesCount = 20 } }
+        end
+        pending_books_cbs[1](true, {
+            content = six_books,
+            totalElements = 6,
+            totalPages = 1,
+        })
+
+        -- Must NOT be locked at 1/1! Must slice page 1 to 3 items and show total_pages = 2!
+        assert.are.equal(2, dv_race.total_pages)
+        assert.are.equal(3, #dv_race.books)
+        assert.are.equal("v-1", dv_race.books[1].id)
+        assert.are.equal("v-3", dv_race.books[3].id)
+
+        -- Turning to page 2 fetches volumes 4..6 with size=3!
+        dv_race:onNextPage()
+        assert.are.equal(2, dv_race.page)
+        assert.are.equal(1, book_reqs[#book_reqs].page)
+        assert.are.equal(3, book_reqs[#book_reqs].size)
+        pending_books_cbs[#pending_books_cbs](true, {
+            content = { six_books[4], six_books[5], six_books[6] },
+            totalElements = 6,
+            totalPages = 2,
+        })
+        assert.are.equal(3, #dv_race.books)
+        assert.are.equal("v-4", dv_race.books[1].id)
+        assert.are.equal("v-6", dv_race.books[3].id)
+
+        -- 3. Async race B: when getSeriesDetail DOES know booksCount=6 while size=6 request is still in-flight,
+        -- _maybeRefetchForPageSizeChange immediately cancels old size=6 task and re-issues size=3!
+        local cancelled_tasks = {}
+        local race_reqs_b = {}
+        local race_cbs_b = {}
+        local detail_cb_b = nil
+        local dv_race_b = DetailView:new{
+            series_id = "ser-race-b",
+            pool = {
+                cancel = function(_self, tid) cancelled_tasks[tid] = true end,
+            },
+            api_client = {
+                getSeriesDetail = function(_self, _sid, cb)
+                    detail_cb_b = cb
+                    return "detail-b"
+                end,
+                getSeriesVersions = function(_self, _sid, cb)
+                    cb(true, {})
+                    return "ver-b"
+                end,
+                listSeriesBooks = function(_self, _sid, params, cb)
+                    local idx = #race_reqs_b + 1
+                    race_reqs_b[idx] = { page = params.page, size = params.size }
+                    race_cbs_b[idx] = cb
+                    return "books-b-" .. idx
+                end,
+            },
+            storage_opts = storage_opts,
+            theme = Theme,
+            widgets = Widgets,
+            screen = aura_screen,
+            auto_load = false,
+        }
+        dv_race_b._computeHeaderReservedHeight = function(self_d)
+            if self_d.series and self_d.series.booksCount == 6 then
+                return 800
+            end
+            return orig_hdr_h(self_d)
+        end
+        dv_race_b:load()
+        assert.are.equal(1, #race_reqs_b)
+        assert.are.equal(6, race_reqs_b[1].size)
+
+        detail_cb_b(true, { id = "ser-race-b", booksCount = 6, metadata = { title = "竞态B" } })
+        assert.is_true(cancelled_tasks["books-b-1"])
+        assert.are.equal(2, #race_reqs_b)
+        assert.are.equal(3, race_reqs_b[2].size)
+        assert.are.equal(2, dv_race_b.total_pages)
+
+        -- Stale callback from cancelled books-b-1 is ignored; fresh books-b-2 populates page 1 cleanly.
+        race_cbs_b[1](true, { content = six_books, totalElements = 6, totalPages = 1 })
+        assert.are.equal(0, #dv_race_b.books)
+        race_cbs_b[2](true, {
+            content = { six_books[1], six_books[2], six_books[3] },
+            totalElements = 6,
+            totalPages = 2,
+        })
+        assert.are.equal(3, #dv_race_b.books)
+        assert.are.equal(2, dv_race_b.total_pages)
     end)
 end)

@@ -67,11 +67,11 @@ StreamReader.DEFAULT_SETTINGS = {
     cover_first = true,
     tap_zone_scheme = "default_lr",
     tap_zone_invert = "none",
-    show_page_number = true,
+    show_page_number = false,
     always_show_chapter_transition = false,
     show_tap_zone_guide = false,
     invert_hw_keys = false,
-    full_refresh_policy = "smart",
+    full_refresh_policy = "every_1",
     swipe_animation = "off",
     levels_enabled = false,
     levels_black_point = 0,
@@ -79,6 +79,8 @@ StreamReader.DEFAULT_SETTINGS = {
     levels_gamma = 50,
     invert_colors = false,
     grayscale_mode = false,
+    lockscreen_manga_cover = true,
+    keep_wifi_alive = true,
 }
 
 -- ============================================================================
@@ -346,6 +348,133 @@ function H.detectMimeFromBytes(bytes, fallback_mime)
         return fallback_mime, ".jpg"
     end
     return "image/jpeg", ".jpg"
+end
+
+function H.isLoopbackUrl(url)
+    if type(url) ~= "string" or url == "" then
+        return false
+    end
+    local host = url:match("^[A-Za-z][A-Za-z0-9+.-]*://([^/%?#]+)")
+    if not host then
+        return false
+    end
+    host = host:gsub("^[^@]*@", "")
+    local v6 = host:match("^%[([^%]]+)%]")
+    if v6 then
+        host = v6
+    else
+        host = host:gsub(":%d+$", "")
+    end
+    host = string.lower(host)
+    return host == "localhost" or host == "127.0.0.1" or host == "::1" or host:match("^127%.") ~= nil
+end
+
+function H.isUnsupportedFormatError(err)
+    if type(err) ~= "string" or err == "" then
+        return false
+    end
+    local low = string.lower(err)
+    return low:find("unsupported", 1, true) ~= nil
+        or low:find("unknown", 1, true) ~= nil
+        or low:find("format", 1, true) ~= nil
+end
+
+function H.isNetworkError(err, meta)
+    local m = type(meta) == "table" and meta or {}
+    if m.archive_locked == true or m.validation_error == true or m.cancelled == true then
+        return false
+    end
+    local status = tonumber(m.status)
+    if status ~= nil and status >= 400 and status < 600 then
+        -- HTTP application/server error (4xx/5xx): check explicit gateway/timeout/offline cues only.
+        if status ~= 408 and status ~= 502 and status ~= 503 and status ~= 504 then
+            return false
+        end
+    end
+    if type(err) == "string" and err ~= "" then
+        local low = string.lower(err)
+        if low:find("timeout", 1, true)
+            or low:find("timed out", 1, true)
+            or low:find("closed", 1, true)
+            or low:find("refused", 1, true)
+            or low:find("unreachable", 1, true)
+            or low:find("network", 1, true)
+            or low:find("disconnect", 1, true)
+            or low:find("offline", 1, true)
+            or low:find("reset", 1, true)
+            or low:find("no route", 1, true)
+            or low:find("host", 1, true)
+            or low:find("dns", 1, true)
+            or low:find("socket", 1, true)
+            or low:find("connect", 1, true)
+            or low:find("wantread", 1, true)
+            or low:find("wantwrite", 1, true)
+            or low:find("broken pipe", 1, true)
+            or low:find("eof", 1, true) then
+            return true
+        end
+    end
+    return status == nil or status == 0
+end
+
+-- INVARIANT(§1.5): Redact API keys, Authorization headers, query tokens, and private LAN hosts before UI paint.
+function H.sanitizeErrorText(raw_err, diag)
+    local text = tostring(raw_err or "")
+    if text == "" then
+        return _("页面加载失败")
+    end
+    if type(diag) == "table" and type(diag.redact) == "function" then
+        local ok, redacted = pcall(diag.redact, diag, text)
+        if ok and type(redacted) == "string" then
+            text = redacted
+        end
+    else
+        local DiagLogger = Theme.safeRequire("diag_logger")
+        if type(DiagLogger) == "table" and type(DiagLogger.default) == "function" then
+            local ok_d, dl = pcall(DiagLogger.default)
+            if ok_d and type(dl) == "table" and type(dl.redact) == "function" then
+                local ok_r, redacted = pcall(dl.redact, dl, text)
+                if ok_r and type(redacted) == "string" then
+                    text = redacted
+                end
+            end
+        end
+    end
+
+    -- Belt-and-suspenders case-insensitive redaction even when diag_logger is absent.
+    text = text:gsub("([Xx]%-[Aa][Pp][Ii]%-[Kk][Ee][Yy]%s*[:=]%s*)([^%s,;\"']+)", "%1[REDACTED]")
+    text = text:gsub(
+        "([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]%s*[:=]%s*[Bb][Ee][Aa][Rr][Ee][Rr]%s+)([^%s,;\"']+)",
+        "%1[REDACTED]"
+    )
+    text = text:gsub("([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]%s*[:=]%s*)([^%s,;\"']+)", "%1[REDACTED]")
+    text = text:gsub("([?&][Tt][Oo][Kk][Ee][Nn]=)([^&%s]+)", "%1[REDACTED]")
+    text = text:gsub("([?&][Aa][Pp][Ii]_?[Kk][Ee][Yy]=)([^&%s]+)", "%1[REDACTED]")
+    text = text:gsub("([?&][Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]=)([^&%s]+)", "%1[REDACTED]")
+    text = text:gsub("fk115_[A-Za-z0-9_%-]+", "[REDACTED]")
+    text = text:gsub("https?://[^/%s]+", "[REDACTED_HOST]")
+    text = text:gsub("%d+%.%d+%.%d+%.%d+:?%d*", function(ip)
+        local a, b = ip:match("^(%d+)%.(%d+)%.")
+        a, b = tonumber(a), tonumber(b)
+        if a == 10 or (a == 192 and b == 168) or (a == 172 and b and b >= 16 and b <= 31)
+            or (a == 100 and b and b >= 64 and b <= 127) or (a == 169 and b == 254) then
+            return "[REDACTED_HOST]"
+        end
+        return ip
+    end)
+    text = text:gsub("[A-Za-z0-9%-%.]+%.[Ll][Oo][Cc][Aa][Ll]:?%d*", "[REDACTED_HOST]")
+    text = text:gsub("[A-Za-z0-9%-%.]+%.[Ll][Aa][Nn]:?%d*", "[REDACTED_HOST]")
+    text = text:gsub("[A-Za-z0-9%-%.]+%.[Ii][Nn][Tt][Ee][Rr][Nn][Aa][Ll]:?%d*", "[REDACTED_HOST]")
+    text = text:gsub("[A-Za-z0-9%-%.]+%.[Tt][Ss]%.[Nn][Ee][Tt]:?%d*", "[REDACTED_HOST]")
+
+    text = text:gsub("[%r%n]+", " "):match("^%s*(.-)%s*$") or ""
+    if #text > 160 then
+        text = text:sub(1, 157) .. "..."
+    end
+    if text == "" then
+        return _("页面加载失败")
+    end
+    return text
 end
 
 -- ============================================================================
@@ -890,6 +1019,10 @@ local MangaReader = Theme.BaseWidget:extend{
     storage = nil,
     storage_opts = nil,
     api_client = nil,
+    plugin = nil,
+    pool = nil,
+    http_worker = nil,
+    network_mgr = nil,
     chrome = nil,
     diag = nil,
     screen = nil,
@@ -1018,6 +1151,8 @@ function MangaReader:_bindInputEvents()
     self._pg_fwd_keys = H.getKeyGroup(self.device, "PgFwd", { "RPgFwd", "LPgFwd", "PgFwd" })
     self._pg_back_keys = H.getKeyGroup(self.device, "PgBack", { "RPgBack", "LPgBack", "PgBack" })
     self._back_keys = H.getKeyGroup(self.device, "Back", { "Back" })
+    self._focus_nav_keys = { "Left", "Right", "Up", "Down" }
+    self._focus_press_keys = { "Press", "Enter", "Return", "Center", "Select" }
 
     if type(self.key_events) ~= "table" then
         self.key_events = {}
@@ -1025,6 +1160,8 @@ function MangaReader:_bindInputEvents()
     self.key_events.ReaderPgFwd = { { self._pg_fwd_keys }, event = "ReaderPgFwd" }
     self.key_events.ReaderPgBack = { { self._pg_back_keys }, event = "ReaderPgBack" }
     self.key_events.Close = { { self._back_keys }, event = "Close" }
+    self.key_events.ErrorPanelFocusNav = { { self._focus_nav_keys }, event = "ErrorPanelFocusNav" }
+    self.key_events.ErrorPanelPress = { { self._focus_press_keys }, event = "ErrorPanelPress" }
 
     local KoGestureRange = Theme.safeRequire("ui/gesturerange")
     if type(KoGestureRange) == "table" and type(KoGestureRange.new) == "function" then
@@ -1068,6 +1205,15 @@ function MangaReader:init()
     self._last_reported_book_id = nil
     self._last_paint_layout = nil
     self._in_flight_tasks = {}
+    self._slot_load_state = "loading"
+    self._slot_error_msg = nil
+    self._slot_reconnect_attempted = {}
+    self._error_panel_buttons = nil
+    self._error_panel_dimen = nil
+    self._error_panel_focus_idx = 1
+    self._transcode_fallback_pages = {}
+    self._wifi_keepalive = nil
+    self._wifi_keepalive_active = false
 
     self.raw_cache = {}
     self._raw_cache_bytes = 0
@@ -1096,6 +1242,8 @@ function MangaReader:init()
 
     self:_bindInputEvents()
     self:_initChrome()
+    self:_startWifiKeepalive()
+    self:_syncScreensaverCover()
 end
 
 function MangaReader:getScreenMetrics()
@@ -1196,7 +1344,7 @@ function MangaReader:_makeStashKey(book_id, slot_key, gen)
     return tostring(book_id) .. ":" .. tostring(slot_key) .. ":" .. tostring(gen)
 end
 
-function MangaReader:_putRawCache(book_id, page_num, bytes, meta)
+function MangaReader:_putRawCache(book_id, page_num, bytes, meta, bypass_low_bw)
     if type(bytes) ~= "string" then
         return
     end
@@ -1207,6 +1355,14 @@ function MangaReader:_putRawCache(book_id, page_num, bytes, meta)
         self._raw_cache_bytes = math.max(0, self._raw_cache_bytes - existing.size)
     end
     local size = #bytes
+    local used_bypass = bypass_low_bw
+    if used_bypass == nil then
+        if type(meta) == "table" and meta.bypass_low_bw ~= nil then
+            used_bypass = (meta.bypass_low_bw == true)
+        else
+            used_bypass = true
+        end
+    end
     self.raw_cache[key] = {
         key = key,
         book_id = tostring(book_id),
@@ -1214,12 +1370,24 @@ function MangaReader:_putRawCache(book_id, page_num, bytes, meta)
         bytes = bytes,
         size = size,
         meta = meta or {},
+        bypass_low_bw = used_bypass == true,
         last_used = self._cache_tick,
     }
     self._raw_cache_bytes = self._raw_cache_bytes + size
     local cur_slot = self:getCurrentSlot()
     local cur_page = cur_slot and cur_slot.progress_page or (tonumber(page_num) or 1)
     self:_evictRawCache(cur_page)
+end
+
+function MangaReader:_deleteRawCacheEntry(book_id, page_num)
+    local key = self:_makeRawKey(book_id, page_num)
+    local existing = self.raw_cache[key]
+    if existing then
+        self._raw_cache_bytes = math.max(0, self._raw_cache_bytes - (existing.size or 0))
+        self.raw_cache[key] = nil
+        return true
+    end
+    return false
 end
 
 function MangaReader:_getRawCache(book_id, page_num)
@@ -1406,6 +1574,230 @@ function MangaReader:isCurrentSlotReady()
 end
 
 -- ============================================================================
+-- Wi-Fi Keepalive, Network Reconnect, Error Sanitization & Screensaver Cover
+-- ============================================================================
+
+function MangaReader:_getHttpWorker()
+    if self.http_worker ~= nil then
+        return self.http_worker
+    end
+    return Theme.safeRequire("http_worker")
+end
+
+function MangaReader:_getNetworkMgr()
+    if self.network_mgr ~= nil then
+        return self.network_mgr
+    end
+    return Theme.safeRequire("ui/network/manager")
+end
+
+function MangaReader:_isServerLoopback()
+    if self.page_source and type(self.page_source.isLocal) == "function" then
+        local ok_loc, is_loc = pcall(self.page_source.isLocal, self.page_source)
+        if ok_loc and is_loc == true then
+            return true
+        end
+    end
+    local url = (type(self.api_client) == "table" and self.api_client.server_url)
+        or (type(self.page_source) == "table" and type(self.page_source.api_client) == "table"
+            and self.page_source.api_client.server_url)
+        or nil
+    return H.isLoopbackUrl(url)
+end
+
+function MangaReader:_isNetworkDisconnected()
+    if self:_isServerLoopback() then
+        return false
+    end
+    local net_mgr = self:_getNetworkMgr()
+    if type(net_mgr) == "table" and type(net_mgr.isConnected) == "function" then
+        local ok, connected = pcall(function()
+            return net_mgr:isConnected()
+        end)
+        if ok and connected == false then
+            return true
+        end
+    end
+    return false
+end
+
+-- INVARIANT(§1.3): Always wake LAN Wi-Fi via HttpWorker.runWhenConnected (NEVER runWhenOnline).
+function MangaReader:_runWhenConnected(callback)
+    if type(callback) ~= "function" then
+        return nil
+    end
+    local hw = self:_getHttpWorker()
+    local opts = self.network_mgr and { _network_mgr = self.network_mgr } or nil
+    if type(hw) == "table" and type(hw.runWhenConnected) == "function" then
+        return hw.runWhenConnected(callback, opts)
+    end
+    local net_mgr = self:_getNetworkMgr()
+    if type(net_mgr) == "table" and type(net_mgr.runWhenConnected) == "function" then
+        return net_mgr:runWhenConnected(callback)
+    end
+    return callback()
+end
+
+function MangaReader:_ensureWifiKeepaliveController()
+    if self._wifi_keepalive ~= nil then
+        return self._wifi_keepalive
+    end
+    local hw = self:_getHttpWorker()
+    if type(hw) ~= "table" or type(hw.createWifiKeepaliveController) ~= "function" then
+        return nil
+    end
+    local eff = self:getEffectiveSettings()
+    local server_url = (type(self.api_client) == "table" and self.api_client.server_url) or nil
+    local ok, ctrl = pcall(hw.createWifiKeepaliveController, {
+        ui_manager = self.ui_manager,
+        network_mgr = self.network_mgr,
+        device = self.device,
+        api_client = self.api_client,
+        server_url = server_url,
+        enabled = (eff.keep_wifi_alive ~= false),
+    })
+    if ok and type(ctrl) == "table" then
+        self._wifi_keepalive = ctrl
+    end
+    return self._wifi_keepalive
+end
+
+function MangaReader:_startWifiKeepalive()
+    if self._closed then
+        return false
+    end
+    local eff = self:getEffectiveSettings()
+    if eff.keep_wifi_alive == false then
+        self:_stopWifiKeepalive(false)
+        return false
+    end
+    local ctrl = self:_ensureWifiKeepaliveController()
+    if not ctrl then
+        return false
+    end
+    if self._wifi_keepalive_active then
+        return true
+    end
+    if type(ctrl.start) == "function" then
+        pcall(ctrl.start, ctrl)
+        self._wifi_keepalive_active = true
+        return true
+    elseif type(ctrl.onResume) == "function" then
+        pcall(ctrl.onResume, ctrl)
+        self._wifi_keepalive_active = true
+        return true
+    end
+    return false
+end
+
+function MangaReader:_resumeWifiKeepalive()
+    if self._closed then
+        return false
+    end
+    local eff = self:getEffectiveSettings()
+    if eff.keep_wifi_alive == false then
+        self:_stopWifiKeepalive(false)
+        return false
+    end
+    local ctrl = self:_ensureWifiKeepaliveController()
+    if not ctrl then
+        return false
+    end
+    if type(ctrl.onResume) == "function" then
+        pcall(ctrl.onResume, ctrl)
+        self._wifi_keepalive_active = true
+        return true
+    elseif type(ctrl.start) == "function" then
+        pcall(ctrl.start, ctrl)
+        self._wifi_keepalive_active = true
+        return true
+    end
+    return false
+end
+
+function MangaReader:_stopWifiKeepalive(is_suspend)
+    self._wifi_keepalive_active = false
+    local ctrl = self._wifi_keepalive
+    if type(ctrl) ~= "table" then
+        return false
+    end
+    if is_suspend and type(ctrl.onSuspend) == "function" then
+        pcall(ctrl.onSuspend, ctrl)
+        return true
+    elseif type(ctrl.stop) == "function" then
+        pcall(ctrl.stop, ctrl)
+        return true
+    elseif type(ctrl.onSuspend) == "function" then
+        pcall(ctrl.onSuspend, ctrl)
+        return true
+    end
+    return false
+end
+
+function MangaReader:_sanitizeErrorMessage(raw_err)
+    return H.sanitizeErrorText(raw_err, self.diag)
+end
+
+function MangaReader:_setSlotError(raw_err)
+    self.last_error = raw_err or "load_failed"
+    self._slot_load_state = "error"
+    self._slot_error_msg = self:_sanitizeErrorMessage(self.last_error)
+    self._error_panel_focus_idx = 1
+    self:_setDirty("ui")
+end
+
+function MangaReader:_syncScreensaverCover(opts)
+    local eff = self:getEffectiveSettings()
+    if eff.lockscreen_manga_cover == false then
+        return false
+    end
+    local cur_book_id = self:getBookId()
+    local cur_series_id = self:getSeriesId()
+    local raw_bytes = type(opts) == "table" and opts.bytes or nil
+    if cur_book_id == "" and not (type(raw_bytes) == "string" and #raw_bytes > 0) then
+        return false
+    end
+    local storage = self.storage or Storage
+    local pool = self.pool or (type(self.api_client) == "table" and self.api_client.pool) or nil
+
+    if type(raw_bytes) == "string" and #raw_bytes > 0 then
+        local has_active = false
+        if storage and type(storage.findActiveScreensaverCover) == "function" then
+            local ok_f, existing = pcall(storage.findActiveScreensaverCover, self.storage_opts)
+            has_active = ok_f and (type(existing) == "string" and existing ~= "")
+        end
+        if has_active then
+            return false
+        end
+        if self.plugin and type(self.plugin.updateActiveScreensaverCover) == "function" then
+            pcall(self.plugin.updateActiveScreensaverCover, self.plugin, {
+                book_id = cur_book_id,
+                series_id = cur_series_id,
+                api_client = self.api_client,
+                pool = pool,
+                bytes = raw_bytes,
+            })
+            return true
+        elseif storage and type(storage.saveScreensaverCover) == "function" then
+            pcall(storage.saveScreensaverCover, raw_bytes, self.storage_opts)
+            return true
+        end
+        return false
+    end
+
+    if self.plugin and type(self.plugin.updateActiveScreensaverCover) == "function" then
+        pcall(self.plugin.updateActiveScreensaverCover, self.plugin, {
+            book_id = cur_book_id,
+            series_id = cur_series_id,
+            api_client = self.api_client,
+            pool = pool,
+        })
+        return true
+    end
+    return false
+end
+
+-- ============================================================================
 -- Manifest Loading, Lazy Wide-Page Probe & Slot Rendering Pipeline
 -- ============================================================================
 
@@ -1438,7 +1830,7 @@ function MangaReader:loadManifest(opts)
         return false
     end
     if not self.page_source or type(self.page_source.getManifest) ~= "function" then
-        self.last_error = "page_source_unavailable"
+        self:_setSlotError("page_source_unavailable")
         return false
     end
 
@@ -1446,6 +1838,25 @@ function MangaReader:loadManifest(opts)
     local book_id = self:getBookId()
     self._load_seq = self._load_seq + 1
     local seq = self._load_seq
+    self._slot_error_msg = nil
+    self._error_panel_buttons = nil
+
+    if not options.after_reconnect and self:_isNetworkDisconnected() then
+        self._slot_load_state = "reconnecting"
+        self:_setDirty("ui")
+        self:_runWhenConnected(function()
+            if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
+                return
+            end
+            self:loadManifest({
+                start_page = options.start_page,
+                after_reconnect = true,
+            })
+        end)
+        return true
+    end
+
+    self._slot_load_state = "loading"
 
     self.page_source:getManifest(book_id, function(ok, data, meta_or_err)
         if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
@@ -1458,8 +1869,26 @@ function MangaReader:loadManifest(opts)
                 self:_handleArchiveLocked(meta, data)
                 return
             end
-            self.last_error = type(data) == "string" and data or (meta.error or "manifest_failed")
-            self:_setDirty("ui")
+            local err_text = type(data) == "string" and data
+                or (type(meta_or_err) == "string" and meta_or_err)
+                or meta.error
+                or "manifest_failed"
+            if not options.after_reconnect and not self:_isServerLoopback() and H.isNetworkError(err_text, meta) then
+                self._slot_load_state = "reconnecting"
+                self._slot_error_msg = nil
+                self:_setDirty("ui")
+                self:_runWhenConnected(function()
+                    if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
+                        return
+                    end
+                    self:loadManifest({
+                        start_page = options.start_page,
+                        after_reconnect = true,
+                    })
+                end)
+                return
+            end
+            self:_setSlotError(err_text)
             return
         end
 
@@ -1494,6 +1923,7 @@ function MangaReader:open(opts)
         self._shown_on_ui = ui
         ui:show(self)
     end
+    self:_startWifiKeepalive()
     self:loadManifest(opts)
     local eff = self:getEffectiveSettings()
     if (eff.show_tap_zone_guide == true or eff.show_tap_guide == true)
@@ -1503,9 +1933,20 @@ function MangaReader:open(opts)
     return self
 end
 
-function MangaReader:_buildRenderProfile(slot, lane)
+function MangaReader:_buildRenderProfile(slot, lane, page_num)
     local eff = self:getEffectiveSettings()
-    local bypass = (slot.kind == "split" or slot.kind == "dual")
+    local book_id = self:getBookId()
+    local pno = page_num
+    if pno == nil and type(slot) == "table" and type(slot.items) == "table" and slot.items[1] then
+        pno = slot.items[1].page
+    end
+    local fb_key = (pno ~= nil) and self:_makeRawKey(book_id, pno) or nil
+    local force_transcode = (fb_key ~= nil
+        and type(self._transcode_fallback_pages) == "table"
+        and self._transcode_fallback_pages[fb_key] == true)
+    -- Decision 4A: Single-page, split, and dual slots ALL default to bypass_low_bw=true (300 PPI),
+    -- automatically falling back to bypass_low_bw=false (server JPEG transcode) on unsupported formats.
+    local bypass = not force_transcode
     local lvl_en = (eff.level_enabled == true) or (eff.levels_enabled == true)
     local lvl_blk = eff.level_black ~= nil and eff.level_black or eff.levels_black_point
     local lvl_wht = eff.level_white ~= nil and eff.level_white or eff.levels_white_point
@@ -1514,6 +1955,7 @@ function MangaReader:_buildRenderProfile(slot, lane)
         lane = lane or "interactive",
         bypass_low_bw = bypass,
         prefer_high_res = bypass,
+        force_transcode = force_transcode,
         render_profile_gen = self:getRenderProfileGen(),
         auto_crop = eff.auto_crop == true,
         level_enabled = lvl_en,
@@ -1582,6 +2024,8 @@ function MangaReader:_buildDecodeOpts(slot, item, meta)
     return {
         max_w = target_w,
         max_h = target_h,
+        fit_max_w = target_w,
+        fit_max_h = target_h,
         target_w = target_w,
         target_h = target_h,
         screen_w = metrics.w,
@@ -1688,25 +2132,37 @@ end
 function MangaReader:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts)
     if not self.image_pipeline or type(self.image_pipeline.decodeAndTransform) ~= "function" then
         self.last_error = "image_pipeline_unavailable"
-        return false
+        return false, self.last_error
     end
 
     local decode_opts = self:_buildDecodeOpts(slot, item, meta)
     local bb, dec_meta, err = self.image_pipeline.decodeAndTransform(bytes, decode_opts)
     if not bb then
         self.last_error = err or "decode_failed"
-        return false
+        return false, self.last_error
     end
 
     -- INVARIANT(§1.1): Free decoded Blitbuffer immediately if reader closed, switched volume, or changed gen.
     if self._closed or book_id ~= self:getBookId() or gen ~= self:getRenderProfileGen() then
         Theme.safeFree(bb)
-        return false
+        return false, "stale_or_closed"
     end
 
     local sk = H.slotItemCacheKey(slot, item)
     local protected = self:_getSlotProtectedKeys(book_id, slot, gen)
     self:_putDecodedStash(book_id, sk, item.page, gen, bb, dec_meta, protected)
+
+    -- Item 5: When page 1 decodes cleanly, pass raw image bytes as screensaver cover fallback if no cover exists yet.
+    if item.page == 1 and type(bytes) == "string" and #bytes > 0 then
+        local fmt_ok = true
+        if type(self.image_pipeline.sniffFormat) == "function" then
+            local ok_sn, fmt = pcall(self.image_pipeline.sniffFormat, bytes)
+            fmt_ok = (not ok_sn) or (fmt ~= "unknown")
+        end
+        if fmt_ok then
+            self:_syncScreensaverCover({ bytes = bytes })
+        end
+    end
 
     -- opdsforcomic 0.1.5 optimization: when split wide page is decoded, pre-stash sibling half from same bytes
     -- if RAM tier allows, avoiding redundant decode work on the immediately adjacent turn.
@@ -1734,13 +2190,18 @@ function MangaReader:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, 
         end
     end
 
-    return true
+    return true, nil
 end
 
 function MangaReader:_onSlotReady(slot, opts)
     if self._closed or not slot then
         return
     end
+    self._slot_load_state = "ready"
+    self._slot_error_msg = nil
+    self._error_panel_buttons = nil
+    self._error_panel_dimen = nil
+
     local eff = self:getEffectiveSettings()
     local gen = self:getRenderProfileGen()
     local book_id = self:getBookId()
@@ -1763,7 +2224,7 @@ function MangaReader:_onSlotReady(slot, opts)
                     self.swipe_governor.evaluateTurn,
                     self.swipe_governor,
                     grid,
-                    eff.refresh_policy or eff.full_refresh_policy
+                    eff.refresh_policy or eff.full_refresh_policy or "every_1"
                 )
                 if ok_e and type(eval) == "table" and eval.need_full_refresh == true then
                     need_full = true
@@ -1773,7 +2234,7 @@ function MangaReader:_onSlotReady(slot, opts)
         refresh_mode = need_full and "full" or "partial"
         if type(self.swipe_governor.performTurnRefresh) == "function" then
             local eff_swipe = (opts and opts.skip_swipe) and "off"
-                or (eff.swipe_mode or eff.swipe_animation or "standard")
+                or (eff.swipe_mode or eff.swipe_animation or "off")
             pcall(self.swipe_governor.performTurnRefresh, self.swipe_governor, {
                 widget = self,
                 need_full_refresh = need_full,
@@ -1819,19 +2280,118 @@ function MangaReader:_schedulePrefetch()
                 local item = s.items[j]
                 if item.page and not seen_pages[item.page] and not self:_getRawCache(book_id, item.page) then
                     seen_pages[item.page] = true
-                    local profile = self:_buildRenderProfile(s, "prefetch")
+                    local profile = self:_buildRenderProfile(s, "prefetch", item.page)
                     self.page_source:fetchSlotBytes(book_id, item, profile, function(ok, bytes, meta)
                         if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
                             return
                         end
                         if ok and type(bytes) == "string" then
-                            self:_putRawCache(book_id, item.page, bytes, meta)
+                            self:_putRawCache(book_id, item.page, bytes, meta, profile.bypass_low_bw)
                         end
                     end)
                 end
             end
         end
     end
+end
+
+function MangaReader:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opts)
+    local profile = self:_buildRenderProfile(slot, "interactive", item.page)
+    local used_bypass = (profile.bypass_low_bw == true)
+
+    self.page_source:fetchSlotBytes(book_id, item, profile, function(ok, bytes, meta, err)
+        if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
+            return
+        end
+        if not ok then
+            local m = type(meta) == "table" and meta or {}
+            if m.archive_locked == true or m.status == 423 then
+                self:_handleArchiveLocked(m, err)
+                return
+            end
+            local err_msg = err or m.error or "fetch_page_failed"
+            local reconnect_key = tostring(book_id) .. ":" .. tostring(slot_idx)
+            if not self:_isServerLoopback()
+                and not self._slot_reconnect_attempted[reconnect_key]
+                and H.isNetworkError(err_msg, m) then
+                self._slot_reconnect_attempted[reconnect_key] = true
+                self._slot_load_state = "reconnecting"
+                self._slot_error_msg = nil
+                self:_setDirty("ui")
+                self:_runWhenConnected(function()
+                    if self._closed or seq ~= self._load_seq or slot_idx ~= self.current_slot_index then
+                        return
+                    end
+                    local retry_opts = {}
+                    if type(opts) == "table" then
+                        for k, v in pairs(opts) do
+                            retry_opts[k] = v
+                        end
+                    end
+                    retry_opts.after_reconnect = true
+                    self:loadCurrentSlot(retry_opts)
+                end)
+                return
+            end
+            self:_setSlotError(err_msg)
+            return
+        end
+
+        self._archive_locked = false
+        self.last_error = nil
+        self:_putRawCache(book_id, item.page, bytes, meta, used_bypass)
+
+        -- Check lazy dimension probe before decoding!
+        if self:_maybeLazyProbeAndReanchor(slot, item, bytes) then
+            self:loadCurrentSlot(opts)
+            return
+        end
+
+        local cur_gen = self:getRenderProfileGen()
+        if cur_gen ~= self._last_render_gen then
+            self:_purgeStaleDecodedGen(cur_gen)
+        end
+        local active_slot = self:getCurrentSlot()
+        if not active_slot or self.current_slot_index ~= slot_idx then
+            return
+        end
+
+        local dec_ok, dec_err = self:_decodeAndStashItem(book_id, active_slot, item, bytes, meta, cur_gen, opts)
+        if not dec_ok then
+            if self:_tryTranscodeFallback(book_id, active_slot, item, used_bypass, dec_err, seq, slot_idx, opts) then
+                return
+            end
+            if not self._closed and book_id == self:getBookId() and self.current_slot_index == slot_idx then
+                self:_setSlotError(dec_err or "decode_failed")
+            end
+            return
+        end
+        if self:_isSlotFullyDecoded(book_id, active_slot, cur_gen) then
+            self:_onSlotReady(active_slot, opts)
+        end
+    end)
+end
+
+-- Decision 4A: When bypass_low_bw=true returns a rare format (e.g. AVIF/HEIC/JXL) unsupported by local
+-- decoders, transparently fall back ONCE to server JPEG transcoding (bypass_low_bw=false).
+function MangaReader:_tryTranscodeFallback(book_id, slot, item, used_bypass, dec_err, seq, slot_idx, opts)
+    if not used_bypass or not H.isUnsupportedFormatError(dec_err) then
+        return false
+    end
+    local fb_key = self:_makeRawKey(book_id, item.page)
+    if self._transcode_fallback_pages[fb_key] == true then
+        return false
+    end
+    if not self.page_source or type(self.page_source.fetchSlotBytes) ~= "function" then
+        return false
+    end
+    self._transcode_fallback_pages[fb_key] = true
+    self:_deleteRawCacheEntry(book_id, item.page)
+    self.last_error = nil
+    self._slot_load_state = "loading"
+    self._slot_error_msg = nil
+    self:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opts)
+    return true
 end
 
 function MangaReader:loadCurrentSlot(opts)
@@ -1855,12 +2415,50 @@ function MangaReader:loadCurrentSlot(opts)
     end
 
     if not self.page_source or type(self.page_source.fetchSlotBytes) ~= "function" then
-        self.last_error = "page_source_unavailable"
+        self:_setSlotError("page_source_unavailable")
         return false
     end
 
     local seq = self._load_seq
     local slot_idx = self.current_slot_index
+    local needs_network = false
+    for i = 1, #slot.items do
+        local item = slot.items[i]
+        local sk = H.slotItemCacheKey(slot, item)
+        if not self:_getDecodedStash(book_id, sk, gen) and not self:_getRawCache(book_id, item.page) then
+            needs_network = true
+            break
+        end
+    end
+
+    local reconnect_key = tostring(book_id) .. ":" .. tostring(slot_idx)
+    if needs_network and not (opts and opts.after_reconnect)
+        and not self._slot_reconnect_attempted[reconnect_key]
+        and self:_isNetworkDisconnected() then
+        self._slot_reconnect_attempted[reconnect_key] = true
+        self._slot_load_state = "reconnecting"
+        self._slot_error_msg = nil
+        self._error_panel_buttons = nil
+        self:_setDirty("ui")
+        self:_runWhenConnected(function()
+            if self._closed or seq ~= self._load_seq or slot_idx ~= self.current_slot_index then
+                return
+            end
+            local retry_opts = {}
+            if type(opts) == "table" then
+                for k, v in pairs(opts) do
+                    retry_opts[k] = v
+                end
+            end
+            retry_opts.after_reconnect = true
+            self:loadCurrentSlot(retry_opts)
+        end)
+        return true
+    end
+
+    self._slot_load_state = "loading"
+    self._slot_error_msg = nil
+    self._error_panel_buttons = nil
 
     for i = 1, #slot.items do
         local item = slot.items[i]
@@ -1871,48 +2469,18 @@ function MangaReader:loadCurrentSlot(opts)
                 if self:_maybeLazyProbeAndReanchor(slot, item, cached.bytes) then
                     return self:loadCurrentSlot(opts)
                 end
-                self:_decodeAndStashItem(book_id, slot, item, cached.bytes, cached.meta, gen, opts)
+                local dec_ok, dec_err = self:_decodeAndStashItem(book_id, slot, item, cached.bytes, cached.meta, gen, opts)
+                if not dec_ok then
+                    local fb_triggered = self:_tryTranscodeFallback(
+                        book_id, slot, item, cached.bypass_low_bw ~= false, dec_err, seq, slot_idx, opts
+                    )
+                    if not fb_triggered then
+                        self:_setSlotError(dec_err or "decode_failed")
+                        return false
+                    end
+                end
             else
-                local profile = self:_buildRenderProfile(slot, "interactive")
-                self.page_source:fetchSlotBytes(book_id, item, profile, function(ok, bytes, meta, err)
-                    if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
-                        return
-                    end
-                    if not ok then
-                        local m = type(meta) == "table" and meta or {}
-                        if m.archive_locked == true or m.status == 423 then
-                            self:_handleArchiveLocked(m, err)
-                            return
-                        end
-                        self.last_error = err or m.error or "fetch_page_failed"
-                        self:_setDirty("ui")
-                        return
-                    end
-
-                    self._archive_locked = false
-                    self.last_error = nil
-                    self:_putRawCache(book_id, item.page, bytes, meta)
-
-                    -- Check lazy dimension probe before decoding!
-                    if self:_maybeLazyProbeAndReanchor(slot, item, bytes) then
-                        self:loadCurrentSlot(opts)
-                        return
-                    end
-
-                    local cur_gen = self:getRenderProfileGen()
-                    if cur_gen ~= self._last_render_gen then
-                        self:_purgeStaleDecodedGen(cur_gen)
-                    end
-                    local active_slot = self:getCurrentSlot()
-                    if not active_slot or self.current_slot_index ~= slot_idx then
-                        return
-                    end
-
-                    self:_decodeAndStashItem(book_id, active_slot, item, bytes, meta, cur_gen, opts)
-                    if self:_isSlotFullyDecoded(book_id, active_slot, cur_gen) then
-                        self:_onSlotReady(active_slot, opts)
-                    end
-                end)
+                self:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opts)
             end
         end
     end
@@ -1923,24 +2491,50 @@ function MangaReader:loadCurrentSlot(opts)
     return true
 end
 
-function MangaReader:reloadCurrentPage()
+function MangaReader:reloadCurrentPage(opts)
     local slot = self:getCurrentSlot()
     if not slot then
-        return false
+        return self:loadManifest({ after_reconnect = opts and opts.after_reconnect })
     end
     local book_id = self:getBookId()
     local gen = self:getRenderProfileGen()
     for i = 1, #slot.items do
         local item = slot.items[i]
-        local rk = self:_makeRawKey(book_id, item.page)
-        if self.raw_cache[rk] then
-            self._raw_cache_bytes = math.max(0, self._raw_cache_bytes - self.raw_cache[rk].size)
-            self.raw_cache[rk] = nil
-        end
+        self:_deleteRawCacheEntry(book_id, item.page)
         local sk = H.slotItemCacheKey(slot, item)
         self:_freeStashEntry(self:_makeStashKey(book_id, sk, gen))
     end
-    return self:loadCurrentSlot({ skip_swipe = true })
+    return self:loadCurrentSlot({
+        skip_swipe = true,
+        after_reconnect = opts and opts.after_reconnect,
+    })
+end
+
+function MangaReader:retryCurrentSlotWithReconnect()
+    if self._closed then
+        return false
+    end
+    self._slot_reconnect_attempted = {}
+    self.last_error = nil
+    self._slot_error_msg = nil
+    self._error_panel_buttons = nil
+    self._error_panel_dimen = nil
+    self._slot_load_state = "reconnecting"
+    self:_setDirty("ui")
+
+    local seq = self._load_seq
+    local book_id = self:getBookId()
+    self:_runWhenConnected(function()
+        if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
+            return
+        end
+        if not self.manifest or #self.slots == 0 then
+            self:loadManifest({ after_reconnect = true })
+        else
+            self:reloadCurrentPage({ after_reconnect = true })
+        end
+    end)
+    return true
 end
 
 function MangaReader:onSettingsChanged(opts)
@@ -1949,6 +2543,12 @@ function MangaReader:onSettingsChanged(opts)
     local new_gen = self:getRenderProfileGen()
     if new_gen ~= self._last_render_gen then
         self:_purgeStaleDecodedGen(new_gen)
+    end
+    local eff = self:getEffectiveSettings()
+    if eff.keep_wifi_alive == false then
+        self:_stopWifiKeepalive(false)
+    else
+        self:_startWifiKeepalive()
     end
     if not opts or opts.rebuild_slots ~= false then
         self:rebuildSlots(anchor_page, false)
@@ -1974,6 +2574,9 @@ function MangaReader:goToSlot(slot_idx, opts)
     local dir = (target >= self.current_slot_index) and 1 or -1
     self._last_nav_dir = dir
     self.current_slot_index = target
+    self._slot_reconnect_attempted = {}
+    self._error_panel_buttons = nil
+    self._error_panel_dimen = nil
     return self:loadCurrentSlot({
         direction = dir,
         skip_swipe = opts and opts.skip_swipe,
@@ -2113,9 +2716,16 @@ function MangaReader:switchVolume(target_book, target_index, opts)
     self.current_slot_index = 1
     self._archive_locked = false
     self.last_error = nil
+    self._slot_load_state = "loading"
+    self._slot_error_msg = nil
+    self._slot_reconnect_attempted = {}
+    self._error_panel_buttons = nil
+    self._error_panel_dimen = nil
     self._pending_progress_page = nil
     self._pending_progress_completed = false
     self._progress_dirty = false
+
+    self:_syncScreensaverCover()
 
     if self.chrome and type(self.chrome.syncFromReader) == "function" then
         self.chrome:syncFromReader()
@@ -2575,6 +3185,22 @@ function MangaReader:onTapReader(arg, ges)
         end
     end
 
+    -- Prioritize clickable error-panel retry/back buttons when page failed to load.
+    if self._slot_load_state == "error" and type(self._error_panel_buttons) == "table" then
+        local retry_btn = self._error_panel_buttons.retry
+        if retry_btn and Theme.rectContainsPoint(retry_btn.dimen, g.pos) then
+            self._error_panel_focus_idx = 1
+            self:retryCurrentSlotWithReconnect()
+            return true
+        end
+        local back_btn = self._error_panel_buttons.back
+        if back_btn and Theme.rectContainsPoint(back_btn.dimen, g.pos) then
+            self._error_panel_focus_idx = 2
+            self:close()
+            return true
+        end
+    end
+
     local metrics = self:getScreenMetrics()
     local norm_x = H.clamp((g.pos.x or 0) / math.max(1, metrics.w), 0.0, 1.0)
     local norm_y = H.clamp((g.pos.y or 0) / math.max(1, metrics.h), 0.0, 1.0)
@@ -2678,7 +3304,36 @@ MangaReader.onPgBack = MangaReader.onReaderPgBack
 MangaReader.onRPgBack = MangaReader.onReaderPgBack
 MangaReader.onLPgBack = MangaReader.onReaderPgBack
 
+function MangaReader:onErrorPanelFocusNav()
+    if self._slot_load_state ~= "error" or type(self._error_panel_buttons) ~= "table" then
+        return false
+    end
+    self._error_panel_focus_idx = (self._error_panel_focus_idx == 1) and 2 or 1
+    self:_setDirty("ui")
+    return true
+end
+
+function MangaReader:onErrorPanelPress()
+    if self._slot_load_state ~= "error" or type(self._error_panel_buttons) ~= "table" then
+        return false
+    end
+    if self._error_panel_focus_idx == 2 then
+        self:close()
+    else
+        self:retryCurrentSlotWithReconnect()
+    end
+    return true
+end
+
 function MangaReader:onKeyPress(key)
+    if self._slot_load_state == "error" and type(self._error_panel_buttons) == "table" then
+        if H.matchKeyList(key, self._focus_nav_keys) then
+            return self:onErrorPanelFocusNav()
+        end
+        if H.matchKeyList(key, self._focus_press_keys) then
+            return self:onErrorPanelPress()
+        end
+    end
     if H.matchKeyList(key, self._pg_fwd_keys) then
         return self:onReaderPgFwd()
     end
@@ -2709,9 +3364,27 @@ end
 MangaReader.onBack = MangaReader.onClose
 
 function MangaReader:onSuspend()
+    -- Immediately stop Wi-Fi keepalive timer before sleeping so battery & suspend stay clean.
+    self:_stopWifiKeepalive(true)
     self:flushProgressNow()
     if self.reader_settings and type(self.reader_settings.flushSyncNow) == "function" then
         pcall(self.reader_settings.flushSyncNow, self.reader_settings)
+    end
+    return false
+end
+
+function MangaReader:onResume()
+    if self._closed then
+        return false
+    end
+    self:_resumeWifiKeepalive()
+    if not self:isCurrentSlotReady() then
+        self._slot_reconnect_attempted = {}
+        if not self.manifest or #self.slots == 0 then
+            self:loadManifest()
+        else
+            self:loadCurrentSlot({ skip_swipe = true })
+        end
     end
     return false
 end
@@ -2727,7 +3400,7 @@ function MangaReader:_setDirty(mode)
     end
 end
 
-function MangaReader:_blitCentered(target_bb, src_bb, box_x, box_y, box_w, box_h, align_h)
+function MangaReader:_blitCentered(target_bb, src_bb, box_x, box_y, box_w, box_h, align_h, src_align_h, src_align_v)
     local blit_fn = Theme.getMethod(target_bb, "blitFrom")
     if not blit_fn or not src_bb then
         return nil
@@ -2750,8 +3423,38 @@ function MangaReader:_blitCentered(target_bb, src_bb, box_x, box_y, box_w, box_h
         dx = box_x + math.max(0, math.floor((box_w - draw_w) / 2))
     end
     local dy = box_y + math.max(0, math.floor((box_h - draw_h) / 2))
-    blit_fn(target_bb, src_bb, math.floor(dx), math.floor(dy), 0, 0, math.floor(draw_w), math.floor(draw_h))
-    return { x = math.floor(dx), y = math.floor(dy), w = math.floor(draw_w), h = math.floor(draw_h), bb = src_bb }
+
+    local sx = 0
+    if iw > box_w then
+        if src_align_h == "right" then
+            sx = iw - draw_w
+        elseif src_align_h == "center" then
+            sx = math.floor((iw - draw_w) / 2)
+        else
+            sx = 0
+        end
+    end
+    local sy = 0
+    if ih > box_h then
+        if src_align_v == "center" then
+            sy = math.floor((ih - draw_h) / 2)
+        elseif src_align_v == "bottom" then
+            sy = ih - draw_h
+        else
+            sy = 0
+        end
+    end
+
+    blit_fn(target_bb, src_bb, math.floor(dx), math.floor(dy), math.floor(sx), math.floor(sy), math.floor(draw_w), math.floor(draw_h))
+    return {
+        x = math.floor(dx),
+        y = math.floor(dy),
+        sx = math.floor(sx),
+        sy = math.floor(sy),
+        w = math.floor(draw_w),
+        h = math.floor(draw_h),
+        bb = src_bb,
+    }
 end
 
 function MangaReader:_scaleZoomBlitbuffer(qbb, target_w, target_h)
@@ -2870,6 +3573,155 @@ function MangaReader:_paintZoomMode(bb, ox, oy, sw, sh)
     }
 end
 
+function MangaReader:_paintSlotStatusOverlay(bb, ox, oy, sw, sh, slot)
+    local scale = Theme.clampTextScale(self.text_scale)
+    local pad_x = math.max(14, math.floor(18 * scale + 0.5))
+    local pad_y = math.max(12, math.floor(16 * scale + 0.5))
+    local state = self._slot_load_state or "loading"
+
+    if state == "error" then
+        local title = _("页面加载失败")
+        local summary = self._slot_error_msg or self:_sanitizeErrorMessage(self.last_error)
+        local title_pt = Theme.scaleFont(16, scale)
+        local msg_pt = Theme.scaleFont(13, scale)
+        local btn_pt = Theme.scaleFont(14, scale)
+        local title_h = Theme.lineHeight(title_pt, true)
+        local msg_h = math.max(Theme.lineHeight(msg_pt, false) * 2, math.floor(38 * scale + 0.5))
+        local btn_h = math.max(38, math.floor(42 * scale + 0.5), Theme.lineHeight(btn_pt, true) + 14)
+
+        local box_w = math.min(sw - 32, math.max(260, math.floor(sw * 0.78)))
+        local inner_w = math.max(180, box_w - 2 * pad_x)
+        local gap_y = math.max(10, math.floor(12 * scale + 0.5))
+        local btn_gap = 10
+        local stacked = (inner_w < 300)
+        local btns_total_h = stacked and (btn_h * 2 + btn_gap) or btn_h
+        local box_h = pad_y + title_h + gap_y + msg_h + gap_y + btns_total_h + pad_y
+        box_h = math.min(sh - 32, box_h)
+
+        local bx = ox + math.floor((sw - box_w) / 2)
+        local by = oy + math.floor((sh - box_h) / 2)
+        self._error_panel_dimen = Theme.newGeom(bx, by, box_w, box_h)
+
+        Theme.paintRect(bb, bx, by, box_w, box_h, Theme.WHITE)
+        Theme.paintBorder(bb, bx, by, box_w, box_h, Theme.BORDER_THIN, Theme.BLACK)
+
+        local cy = by + pad_y
+        Theme.paintText(bb, bx + pad_x, cy, inner_w, title_h, title, title_pt, {
+            fg = Theme.BLACK,
+            bg = Theme.WHITE,
+            bold = true,
+            align = "center",
+        })
+        cy = cy + title_h + gap_y
+        Theme.paintText(bb, bx + pad_x, cy, inner_w, msg_h, summary, msg_pt, {
+            fg = Theme.BLACK,
+            bg = Theme.WHITE,
+            bold = false,
+            align = "center",
+        })
+        cy = cy + msg_h + gap_y
+
+        local this = self
+        local retry_btn = Theme.MonoButton:new{
+            id = "error_retry_wifi",
+            text = _("重连 Wi-Fi 并重试"),
+            font_size = 14,
+            bold = true,
+            selected = (self._error_panel_focus_idx == 1),
+            focused = (self._error_panel_focus_idx == 1),
+            height = btn_h,
+            text_scale = scale,
+            callback = function()
+                this:retryCurrentSlotWithReconnect()
+            end,
+        }
+        local back_btn = Theme.MonoButton:new{
+            id = "error_return_bookshelf",
+            text = _("返回书架"),
+            font_size = 14,
+            bold = false,
+            selected = (self._error_panel_focus_idx == 2),
+            focused = (self._error_panel_focus_idx == 2),
+            height = btn_h,
+            text_scale = scale,
+            callback = function()
+                this:close()
+            end,
+        }
+
+        if stacked then
+            retry_btn.width = inner_w
+            retry_btn:_recomputeSize()
+            retry_btn:paintTo(bb, bx + pad_x, cy)
+            back_btn.width = inner_w
+            back_btn:_recomputeSize()
+            back_btn:paintTo(bb, bx + pad_x, cy + btn_h + btn_gap)
+        else
+            local retry_w = math.max(120, math.floor((inner_w - btn_gap) * 0.62))
+            local back_w = math.max(80, inner_w - btn_gap - retry_w)
+            retry_btn.width = retry_w
+            retry_btn:_recomputeSize()
+            retry_btn:paintTo(bb, bx + pad_x, cy)
+            back_btn.width = back_w
+            back_btn:_recomputeSize()
+            back_btn:paintTo(bb, bx + pad_x + retry_w + btn_gap, cy)
+        end
+
+        self._error_panel_buttons = {
+            retry = retry_btn,
+            back = back_btn,
+        }
+        self._last_paint_layout = {
+            kind = "status_error",
+            rect = self._error_panel_dimen,
+            message = summary,
+            buttons = self._error_panel_buttons,
+            composite_allocated = false,
+        }
+        return
+    end
+
+    self._error_panel_buttons = nil
+    self._error_panel_dimen = nil
+
+    local msg
+    local kind
+    if state == "reconnecting" then
+        msg = _("正在重新连接 Wi-Fi…")
+        kind = "status_reconnecting"
+    else
+        kind = "status_loading"
+        local total = self:getTotalPages()
+        if slot and total > 0 then
+            msg = string.format(_("正在加载第 %s / %d 页…"), tostring(slot.label or slot.progress_page or 1), total)
+        else
+            msg = _("正在加载页面…")
+        end
+    end
+
+    local pt = Theme.scaleFont(15, scale)
+    local tw, th = Theme.measureText(msg, pt, true)
+    local box_w = math.min(sw - 32, math.max(200, (tw or 180) + 2 * pad_x + 4))
+    local box_h = math.max(48, (th or Theme.lineHeight(pt, true)) + 2 * pad_y + 2)
+    local bx = ox + math.floor((sw - box_w) / 2)
+    local by = oy + math.floor((sh - box_h) / 2)
+
+    Theme.paintRect(bb, bx, by, box_w, box_h, Theme.WHITE)
+    Theme.paintBorder(bb, bx, by, box_w, box_h, Theme.BORDER_THIN, Theme.BLACK)
+    Theme.paintText(bb, bx + pad_x, by + pad_y, math.max(1, box_w - 2 * pad_x), math.max(1, box_h - 2 * pad_y), msg, pt, {
+        fg = Theme.BLACK,
+        bg = Theme.WHITE,
+        bold = true,
+        align = "center",
+    })
+    self._last_paint_layout = {
+        kind = kind,
+        text = msg,
+        rect = Theme.newGeom(bx, by, box_w, box_h),
+        composite_allocated = false,
+    }
+end
+
 function MangaReader:paintTo(bb, x, y)
     local metrics = self:getScreenMetrics()
     local ox = math.floor(x or 0)
@@ -2885,9 +3737,11 @@ function MangaReader:paintTo(bb, x, y)
     local slot = self:getCurrentSlot()
     local gen = self:getRenderProfileGen()
     local book_id = self:getBookId()
+    local rendered_any = false
 
     if self._zoom_active and self.quadrant_zoom and type(self.quadrant_zoom.getCurrentBlitbuffer) == "function" then
         self:_paintZoomMode(bb, ox, oy, sw, sh)
+        rendered_any = (self._last_paint_layout and self._last_paint_layout.kind == "quadrant_zoom")
     elseif slot and slot.kind == "dual" then
         -- ZERO composite buffer allocation: blit both half-screen pages directly side by side!
         local item1 = slot.items[1]
@@ -2897,37 +3751,54 @@ function MangaReader:paintTo(bb, x, y)
         local bb1 = e1 and e1.bb or nil
         local bb2 = e2 and e2.bb or nil
 
-        local is_rtl = StreamReader.isRtl(eff)
-        local left_bb = is_rtl and bb2 or bb1
-        local right_bb = is_rtl and bb1 or bb2
-        local left_page = is_rtl and (item2 and item2.page) or (item1 and item1.page)
-        local right_page = is_rtl and (item1 and item1.page) or (item2 and item2.page)
+        if bb1 or bb2 then
+            local is_rtl = StreamReader.isRtl(eff)
+            local left_bb = is_rtl and bb2 or bb1
+            local right_bb = is_rtl and bb1 or bb2
+            local left_page = is_rtl and (item2 and item2.page) or (item1 and item1.page)
+            local right_page = is_rtl and (item1 and item1.page) or (item2 and item2.page)
 
-        local half_w = math.floor(sw / 2)
-        local left_rect = left_bb and self:_blitCentered(bb, left_bb, ox, oy, half_w, sh, "right") or nil
-        local right_rect = right_bb and self:_blitCentered(bb, right_bb, ox + half_w, oy, sw - half_w, sh, "left")
-            or nil
-        self._last_paint_layout = {
-            kind = "dual",
-            is_rtl = is_rtl,
-            left_page = left_page,
-            right_page = right_page,
-            left = left_rect,
-            right = right_rect,
-            composite_allocated = false,
-        }
+            local half_w = math.floor(sw / 2)
+            local left_rect = left_bb and self:_blitCentered(bb, left_bb, ox, oy, half_w, sh, "right") or nil
+            local right_rect = right_bb and self:_blitCentered(bb, right_bb, ox + half_w, oy, sw - half_w, sh, "left")
+                or nil
+            self._last_paint_layout = {
+                kind = "dual",
+                is_rtl = is_rtl,
+                left_page = left_page,
+                right_page = right_page,
+                left = left_rect,
+                right = right_rect,
+                composite_allocated = false,
+            }
+            rendered_any = true
+        end
     elseif slot and slot.items and slot.items[1] then
         local item = slot.items[1]
         local entry = self:_getDecodedStash(book_id, H.slotItemCacheKey(slot, item), gen)
         if entry and entry.bb then
-            local placed = self:_blitCentered(bb, entry.bb, ox, oy, sw, sh, "center")
+            local zoom_start = eff.zoom_start or eff.zoom_start_position or "auto"
+            local src_align_h = zoom_start
+            if zoom_start == "auto" then
+                src_align_h = StreamReader.isRtl(eff) and "right" or "left"
+            end
+            local src_align_v = (zoom_start == "center") and "center" or "top"
+            local placed = self:_blitCentered(bb, entry.bb, ox, oy, sw, sh, "center", src_align_h, src_align_v)
             self._last_paint_layout = {
                 kind = slot.kind,
                 page = item.page,
                 rect = placed,
                 composite_allocated = false,
             }
+            rendered_any = (placed ~= nil)
         end
+    end
+
+    if rendered_any then
+        self._error_panel_buttons = nil
+        self._error_panel_dimen = nil
+    else
+        self:_paintSlotStatusOverlay(bb, ox, oy, sw, sh, slot)
     end
 
     if eff.show_page_number == true and slot and self.chrome
@@ -2965,6 +3836,10 @@ function MangaReader:onCloseWidget()
     if self._closed then
         return
     end
+    -- 0. Stop Wi-Fi keepalive timer immediately on close.
+    self:_stopWifiKeepalive(false)
+    self._wifi_keepalive = nil
+
     -- 1. Flush final progress & reader settings before marking closed.
     pcall(self.flushProgressNow, self)
     self:_cancelProgressTimer()

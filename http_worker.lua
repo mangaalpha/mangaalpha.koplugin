@@ -15,12 +15,15 @@
 
 local HttpWorker = {}
 
--- Locked by docs/DECISIONS.md (AT-01, AT-02): concurrency, download lane cap, pipe drain budget & streaming chunk.
+-- Locked by docs/DECISIONS.md (AT-01, AT-02, AT-12): concurrency, download lane cap, pipe drain budget,
+-- streaming chunk, and foreground Wi-Fi keepalive cadence (< KOReader 150s idle Wi-Fi timeout).
 HttpWorker.MAX_WORKERS_LOW_RAM = 2
 HttpWorker.MAX_WORKERS_HIGH_RAM = 3
 HttpWorker.MAX_DOWNLOAD_WORKERS = 1
 HttpWorker.PIPE_POLL_BUDGET_SEC = 0.002
 HttpWorker.STREAM_SINK_CHUNK_BYTES = 65536
+HttpWorker.WIFI_KEEPALIVE_INTERVAL_SEC = 90
+HttpWorker.WIFI_KEEPALIVE_IDLE_THRESHOLD_SEC = 75
 
 -- Three-tier priority lanes (strict order: interactive > prefetch > download).
 HttpWorker.LANE_INTERACTIVE = "interactive"
@@ -70,6 +73,8 @@ local State = {
     active_pipe_fds = {},
     next_pool_id = 0,
     posix_cache = nil,
+    default_clock = nil,
+    last_activity_ts = nil,
 }
 
 local Util = {}
@@ -1572,7 +1577,7 @@ function Pool:_startSubprocessJob(job, posix)
         -- Build child-safe request options (zero UI/Device/Screen/NetworkMgr access).
         local child_opts = {}
         for k, v in pairs(job.req_opts) do
-            if k ~= "on_progress" and k ~= "lane" then
+            if k ~= "on_progress" and k ~= "lane" and k ~= "_activity_ts" then
                 child_opts[k] = v
             end
         end
@@ -1619,6 +1624,11 @@ function Pool:_startJob(job)
     self._active_order[#self._active_order + 1] = job.id
     self._active_by_lane[job.lane] = (self._active_by_lane[job.lane] or 0) + 1
     self:_acquireStandby(job)
+    local activity_ts = job.req_opts and job.req_opts._activity_ts or nil
+    if activity_ts == nil and type(self._clock) == "function" then
+        activity_ts = self._clock()
+    end
+    HttpWorker.noteActivity(activity_ts)
 
     if type(self._transport) == "function" then
         local callbacks = {
@@ -2133,6 +2143,307 @@ function Queue:stats()
     }
 end
 
+-- ============================================================================
+-- Activity Tracking & Foreground Wi-Fi Keepalive Controller (AT-12)
+-- ============================================================================
+
+local function getDefaultClock()
+    if not State.default_clock then
+        State.default_clock = Util.defaultClock()
+    end
+    return State.default_clock
+end
+
+local function keepaliveNoop() end
+
+local function extractOriginFromUrl(url)
+    if type(url) ~= "string" then
+        return nil
+    end
+    local trimmed = url:match("^%s*(.-)%s*$")
+    local scheme, authority = trimmed:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]+)")
+    if not scheme or not authority or authority == "" then
+        return nil
+    end
+    local hostport = authority:match("@(.+)$") or authority
+    if hostport == "" then
+        return nil
+    end
+    return string.lower(scheme) .. "://" .. hostport
+end
+
+--- Record the monotonic timestamp of the latest HTTP request dispatch.
+function HttpWorker.noteActivity(ts)
+    local v = tonumber(ts)
+    if v == nil then
+        v = getDefaultClock()()
+    end
+    if type(v) == "number" and v == v then
+        State.last_activity_ts = v
+    end
+    return State.last_activity_ts
+end
+
+function HttpWorker.getLastActivityTs()
+    return State.last_activity_ts
+end
+
+--- Return true iff `url` targets a loopback host (`127.0.0.1`, `localhost`, `::1`, or `[::1]`).
+function HttpWorker.isLoopbackUrl(url)
+    if type(url) ~= "string" or url == "" then
+        return false
+    end
+    local trimmed = url:match("^%s*(.-)%s*$")
+    local authority = trimmed:match("^[A-Za-z][A-Za-z0-9+.-]*://([^/?#]+)")
+    if not authority then
+        return false
+    end
+    local hostport = authority:match("@(.+)$") or authority
+    local host = hostport:match("^%[([^%]]+)%]")
+    if not host then
+        if hostport == "::1" then
+            host = "::1"
+        else
+            host = hostport:match("^([^:]+)")
+        end
+    end
+    if not host then
+        return false
+    end
+    local low = string.lower(host)
+    return low == "127.0.0.1" or low == "localhost" or low == "::1" or low == "[::1]"
+end
+
+--- Create a foreground-only Wi-Fi keepalive controller using UIManager:scheduleIn/unschedule.
+-- INVARIANT(§1.3): Never touches NetworkMgr:runWhenOnline or transmits auth/forbidden headers.
+-- INVARIANT(§1.6): Never calls UIManager:debounce; unschedules immediately on suspend/stop.
+function HttpWorker.createWifiKeepaliveController(opts)
+    opts = type(opts) == "table" and opts or {}
+
+    local interval_sec = tonumber(opts.interval_sec) or HttpWorker.WIFI_KEEPALIVE_INTERVAL_SEC
+    if interval_sec <= 0 then
+        interval_sec = HttpWorker.WIFI_KEEPALIVE_INTERVAL_SEC
+    end
+    local idle_threshold_sec = tonumber(opts.idle_threshold_sec) or HttpWorker.WIFI_KEEPALIVE_IDLE_THRESHOLD_SEC
+    if idle_threshold_sec < 0 then
+        idle_threshold_sec = 0
+    end
+
+    local clock_fn = type(opts.clock_fn) == "function" and opts.clock_fn or getDefaultClock()
+    local started = false
+    local stopped = false
+    local suspended = false
+    local scheduled = false
+
+    local function resolveUIManager()
+        if opts.ui_manager ~= nil then
+            return opts.ui_manager or nil
+        end
+        return Util.tryRequire("ui/uimanager")
+    end
+
+    local function resolveNetworkMgr()
+        if opts.network_mgr ~= nil then
+            return opts.network_mgr or nil
+        end
+        return Util.tryRequire("ui/network/manager")
+    end
+
+    local function resolveServerUrl()
+        if type(opts.server_url_fn) == "function" then
+            local ok_u, url_val = pcall(opts.server_url_fn)
+            if ok_u then
+                return url_val
+            end
+            return nil
+        end
+        return opts.server_url
+    end
+
+    local function resolveEnabled()
+        if type(opts.enabled_fn) == "function" then
+            local ok_e, enabled_val = pcall(opts.enabled_fn)
+            if not ok_e then
+                return false
+            end
+            return enabled_val ~= false
+        end
+        if opts.enabled_fn == false then
+            return false
+        end
+        return true
+    end
+
+    local function resolvePool()
+        if type(opts.pool) == "table" then
+            return opts.pool
+        end
+        if type(opts.pool_fn) == "function" then
+            local ok_p, pool_val = pcall(opts.pool_fn)
+            if ok_p then
+                return pool_val
+            end
+        end
+        return nil
+    end
+
+    local function resolveInsecureTls()
+        if type(opts.insecure_tls_fn) == "function" then
+            local ok_i, val_i = pcall(opts.insecure_tls_fn)
+            return ok_i and (val_i == true) or false
+        end
+        return opts.insecure_tls == true
+    end
+
+    local function resolveCustomCafile()
+        if type(opts.custom_cafile_fn) == "function" then
+            local ok_c, val_c = pcall(opts.custom_cafile_fn)
+            if ok_c and type(val_c) == "string" and val_c ~= "" then
+                return val_c
+            end
+            return nil
+        end
+        if type(opts.custom_cafile) == "string" and opts.custom_cafile ~= "" then
+            return opts.custom_cafile
+        end
+        return nil
+    end
+
+    local timer_cb
+
+    local function cancelTimer()
+        if not scheduled then
+            return
+        end
+        scheduled = false
+        local ui_mgr = resolveUIManager()
+        if type(ui_mgr) == "table" and type(ui_mgr.unschedule) == "function" then
+            pcall(ui_mgr.unschedule, ui_mgr, timer_cb)
+        end
+    end
+
+    local function scheduleNext()
+        if not started or stopped or suspended then
+            return
+        end
+        cancelTimer()
+        local ui_mgr = resolveUIManager()
+        if type(ui_mgr) == "table" and type(ui_mgr.scheduleIn) == "function" then
+            scheduled = true
+            pcall(ui_mgr.scheduleIn, ui_mgr, interval_sec, timer_cb)
+        end
+    end
+
+    local function executeTick()
+        if stopped then
+            return false, "stopped"
+        end
+        if suspended then
+            return false, "suspended"
+        end
+        if not resolveEnabled() then
+            return false, "disabled"
+        end
+        local url = resolveServerUrl()
+        if type(url) ~= "string" or url == "" then
+            return false, "empty_url"
+        end
+        if HttpWorker.isLoopbackUrl(url) then
+            return false, "loopback"
+        end
+        local origin = extractOriginFromUrl(url)
+        if not origin then
+            return false, "invalid_url"
+        end
+        local net_mgr = resolveNetworkMgr()
+        if type(net_mgr) ~= "table" or type(net_mgr.isConnected) ~= "function" then
+            return false, "offline"
+        end
+        local ok_conn, connected = pcall(net_mgr.isConnected, net_mgr)
+        if not ok_conn or connected ~= true then
+            return false, "offline"
+        end
+        local now = clock_fn()
+        local last_ts = HttpWorker.getLastActivityTs()
+        if type(last_ts) == "number" and type(now) == "number" and now >= last_ts
+            and (now - last_ts) < idle_threshold_sec then
+            return false, "recently_active"
+        end
+        local pool = resolvePool()
+        if type(pool) ~= "table" or type(pool.enqueue) ~= "function" or pool._closed == true then
+            return false, "no_pool"
+        end
+
+        local health_url = origin .. "/health"
+        pool:enqueue({
+            url = health_url,
+            method = "GET",
+            headers = HttpWorker.stripForbiddenHeaders({}),
+            lane = HttpWorker.LANE_PREFETCH,
+            block_timeout = 3,
+            total_timeout = 5,
+            insecure_tls = resolveInsecureTls(),
+            custom_cafile = resolveCustomCafile(),
+            _activity_ts = now,
+        }, keepaliveNoop)
+        HttpWorker.noteActivity(now)
+        return true, nil
+    end
+
+    timer_cb = function()
+        scheduled = false
+        if not started or stopped or suspended then
+            return
+        end
+        executeTick()
+        if started and not stopped and not suspended then
+            scheduleNext()
+        end
+    end
+
+    local controller = {}
+
+    function controller:start()
+        stopped = false
+        suspended = false
+        started = true
+        scheduleNext()
+        return true
+    end
+
+    function controller:stop()
+        stopped = true
+        started = false
+        suspended = false
+        cancelTimer()
+        return true
+    end
+
+    function controller:onSuspend()
+        suspended = true
+        cancelTimer()
+        return true
+    end
+
+    function controller:onResume()
+        suspended = false
+        if started and not stopped then
+            scheduleNext()
+        end
+        return true
+    end
+
+    function controller:isRunning()
+        return started and (not stopped) and (not suspended)
+    end
+
+    function controller:tickNow()
+        return executeTick()
+    end
+
+    return controller
+end
+
 --- Global cleanup hook for main.lua onExit / onCloseWidget.
 -- INVARIANT(§1.2): Guarantees all pools kill child workers and release standby locks on exit.
 function HttpWorker.closeAll()
@@ -2143,6 +2454,7 @@ function HttpWorker.closeAll()
     for i = 1, #pools do
         pcall(pools[i].pool.closeAll, pools[i].pool)
     end
+    State.last_activity_ts = nil
 end
 
 return HttpWorker

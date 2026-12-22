@@ -580,18 +580,19 @@ describe("Wave K-2 SetupLoginView & EinkShell", function()
     end)
 
     -- ========================================================================
-    -- 3. 5-Tab Routing, Pagination, Filters, Search & Drill-Down
+    -- 3. 6-Tab Routing, Pagination, Filters, Search & Drill-Down
     -- ========================================================================
 
-    describe("EinkShell 5-Tab API routing and pagination", function()
-        it("exposes exact locked Tab/Mode/Sort constants and maps all 5 Tabs with size = cols * rows and 0-based page", function()
-            assert.are.same({ "home", "library", "collections", "readlists", "history" }, EinkShell.TABS)
+    describe("EinkShell 6-Tab API routing and pagination", function()
+        it("exposes exact locked Tab/Mode/Sort constants and maps all 6 Tabs with size = cols * rows and 0-based page", function()
+            assert.are.same({ "home", "library", "collections", "readlists", "history", "settings" }, EinkShell.TABS)
             assert.are.same({
                 home = "首页",
                 library = "书库",
                 collections = "收藏",
                 readlists = "列表",
                 history = "历史",
+                settings = "设置",
             }, EinkShell.TAB_LABELS)
             assert.are.same({ "recent", "continue" }, EinkShell.HOME_MODES)
             assert.are.same({
@@ -1308,6 +1309,380 @@ describe("Wave K-2 SetupLoginView & EinkShell", function()
             assert.are.equal(1, cloud_pulls)
             assert.are.equal("quit_host", shell_q:exitBookshelf())
             assert.are.same({ "fm_close", "quit:0" }, order)
+        end)
+    end)
+
+    -- ========================================================================
+    -- 6. Top Status Bar, On-Demand Sub-Bars, 6-Tab Embedded Settings, State Memory & Keepalive
+    -- ========================================================================
+
+    describe("EinkShell status bar, on-demand sub-bars, 6-Tab embedded settings, and filter persistence", function()
+        it("renders 24h/12h clock, Wi-Fi, optional battery, aligns minute timer, and cancels timers on suspend/exit", function()
+            assert.is_true(Storage.saveAuth({
+                server_url = "http://192.168.1.10:8080",
+                api_key = "fk115_demo_01",
+                insecure_tls = false,
+            }, storage_opts))
+
+            local ui_mgr = makeMockUIManager()
+            local net_mgr = makeMockNetworkMgr(true)
+            local pool = HttpWorker.Pool.new({
+                transport = function(req, cbs)
+                    if req.url:match("/api/v1/libraries$") then
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = "[]" })
+                        return
+                    end
+                    cbs.on_done({ ok = true, status = 200, headers = {}, body = '{"content":[],"totalPages":1}' })
+                end,
+            })
+            local api_client = ApiClient.new({ pool = pool })
+
+            local has_bat_colon_ok = false
+            local charging = false
+            local capacity = 86
+            local dev_with_bat = {
+                model = "KoboAuraONE",
+                screen = makeMockScreen(1404, 1872, 300),
+                hasKeys = function() return false end,
+                hasBattery = function(self_d)
+                    assert.is_table(self_d)
+                    has_bat_colon_ok = true
+                    return true
+                end,
+                getPowerDevice = function()
+                    return {
+                        getCapacity = function() return capacity end,
+                        isCharging = function() return charging end,
+                    }
+                end,
+            }
+
+            local cur_time = { hour = 16, min = 30, sec = 25 }
+            local clock_date = function(fmt)
+                if fmt == "*t" then
+                    return cur_time
+                elseif fmt == "%S" then
+                    return string.format("%02d", cur_time.sec)
+                end
+                return string.format("%02d:%02d", cur_time.hour, cur_time.min)
+            end
+
+            local keepalive_events = {}
+            local mock_hw = {
+                runWhenConnected = HttpWorker.runWhenConnected,
+                LANE_PREFETCH = HttpWorker.LANE_PREFETCH,
+                stripForbiddenHeaders = HttpWorker.stripForbiddenHeaders,
+                createWifiKeepaliveController = function(opts)
+                    keepalive_events[#keepalive_events + 1] = "create:" .. tostring(opts.enabled)
+                    return {
+                        setEnabled = function(_self, v)
+                            keepalive_events[#keepalive_events + 1] = "enabled:" .. tostring(v)
+                        end,
+                        start = function()
+                            keepalive_events[#keepalive_events + 1] = "start"
+                        end,
+                        stop = function()
+                            keepalive_events[#keepalive_events + 1] = "stop"
+                        end,
+                    }
+                end,
+            }
+
+            local shell_closed_calls = 0
+            local lockscreen_restored_calls = 0
+            local mock_plugin = {
+                onShellClosed = function(_self, sh)
+                    assert.is_table(sh)
+                    shell_closed_calls = shell_closed_calls + 1
+                end,
+                restoreLockscreenCover = function()
+                    lockscreen_restored_calls = lockscreen_restored_calls + 1
+                end,
+            }
+
+            local shell = EinkShell:new{
+                plugin = mock_plugin,
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = mock_hw,
+                api_client = api_client,
+                ui_manager = ui_mgr,
+                network_mgr = net_mgr,
+                device = dev_with_bat,
+                clock_date_fn = clock_date,
+            }
+
+            assert.is_true(has_bat_colon_ok)
+            assert.is_not_nil(shell._status_bar)
+            assert.are.equal("16:30", shell._status_bar.left_text)
+            assert.are.equal("Wi-Fi · 86%", shell._status_bar.right_text)
+            -- Next-minute alignment: 60 - 25 = 35s via UIManager:scheduleIn
+            assert.is_true(shell._status_clock_scheduled)
+            assert.are.equal(35, shell._status_clock_last_delay)
+            assert.are.equal("create:true", keepalive_events[1])
+            assert.are.equal("start", keepalive_events[#keepalive_events])
+
+            -- Charging icon + 12-hour clock setting + offline text
+            charging = true
+            _G.G_reader_settings.isTrue = function(_self, k)
+                return k == "twelve_hour_clock"
+            end
+            shell._status_bar:refreshTexts()
+            assert.are.equal("04:30 PM", shell._status_bar.left_text)
+            assert.are.equal("Wi-Fi · ⚡86%", shell._status_bar.right_text)
+
+            net_mgr.connected = false
+            shell._status_bar:refreshTexts()
+            assert.are.equal("未联网 · ⚡86%", shell._status_bar.right_text)
+
+            -- Suspend immediately cancels clock timer and stops Wi-Fi keepalive; resume restarts both.
+            shell:onSuspend()
+            assert.is_false(shell._status_clock_scheduled)
+            assert.are.equal("stop", keepalive_events[#keepalive_events])
+            assert.is_true(#ui_mgr.unscheduled >= 1)
+
+            net_mgr.connected = true
+            shell:onResume()
+            assert.is_true(shell._status_clock_scheduled)
+            assert.are.equal("start", keepalive_events[#keepalive_events])
+
+            -- Exit stops clock timer & Wi-Fi keepalive and notifies plugin:onShellClosed(shell).
+            shell:exitBookshelf()
+            assert.is_false(shell._status_clock_scheduled)
+            assert.are.equal("stop", keepalive_events[#keepalive_events])
+            assert.are.equal(1, shell_closed_calls)
+
+            -- Desktop/SDL environment (Device:hasBattery() == false) gracefully omits battery.
+            _G.G_reader_settings.isTrue = nil
+            local dev_no_bat = {
+                model = "SDL",
+                screen = makeMockScreen(1072, 1448, 300),
+                hasKeys = function() return false end,
+                hasBattery = function() return false end,
+            }
+            local sdl_shell = EinkShell:new{
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = makeMockUIManager(),
+                network_mgr = makeMockNetworkMgr(true),
+                device = dev_no_bat,
+                clock_date_fn = clock_date,
+            }
+            assert.are.equal("16:30", sdl_shell._status_bar.left_text)
+            assert.are.equal("Wi-Fi", sdl_shell._status_bar.right_text)
+            assert.are.equal(0, lockscreen_restored_calls)
+        end)
+
+        it("enforces on-demand sub-bars, embeds SettingsView in 6th Tab, routes search/exit, and persists 4 shelf states", function()
+            assert.is_true(Storage.saveAuth({
+                server_url = "http://192.168.1.10:8080",
+                api_key = "fk115_demo_01",
+                insecure_tls = false,
+            }, storage_opts))
+
+            local ui_mgr = makeMockUIManager()
+            local net_mgr = makeMockNetworkMgr(true)
+            local recorded_urls = {}
+            local libs_json = '[{"id":"lib-a","name":"日漫"},{"id":"lib-b","name":"国漫"}]'
+            local pool = HttpWorker.Pool.new({
+                transport = function(req, cbs)
+                    recorded_urls[#recorded_urls + 1] = req.url
+                    if req.url:match("/api/v1/libraries$") then
+                        cbs.on_done({ ok = true, status = 200, headers = {}, body = libs_json })
+                        return
+                    end
+                    if req.url:match("/api/v1/collections") then
+                        cbs.on_done({
+                            ok = true,
+                            status = 200,
+                            headers = {},
+                            body = '{"content":[{"id":"col-1","name":"我的收藏"}],"totalPages":1,"totalElements":1}',
+                        })
+                        return
+                    end
+                    if req.url:match("/api/v1/readlists") then
+                        cbs.on_done({
+                            ok = true,
+                            status = 200,
+                            headers = {},
+                            body = '{"content":[{"id":"rl-1","name":"必看清单"}],"totalPages":1,"totalElements":1}',
+                        })
+                        return
+                    end
+                    cbs.on_done({ ok = true, status = 200, headers = {}, body = '{"content":[],"totalPages":1}' })
+                end,
+            })
+            local api_client = ApiClient.new({ pool = pool })
+
+            local search_dialog_opts = nil
+            local mock_modal = {
+                showTextInputDialog = function(opts)
+                    search_dialog_opts = opts
+                    return opts
+                end,
+                showChoiceDialog = function(opts) return opts end,
+                showJumpPageDialog = function(opts) return opts end,
+                showConfirm = function(opts) return opts end,
+            }
+
+            local restore_calls = 0
+            local closed_calls = 0
+            local mock_plugin = {
+                restoreLockscreenCover = function() restore_calls = restore_calls + 1 end,
+                onShellClosed = function() closed_calls = closed_calls + 1 end,
+            }
+
+            local shell = EinkShell:new{
+                plugin = mock_plugin,
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                modal_sheet = mock_modal,
+                ui_manager = ui_mgr,
+                network_mgr = net_mgr,
+                device = makeMockDevice(true),
+            }
+
+            -- Bottom bar has 6 equal-width Tabs summing cleanly to screen width.
+            assert.are.equal(6, #shell._tab_buttons)
+            local total_tab_w = 0
+            for i = 1, 6 do
+                total_tab_w = total_tab_w + shell._tab_buttons[i]:getSize().w
+            end
+            assert.are.equal(1072, total_tab_w)
+
+            -- Home tab has sub-bar with ONLY [最近添加] [继续阅读] (no 搜索/设置/退出 buttons).
+            assert.is_not_nil(shell._sub_bar_widget)
+            assert.are.equal(2, #shell._top_focus_row)
+            for i = 1, #shell._top_focus_row do
+                local txt = tostring(shell._top_focus_row[i].text or "")
+                assert.is_nil(txt:find("搜索", 1, true))
+                assert.is_nil(txt:find("设置", 1, true))
+                assert.is_nil(txt:find("退出", 1, true))
+            end
+
+            -- Collections L1, ReadLists L1, History have NO sub-bar at all.
+            shell:switchTab("collections")
+            assert.is_nil(shell._sub_bar_widget)
+            shell:openCollection({ id = "col-1", title = "我的收藏" })
+            assert.is_not_nil(shell._sub_bar_widget)
+            assert.are.equal("← 返回收藏", shell._top_focus_row[1].text)
+            shell:leaveCollection()
+            assert.is_nil(shell._sub_bar_widget)
+
+            shell:switchTab("readlists")
+            assert.is_nil(shell._sub_bar_widget)
+            shell:openReadList({ id = "rl-1", title = "必看清单" })
+            assert.is_not_nil(shell._sub_bar_widget)
+            assert.are.equal("← 返回列表", shell._top_focus_row[1].text)
+            shell:leaveReadList()
+            assert.is_nil(shell._sub_bar_widget)
+
+            shell:switchTab("history")
+            assert.is_nil(shell._sub_bar_widget)
+
+            -- Library tab sub-bar has NO search button when search_query is empty.
+            shell:switchTab("library")
+            assert.is_not_nil(shell._sub_bar_widget)
+            assert.are.equal(3, #shell._top_focus_row)
+            for i = 1, #shell._top_focus_row do
+                assert.is_nil(tostring(shell._top_focus_row[i].text or ""):find("搜索", 1, true))
+            end
+
+            -- 4-state persistence: toggle/change all 4 shelf states -> persisted in device_prefs, never cfg.global!
+            shell:setLibraryFilter("lib-a")
+            shell:setSortKey("bgmRank,asc")
+            shell:toggleMergeBangumi(true)
+            shell:setHomeMode("continue")
+
+            local persisted = Storage.loadConfig(storage_opts)
+            local dp = persisted.devices["kobo-test-dev"].device_prefs
+            assert.are.equal("lib-a", dp.selected_library_id)
+            assert.are.equal("bgmRank,asc", dp.sort_key)
+            assert.is_true(dp.merge_bangumi)
+            assert.are.equal("continue", dp.home_mode)
+            assert.is_nil(persisted.global.merge_bangumi)
+            assert.is_nil(persisted.global.selected_library_id)
+            assert.is_nil(persisted.global.sort_key)
+            assert.is_nil(persisted.global.home_mode)
+
+            -- Cold start of a fresh EinkShell restores all 4 states cleanly.
+            local shell2 = EinkShell:new{
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = makeMockUIManager(),
+                network_mgr = net_mgr,
+                device = makeMockDevice(true),
+            }
+            assert.are.equal("lib-a", shell2.selected_library_id)
+            assert.are.equal("bgmRank,asc", shell2.sort_key)
+            assert.is_true(shell2.merge_bangumi)
+            assert.are.equal("continue", shell2.home_mode)
+
+            -- If saved library no longer exists on server, loadLibraries gracefully falls back to nil (all).
+            libs_json = '[{"id":"lib-b","name":"国漫"}]'
+            local shell3 = EinkShell:new{
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = makeMockUIManager(),
+                network_mgr = net_mgr,
+                device = makeMockDevice(true),
+            }
+            assert.is_nil(shell3.selected_library_id)
+            assert.are.equal("", Storage.loadConfig(storage_opts).devices["kobo-test-dev"].device_prefs.selected_library_id)
+
+            -- Switch to 6th Tab ("settings"): embeds SettingsView with top [搜索漫画] + [退出 MangaAlpha].
+            assert.is_true(shell:switchTab("settings"))
+            assert.is_nil(shell._sub_bar_widget)
+            assert.is_not_nil(shell._embedded_settings)
+            assert.is_true(shell._embedded_settings.embedded)
+            assert.is_not_nil(shell._embedded_settings._search_action_button)
+            assert.is_not_nil(shell._embedded_settings._exit_app_button)
+            local focus_rows = shell:getFocusLayout()
+            assertFocusLayoutNoEmptyRows(focus_rows)
+            -- Top row is SettingsView action row; bottom row is 6-Tab bar.
+            assert.are.equal(shell._embedded_settings._search_action_button, focus_rows[1][1])
+            assert.are.equal(shell._embedded_settings._exit_app_button, focus_rows[1][2])
+            assert.are.equal(6, #focus_rows[#focus_rows])
+
+            -- Toggling lockscreen_manga_cover = false inside embedded SettingsView notifies plugin:restoreLockscreenCover().
+            shell._embedded_settings:setDevicePref("lockscreen_manga_cover", false)
+            assert.are.equal(1, restore_calls)
+
+            -- Clicking [搜索漫画] in embedded SettingsView opens search dialog and confirming jumps to Library with query!
+            shell._embedded_settings._search_action_button.callback()
+            assert.is_table(search_dialog_opts)
+            search_dialog_opts.on_confirm("孤独摇滚")
+            assert.are.equal("library", shell.active_tab)
+            assert.are.equal("孤独摇滚", shell.search_query)
+            assert.is_truthy(recorded_urls[#recorded_urls]:find("search=", 1, true))
+            -- Library sub-bar now displays clear-search chip on the right.
+            local saw_clear = false
+            for i = 1, #shell._top_focus_row do
+                if tostring(shell._top_focus_row[i].text or ""):find("清除搜索", 1, true) then
+                    saw_clear = true
+                end
+            end
+            assert.is_true(saw_clear)
+
+            -- Switch back to Settings and click [退出 MangaAlpha] -> exits bookshelf and calls plugin:onShellClosed.
+            shell:openSettings()
+            assert.are.equal("settings", shell.active_tab)
+            shell._embedded_settings._exit_app_button.callback()
+            assert.is_true(shell._exited)
+            assert.are.equal(1, closed_calls)
         end)
     end)
 end)

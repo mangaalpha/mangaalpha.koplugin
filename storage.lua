@@ -196,7 +196,15 @@ local function removePathRecursive(target)
     return true, nil, removed_files, removed_dirs, freed_bytes
 end
 
-local function clearDirectoryContents(dir)
+local SCREENSAVER_COVER_EXTS = { "jpg", "png", "webp" }
+
+local PRESERVED_CACHE_FILES = {
+    ["screensaver_cover.jpg"] = true,
+    ["screensaver_cover.png"] = true,
+    ["screensaver_cover.webp"] = true,
+}
+
+local function clearDirectoryContents(dir, skip_files)
     local removed_files = 0
     local removed_dirs = 0
     local freed_bytes = 0
@@ -209,15 +217,25 @@ local function clearDirectoryContents(dir)
         return true, nil, removed_files, removed_dirs, freed_bytes
     end
 
+    local stat_fn = lfs.symlinkattributes or lfs.attributes
     for entry in lfs.dir(dir) do
         if entry ~= "." and entry ~= ".." then
             local child = dir .. "/" .. entry
-            local ok_c, err_c, rf, rd, fb = removePathRecursive(child)
-            removed_files = removed_files + rf
-            removed_dirs = removed_dirs + rd
-            freed_bytes = freed_bytes + fb
-            if not ok_c then
-                return false, err_c, removed_files, removed_dirs, freed_bytes
+            local should_skip = false
+            if type(skip_files) == "table" and skip_files[entry] == true then
+                local child_attr = stat_fn and stat_fn(child) or nil
+                if child_attr and child_attr.mode == "file" then
+                    should_skip = true
+                end
+            end
+            if not should_skip then
+                local ok_c, err_c, rf, rd, fb = removePathRecursive(child)
+                removed_files = removed_files + rf
+                removed_dirs = removed_dirs + rd
+                freed_bytes = freed_bytes + fb
+                if not ok_c then
+                    return false, err_c, removed_files, removed_dirs, freed_bytes
+                end
             end
         end
     end
@@ -306,6 +324,177 @@ end
 
 function Storage.getOfflineIndexPath(opts)
     return Storage.getZones(opts).state .. "/offline_index.lua"
+end
+
+local function normalizeScreensaverExt(ext)
+    if type(ext) ~= "string" then
+        return "jpg"
+    end
+    local clean = string.lower((ext:gsub("^%s+", ""):gsub("%s+$", ""))):gsub("^%.", "")
+    if clean == "jpg" or clean == "jpeg" then
+        return "jpg"
+    elseif clean == "png" then
+        return "png"
+    elseif clean == "webp" then
+        return "webp"
+    end
+    return "jpg"
+end
+
+local function pathExistsAsFile(path)
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    if lfs then
+        local attr = lfs.attributes(path)
+        return type(attr) == "table" and attr.mode == "file"
+    end
+    local fh = io.open(path, "rb")
+    if not fh then
+        return false
+    end
+    fh:close()
+    return true
+end
+
+function Storage.detectImageExtension(bytes)
+    if type(bytes) ~= "string" then
+        return nil
+    end
+    if #bytes >= 3 and bytes:sub(1, 3) == "\255\216\255" then
+        return "jpg"
+    end
+    if #bytes >= 8 and bytes:sub(1, 8) == "\137PNG\r\n\26\n" then
+        return "png"
+    end
+    if #bytes >= 12 and bytes:sub(1, 4) == "RIFF" and bytes:sub(9, 12) == "WEBP" then
+        return "webp"
+    end
+    return nil
+end
+
+function Storage.getScreensaverCoverPath(ext, opts)
+    return Storage.getZones(opts).cache .. "/screensaver_cover." .. normalizeScreensaverExt(ext)
+end
+
+function Storage.getScreensaverBackupPath(opts)
+    return Storage.getZones(opts).state .. "/screensaver_backup.lua"
+end
+
+function Storage.findActiveScreensaverCover(opts)
+    local cache_dir = Storage.getZones(opts).cache
+    local best_path = nil
+    local best_mtime = nil
+    for i = 1, #SCREENSAVER_COVER_EXTS do
+        local ext = SCREENSAVER_COVER_EXTS[i]
+        local candidate = cache_dir .. "/screensaver_cover." .. ext
+        if lfs then
+            local attr = lfs.attributes(candidate)
+            if attr and attr.mode == "file" and (tonumber(attr.size) or 0) > 0 then
+                local mtime = tonumber(attr.modification) or 0
+                if best_path == nil or mtime > best_mtime then
+                    best_path = candidate
+                    best_mtime = mtime
+                end
+            end
+        else
+            local fh = io.open(candidate, "rb")
+            if fh then
+                local sz = fh:seek("end") or 0
+                fh:close()
+                if sz > 0 then
+                    return candidate
+                end
+            end
+        end
+    end
+    return best_path
+end
+
+-- INVARIANT(§1.4): Validate image magic bytes and write screensaver cover atomically into cache/
+-- before removing stale extension variants so a failed write never destroys the active cover.
+function Storage.saveScreensaverCover(bytes, opts)
+    local ext = Storage.detectImageExtension(bytes)
+    if not ext then
+        return nil, "unsupported_image_format"
+    end
+    local target_path = Storage.getScreensaverCoverPath(ext, opts)
+    local ok, err = Storage.atomicWriteFile(target_path, bytes, opts)
+    if not ok then
+        return nil, err
+    end
+    local removed_any = false
+    for i = 1, #SCREENSAVER_COVER_EXTS do
+        local other_ext = SCREENSAVER_COVER_EXTS[i]
+        if other_ext ~= ext then
+            local stale_path = Storage.getScreensaverCoverPath(other_ext, opts)
+            if pathExistsAsFile(stale_path) then
+                if os.remove(stale_path) then
+                    removed_any = true
+                end
+            end
+        end
+    end
+    if removed_any then
+        local ffi_util = getFfiUtil(opts)
+        if ffi_util and type(ffi_util.fsyncDirectory) == "function" then
+            pcall(ffi_util.fsyncDirectory, parentDir(target_path))
+        end
+    end
+    return target_path, ext
+end
+
+function Storage.saveScreensaverCoverFromFile(src_path, opts)
+    if type(src_path) ~= "string" or src_path == "" then
+        return nil, "invalid_path"
+    end
+    local fh, open_err = io.open(src_path, "rb")
+    if not fh then
+        return nil, open_err or "not_found"
+    end
+    local bytes = fh:read("*a")
+    fh:close()
+    if type(bytes) ~= "string" then
+        return nil, "read_failed"
+    end
+    return Storage.saveScreensaverCover(bytes, opts)
+end
+
+-- INVARIANT(§1.4): Persist host screensaver backup atomically in state/ and refuse overwriting
+-- an existing backup unless opts.force == true (prevents consecutive suspends from clobbering host settings).
+function Storage.saveScreensaverBackup(backup_tbl, opts)
+    if type(backup_tbl) ~= "table" then
+        return false, "expected_table"
+    end
+    local path = Storage.getScreensaverBackupPath(opts)
+    local force = type(opts) == "table" and opts.force == true
+    if not force and pathExistsAsFile(path) then
+        return true, "already_backed_up"
+    end
+    return Storage.atomicWriteLuaTable(path, backup_tbl, opts)
+end
+
+function Storage.loadScreensaverBackup(opts)
+    return Storage.readLuaTable(Storage.getScreensaverBackupPath(opts))
+end
+
+function Storage.removeScreensaverBackup(opts)
+    local path = Storage.getScreensaverBackupPath(opts)
+    if not pathExistsAsFile(path) then
+        return true, nil
+    end
+    local ok, err = os.remove(path)
+    if ok then
+        local ffi_util = getFfiUtil(opts)
+        if ffi_util and type(ffi_util.fsyncDirectory) == "function" then
+            pcall(ffi_util.fsyncDirectory, parentDir(path))
+        end
+        return true, nil
+    end
+    if not pathExistsAsFile(path) then
+        return true, nil
+    end
+    return false, err or "remove_failed"
 end
 
 function Storage.getEpubCachePath(book_id, opts)
@@ -761,11 +950,11 @@ function Storage.pruneCoverCache(opts)
     return result
 end
 
--- INVARIANT(§1.4): Clear volatile cache/ ONLY (covers/ and epub_temp/ including .sdr sidecars);
--- NEVER touch downloads/ or state/.
+-- INVARIANT(§1.4): Clear volatile cache/ ONLY (covers/ and epub_temp/ including .sdr sidecars),
+-- preserving active screensaver_cover.{jpg,png,webp} and NEVER touching downloads/ or state/.
 function Storage.clearTempCache(opts)
     local zones = Storage.getZones(opts)
-    local ok, err, removed_files, removed_dirs, freed_bytes = clearDirectoryContents(zones.cache)
+    local ok, err, removed_files, removed_dirs, freed_bytes = clearDirectoryContents(zones.cache, PRESERVED_CACHE_FILES)
     if not ok then
         return {
             ok = false,

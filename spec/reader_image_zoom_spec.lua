@@ -887,6 +887,159 @@ describe("reader/image_pipeline.lua", function()
             src:free()
         end)
     end)
+
+    describe("Step 6 computeDisplayTarget upscaling & Decision 1B conservative auto-crop", function()
+        it("allows scale > 1.0 in computeDisplayTarget across scale_types while enforcing AT-03 byte budgets", function()
+            -- Step 1 computeBudgetedTarget MUST remain scale <= 1.0 (never upscales small inputs).
+            local b_w, b_h = ImagePipeline.computeBudgetedTarget(600, 800, 1, false, 1404, 1872)
+            assert.are.equal(600, b_w)
+            assert.are.equal(800, b_h)
+
+            -- fit_screen / smart_fit / default: upscales small 600x800 page proportionally to fill 1404x1872.
+            local dw, dh, sc = ImagePipeline.computeDisplayTarget(600, 800, 1, false, 1404, 1872, "fit_screen")
+            assert.are.equal(1404, dw)
+            assert.are.equal(1872, dh)
+            assert.is_true(sc > 2.3 and sc < 2.35)
+
+            local sw, sh, ssc = ImagePipeline.computeDisplayTarget(600, 800, 1, false, 1404, 1872, "smart_fit")
+            assert.are.equal(1404, sw)
+            assert.are.equal(1872, sh)
+            assert.is_true(ssc > 2.3)
+
+            -- fit_width: matches viewport width even when height exceeds viewport height.
+            local fw, fh, fsc = ImagePipeline.computeDisplayTarget(600, 1200, 1, false, 1404, 1872, "fit_width")
+            assert.are.equal(1404, fw)
+            assert.are.equal(2808, fh)
+            assert.is_true(fsc > 2.3)
+
+            -- fit_height: matches viewport height even when width exceeds viewport width.
+            local hw, hh, hsc = ImagePipeline.computeDisplayTarget(1000, 500, 1, false, 1404, 1872, "fit_height")
+            assert.are.equal(3744, hw)
+            assert.are.equal(1872, hh)
+            assert.is_true(hsc > 3.7)
+
+            -- original: keeps 1:1 dimensions when within budget.
+            local ow, oh, osc = ImagePipeline.computeDisplayTarget(600, 800, 1, false, 1404, 1872, "original")
+            assert.are.equal(600, ow)
+            assert.are.equal(800, oh)
+            assert.are.equal(1.0, osc)
+
+            -- Low-RAM color (bpp=3) hard cap: 3744x1872x3 = 21M > 8 MiB -> proportionally clamped!
+            local cw_lo, ch_lo = ImagePipeline.computeDisplayTarget(1000, 500, 3, false, 1404, 1872, "fit_height")
+            assert.is_true(cw_lo * ch_lo * 3 <= ImagePipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM)
+            assert.is_true(cw_lo * ch_lo * 4 <= ImagePipeline.LOWMEM_WORK_MAX_BYTES)
+            assert.is_true(cw_lo < 3744 and ch_lo < 1872)
+
+            -- High-RAM color (bpp=3) hard cap: 3000x3000x3 = 27M > 16 MiB -> clamped to <= 16 MiB!
+            local cw_hi, ch_hi = ImagePipeline.computeDisplayTarget(1000, 1000, 3, true, 3000, 3000, "fit_screen")
+            assert.is_true(cw_hi * ch_hi * 3 <= ImagePipeline.LOWMEM_OUTPUT_BYTES_HIGH_RAM)
+            assert.is_true(cw_hi * ch_hi * 4 <= ImagePipeline.LOWMEM_WORK_MAX_BYTES)
+            assert.is_true((cw_hi * ch_hi) > (cw_lo * ch_lo))
+        end)
+
+        it("upscales auto-cropped pages in Step 6 to fill viewport, records meta, and frees old bb", function()
+            local tracker = makeBufferTracker()
+            local jpeg_bytes = makeJpegHeader(600, 800)
+
+            -- Page with wide white margins -> Step 4 crops to ~400x600 -> Step 6 upscales to fill 1200x1800!
+            local bb, meta, err = ImagePipeline.decodeAndTransform(jpeg_bytes, {
+                fit_max_w = 1200,
+                fit_max_h = 1800,
+                scale_type = "fit_screen",
+                auto_crop = true,
+                want_color = false,
+                _decoders = {
+                    jpeg = function()
+                        local b = tracker.newBuffer(600, 800, 1, 255)
+                        b:fillRect(100, 100, 400, 600, 20)
+                        return b, { orig_w = 600, orig_h = 800, decoder = "mock-jpeg" }
+                    end,
+                },
+            })
+            assert.is_nil(err)
+            assert.is_not_nil(bb)
+            assert.is_true(meta.display_scaled)
+            assert.are.equal(bb:getWidth(), meta.width)
+            assert.are.equal(bb:getHeight(), meta.height)
+            assert.are.equal(bb:getWidth(), meta.out_w)
+            assert.are.equal(bb:getHeight(), meta.out_h)
+            -- Cropped ~402x602 upscales to fill 1200x1800 viewport edge!
+            assert.is_true(bb:getWidth() >= 1190 and bb:getWidth() <= 1200)
+            assert.is_true(bb:getHeight() >= 1790 and bb:getHeight() <= 1800)
+
+            -- Zero-leak check: every intermediate buffer was freed exactly once.
+            for idx = 1, #tracker.all do
+                local item = tracker.all[idx]
+                if item == bb then
+                    assert.are.equal(0, item.free_count)
+                else
+                    assert.are.equal(1, item.free_count)
+                end
+            end
+            bb:free()
+
+            -- scale_type="original" skips upscaling.
+            local tracker_orig = makeBufferTracker()
+            local bb_orig, meta_orig = ImagePipeline.decodeAndTransform(jpeg_bytes, {
+                fit_max_w = 1200,
+                fit_max_h = 1800,
+                scale_type = "original",
+                auto_crop = false,
+                want_color = false,
+                _decoders = {
+                    jpeg = function()
+                        return tracker_orig.newBuffer(600, 800, 1, 100), { orig_w = 600, orig_h = 800 }
+                    end,
+                },
+            })
+            assert.is_false(meta_orig.display_scaled)
+            assert.are.equal(600, bb_orig:getWidth())
+            assert.are.equal(800, bb_orig:getHeight())
+            bb_orig:free()
+        end)
+
+        it("preserves 100% of small printed page numbers outside panels while hugging all 4 edges <= 4px", function()
+            local tracker = makeBufferTracker()
+            -- Simulate a 1200x1600 manga page with large white margins, a main panel,
+            -- AND a small 8x12 printed page number well below the main panel!
+            local bb = tracker.newBuffer(1200, 1600, 1, 255)
+            -- Main panel: x in [120, 1079], y in [140, 1399]
+            bb:fillRect(120, 140, 960, 1260, 30)
+            -- Small printed page number outside panel: x in [596, 603], y in [1470, 1481]
+            bb:fillRect(596, 1470, 8, 12, 15)
+
+            local rect = ImagePipeline.detectAutoCropRect(bb)
+
+            -- 1. Small printed page number MUST be 100% retained inside crop rect!
+            assert.is_true(rect.x <= 596)
+            assert.is_true(rect.x + rect.w >= 604)
+            assert.is_true(rect.y <= 1470)
+            assert.is_true(rect.y + rect.h >= 1482)
+
+            -- 2. Main panel MUST be 100% retained inside crop rect!
+            assert.is_true(rect.x <= 120)
+            assert.is_true(rect.y <= 140)
+            assert.is_true(rect.x + rect.w >= 1080)
+
+            -- 3. All 4 borders MUST hug actual ink tightly to <= 4px (default margin_ratio=0.002)!
+            local left_pad = 120 - rect.x
+            local top_pad = 140 - rect.y
+            local right_pad = (rect.x + rect.w) - 1080
+            local bottom_pad = (rect.y + rect.h) - 1482
+            assert.is_true(left_pad >= 0 and left_pad <= 4, "left_pad=" .. tostring(left_pad))
+            assert.is_true(top_pad >= 0 and top_pad <= 4, "top_pad=" .. tostring(top_pad))
+            assert.is_true(right_pad >= 0 and right_pad <= 4, "right_pad=" .. tostring(right_pad))
+            assert.is_true(bottom_pad >= 0 and bottom_pad <= 4, "bottom_pad=" .. tostring(bottom_pad))
+
+            -- 4. Explicit caller opts.margin_ratio is strictly respected (e.g. margin_ratio = 0 -> exact 0px).
+            local zero_rect = ImagePipeline.detectAutoCropRect(bb, { margin_ratio = 0 })
+            assert.are.equal(120, zero_rect.x)
+            assert.are.equal(140, zero_rect.y)
+            assert.are.equal(1080, zero_rect.x + zero_rect.w)
+            assert.are.equal(1482, zero_rect.y + zero_rect.h)
+            bb:free()
+        end)
+    end)
 end)
 
 -- ============================================================================

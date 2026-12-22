@@ -573,6 +573,99 @@ function ImagePipeline.computeBudgetedTarget(src_w, src_h, target_bpp, is_high_r
     return dst_w, dst_h, needs_lowmem, est_bytes
 end
 
+--- Compute display target dimensions for Step 6 viewport scaling (allows scale > 1.0 upscaling
+--- so small or auto-cropped pages fill screen edges cleanly while strictly obeying AT-03 byte budgets).
+-- @tparam int cur_bw
+-- @tparam int cur_bh
+-- @tparam int target_bpp
+-- @tparam boolean is_high_ram
+-- @tparam number|nil fit_max_w
+-- @tparam number|nil fit_max_h
+-- @tparam string|nil scale_type "fit_screen"|"smart_fit"|"fit_width"|"fit_height"|"original"
+-- @treturn int out_w
+-- @treturn int out_h
+-- @treturn number scale
+function ImagePipeline.computeDisplayTarget(cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type)
+    local sw = math.floor(tonumber(cur_bw) or 0)
+    local sh = math.floor(tonumber(cur_bh) or 0)
+    if sw <= 0 or sh <= 0 then
+        return 0, 0, 1.0
+    end
+
+    local bpp = tonumber(target_bpp) or 1
+    if bpp < 1 then
+        bpp = 1
+    end
+
+    local fw = tonumber(fit_max_w)
+    local fh = tonumber(fit_max_h)
+    local mode = scale_type or "fit_screen"
+
+    local scale = 1.0
+    if mode == "original" then
+        scale = 1.0
+    elseif mode == "fit_width" then
+        if fw and fw > 0 then
+            scale = fw / sw
+        end
+    elseif mode == "fit_height" then
+        if fh and fh > 0 then
+            scale = fh / sh
+        end
+    else
+        -- fit_screen / smart_fit / default: aspect-preserving fit to viewport (allows scale > 1.0).
+        if fw and fw > 0 and fh and fh > 0 then
+            scale = math.min(fw / sw, fh / sh)
+        elseif fw and fw > 0 then
+            scale = fw / sw
+        elseif fh and fh > 0 then
+            scale = fh / sh
+        end
+    end
+
+    local out_w = math.max(1, math.floor(sw * scale + 0.5))
+    local out_h = math.max(1, math.floor(sh * scale + 0.5))
+
+    if mode ~= "original" and mode ~= "fit_width" and mode ~= "fit_height" then
+        if fw and fw >= 1 and out_w > math.floor(fw) then
+            out_w = math.max(1, math.floor(fw))
+        end
+        if fh and fh >= 1 and out_h > math.floor(fh) then
+            out_h = math.max(1, math.floor(fh))
+        end
+    elseif mode == "fit_width" and fw and fw >= 1 then
+        out_w = math.max(1, math.floor(fw))
+    elseif mode == "fit_height" and fh and fh >= 1 then
+        out_h = math.max(1, math.floor(fh))
+    end
+
+    -- Hard AT-03 byte-budget cap across both output bytes and 4bpp working memory.
+    local output_budget = is_high_ram and ImagePipeline.LOWMEM_OUTPUT_BYTES_HIGH_RAM
+        or ImagePipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM
+    local work_bpp = math.max(bpp, 4)
+    local max_pixels_out = math.max(1, math.floor(output_budget / bpp))
+    local max_pixels_work = math.max(1, math.floor(ImagePipeline.LOWMEM_WORK_MAX_BYTES / work_bpp))
+    local max_pixels = math.min(max_pixels_out, max_pixels_work)
+    local budget_bytes = max_pixels * bpp
+
+    local est_out_bytes = out_w * out_h * bpp
+    if est_out_bytes > budget_bytes then
+        local clamp_ratio = math.sqrt(budget_bytes / est_out_bytes)
+        scale = scale * clamp_ratio
+        out_w = math.max(1, math.floor(out_w * clamp_ratio))
+        out_h = math.max(1, math.floor(out_h * clamp_ratio))
+        if (out_w * out_h) > max_pixels then
+            if out_w >= out_h then
+                out_w = math.max(1, math.floor(max_pixels / out_h))
+            else
+                out_h = math.max(1, math.floor(max_pixels / out_w))
+            end
+        end
+    end
+
+    return out_w, out_h, scale
+end
+
 -- ============================================================================
 -- 256-Byte LUT Levels & Invert + Color E-Ink Hue-Preserving Scaling (UD-06)
 -- ============================================================================
@@ -941,8 +1034,9 @@ function ImagePipeline.detectAutoCropRect(bb, opts)
 
     local white_threshold = UTIL.clampInt(o.white_threshold or 242, 1, 255)
     local grid_max = UTIL.clampInt(o.grid_size or 96, 4, 96)
-    local margin_ratio = tonumber(o.margin_ratio) or 0.015
-    if margin_ratio < 0 then
+    local explicit_margin = (o.margin_ratio ~= nil)
+    local margin_ratio = explicit_margin and tonumber(o.margin_ratio) or 0.002
+    if not margin_ratio or margin_ratio < 0 then
         margin_ratio = 0
     elseif margin_ratio > 0.15 then
         margin_ratio = 0.15
@@ -980,15 +1074,171 @@ function ImagePipeline.detectAutoCropRect(bb, opts)
         return fallback_rect
     end
 
-    local half_step_x = math.ceil((rw / cols) * 0.5)
-    local half_step_y = math.ceil((rh / rows) * 0.5)
-    local pad_x = half_step_x + math.max(1, math.floor(rw * margin_ratio + 0.5))
-    local pad_y = half_step_y + math.max(1, math.floor(rh * margin_ratio + 0.5))
+    -- Conservative edge-hugging fine scan (Decision 1B):
+    -- Preserve 100% of ink (including small printed page numbers outside the main panel)
+    -- while tightening all 4 edges to exact ink boundaries before applying a narrow safety margin.
+    local step_x = math.max(1, math.ceil(rw / cols))
+    local step_y = math.max(1, math.ceil(rh / rows))
+    local outer_step = ((rw * rh) > 4000000) and 2 or 1
 
-    local x0 = math.max(0, min_x - pad_x)
-    local y0 = math.max(0, min_y - pad_y)
-    local x1 = math.min(rw, max_x + 1 + pad_x)
-    local y1 = math.min(rh, max_y + 1 + pad_y)
+    local function rowHasInk(ly, x_step)
+        local py = ry + ly
+        for lx = 0, rw - 1, x_step do
+            if samplePixelLuma(bb, info, base_ptr, rx + lx, py, has_bgr) < white_threshold then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function colHasInk(lx, y_start, y_end, y_step)
+        local px = rx + lx
+        for ly = y_start, y_end, y_step do
+            if samplePixelLuma(bb, info, base_ptr, px, ry + ly, has_bgr) < white_threshold then
+                return true
+            end
+        end
+        return false
+    end
+
+    local fine_x0, fine_x1 = min_x, max_x
+    local fine_y0, fine_y1 = min_y, max_y
+
+    -- Refine top edge: outer margin scan (catches tiny headers/page numbers) + 1px narrow band.
+    if min_y > 0 then
+        local band_top = math.max(0, min_y - step_y)
+        local hit_outer = nil
+        if band_top > 0 then
+            for ly = 0, band_top - 1, outer_step do
+                if rowHasInk(ly, outer_step) then
+                    hit_outer = ly
+                    break
+                end
+            end
+        end
+        if hit_outer ~= nil then
+            fine_y0 = hit_outer
+            local ref_start = math.max(0, hit_outer - outer_step + 1)
+            for ly = ref_start, hit_outer do
+                if rowHasInk(ly, 1) then
+                    fine_y0 = ly
+                    break
+                end
+            end
+        else
+            for ly = band_top, min_y - 1 do
+                if rowHasInk(ly, 1) then
+                    fine_y0 = ly
+                    break
+                end
+            end
+        end
+    end
+
+    -- Refine bottom edge: outer margin scan (catches tiny printed page numbers) + 1px narrow band.
+    if max_y < rh - 1 then
+        local band_bot = math.min(rh - 1, max_y + step_y)
+        local hit_outer = nil
+        if band_bot < rh - 1 then
+            for ly = rh - 1, band_bot + 1, -outer_step do
+                if rowHasInk(ly, outer_step) then
+                    hit_outer = ly
+                    break
+                end
+            end
+        end
+        if hit_outer ~= nil then
+            fine_y1 = hit_outer
+            local ref_end = math.min(rh - 1, hit_outer + outer_step - 1)
+            for ly = ref_end, hit_outer, -1 do
+                if rowHasInk(ly, 1) then
+                    fine_y1 = ly
+                    break
+                end
+            end
+        else
+            for ly = band_bot, max_y + 1, -1 do
+                if rowHasInk(ly, 1) then
+                    fine_y1 = ly
+                    break
+                end
+            end
+        end
+    end
+
+    -- Refine left edge over [fine_y0, fine_y1].
+    if min_x > 0 then
+        local band_left = math.max(0, min_x - step_x)
+        local hit_outer = nil
+        if band_left > 0 then
+            for lx = 0, band_left - 1, outer_step do
+                if colHasInk(lx, fine_y0, fine_y1, outer_step) then
+                    hit_outer = lx
+                    break
+                end
+            end
+        end
+        if hit_outer ~= nil then
+            fine_x0 = hit_outer
+            local ref_start = math.max(0, hit_outer - outer_step + 1)
+            for lx = ref_start, hit_outer do
+                if colHasInk(lx, fine_y0, fine_y1, 1) then
+                    fine_x0 = lx
+                    break
+                end
+            end
+        else
+            for lx = band_left, min_x - 1 do
+                if colHasInk(lx, fine_y0, fine_y1, 1) then
+                    fine_x0 = lx
+                    break
+                end
+            end
+        end
+    end
+
+    -- Refine right edge over [fine_y0, fine_y1].
+    if max_x < rw - 1 then
+        local band_right = math.min(rw - 1, max_x + step_x)
+        local hit_outer = nil
+        if band_right < rw - 1 then
+            for lx = rw - 1, band_right + 1, -outer_step do
+                if colHasInk(lx, fine_y0, fine_y1, outer_step) then
+                    hit_outer = lx
+                    break
+                end
+            end
+        end
+        if hit_outer ~= nil then
+            fine_x1 = hit_outer
+            local ref_end = math.min(rw - 1, hit_outer + outer_step - 1)
+            for lx = ref_end, hit_outer, -1 do
+                if colHasInk(lx, fine_y0, fine_y1, 1) then
+                    fine_x1 = lx
+                    break
+                end
+            end
+        else
+            for lx = band_right, max_x + 1, -1 do
+                if colHasInk(lx, fine_y0, fine_y1, 1) then
+                    fine_x1 = lx
+                    break
+                end
+            end
+        end
+    end
+
+    local pad_x = (margin_ratio == 0) and 0 or math.max(1, math.floor(rw * margin_ratio + 0.5))
+    local pad_y = (margin_ratio == 0) and 0 or math.max(1, math.floor(rh * margin_ratio + 0.5))
+    if not explicit_margin then
+        pad_x = math.min(4, pad_x)
+        pad_y = math.min(4, pad_y)
+    end
+
+    local x0 = math.max(0, fine_x0 - pad_x)
+    local y0 = math.max(0, fine_y0 - pad_y)
+    local x1 = math.min(rw, fine_x1 + 1 + pad_x)
+    local y1 = math.min(rh, fine_y1 + 1 + pad_y)
     local cw = x1 - x0
     local ch = y1 - y0
 
@@ -1320,6 +1570,12 @@ function ImagePipeline.scaleBlitbufferCopy(bb, dst_w, dst_h)
         local ok_sc, scaled = pcall(function()
             return type(bb.scale) == "function" and bb:scale(tw, th) or nil
         end)
+        if not (ok_sc and scaled ~= nil) then
+            local RenderImage = safeRequire("ui/renderimage")
+            if type(RenderImage) == "table" and type(RenderImage.scaleBlitBuffer) == "function" then
+                ok_sc, scaled = pcall(RenderImage.scaleBlitBuffer, RenderImage, bb, tw, th, false)
+            end
+        end
         if ok_sc and scaled ~= nil then
             UTIL.safeFree(out)
             out = scaled
@@ -3037,14 +3293,21 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
     local probed_w, probed_h = ImagePipeline.probeDimensions(bytes)
 
     -- Compute decode target box (preserve resolution for half_rect / rotation; strictly nil when skip_fit).
-    local dec_max_w = o.max_w
-    local dec_max_h = o.max_h
-    if skip_fit then
+    local raw_req_w = o.max_w or o.fit_max_w
+    local raw_req_h = o.max_h or o.fit_max_h
+    local dec_max_w = raw_req_w
+    local dec_max_h = raw_req_h
+    if skip_fit or o.scale_type == "original" then
         dec_max_w = nil
         dec_max_h = nil
     else
+        if o.scale_type == "fit_width" then
+            dec_max_h = nil
+        elseif o.scale_type == "fit_height" then
+            dec_max_w = nil
+        end
         if rotate_deg == 90 or rotate_deg == 270 then
-            dec_max_w, dec_max_h = o.max_h, o.max_w
+            dec_max_w, dec_max_h = dec_max_h, dec_max_w
         end
         if type(o.half_rect) == "table" and dec_max_w then
             local hr_ratio = 0.5
@@ -3134,21 +3397,39 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
             })
         end
 
-        -- Step 6: Scale to display target (ONLY when not skip_fit), THEN rotate_deg.
+        -- Step 6: Viewport aspect-preserving display scale (allows scale > 1.0 upscaling after
+        -- auto-crop while staying within AT-03 byte budgets; skipped when applied_ops.fitted/dithered),
+        -- THEN rotate_deg.
         local target_bpp = want_color and 3 or 1
         local used_lowmem = (dec_meta and dec_meta.used_lowmem == true) or false
+        local display_scaled = false
         if not skip_fit then
-            local fit_max_w = (rotate_deg == 90 or rotate_deg == 270) and o.max_h or o.max_w
-            local fit_max_h = (rotate_deg == 90 or rotate_deg == 270) and o.max_w or o.max_h
+            local raw_fit_w = o.fit_max_w or o.max_w
+            local raw_fit_h = o.fit_max_h or o.max_h
+            local fit_max_w = (rotate_deg == 90 or rotate_deg == 270) and raw_fit_h or raw_fit_w
+            local fit_max_h = (rotate_deg == 90 or rotate_deg == 270) and raw_fit_w or raw_fit_h
             local cur_bw, cur_bh = bb:getWidth(), bb:getHeight()
-            local dst_w, dst_h, step_lowmem = ImagePipeline.computeBudgetedTarget(
-                cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h
-            )
-            if step_lowmem then
-                used_lowmem = true
+            local scale_type = o.scale_type
+            local dst_w, dst_h
+            if (fit_max_w or fit_max_h) and scale_type ~= "original" then
+                dst_w, dst_h = ImagePipeline.computeDisplayTarget(
+                    cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type
+                )
+            else
+                local step_lowmem
+                dst_w, dst_h, step_lowmem = ImagePipeline.computeBudgetedTarget(
+                    cur_bw, cur_bh, target_bpp, is_high_ram,
+                    (scale_type == "original") and nil or fit_max_w,
+                    (scale_type == "original") and nil or fit_max_h
+                )
+                if step_lowmem then
+                    used_lowmem = true
+                end
             end
             if dst_w > 0 and dst_h > 0 and (dst_w ~= cur_bw or dst_h ~= cur_bh) then
+                -- INVARIANT(§1.1): UTIL.scaleBlitbuffer immediately frees superseded bb on replacement.
                 bb = UTIL.scaleBlitbuffer(bb, dst_w, dst_h)
+                display_scaled = true
             end
         end
 
@@ -3156,13 +3437,17 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
             bb = UTIL.rotateBlitbuffer(bb, rotate_deg)
         end
 
+        local final_w, final_h = bb:getWidth(), bb:getHeight()
         local meta = {
             format = fmt,
             orig_w = orig_w,
             orig_h = orig_h,
             orig_aspect = orig_aspect,
-            out_w = bb:getWidth(),
-            out_h = bb:getHeight(),
+            out_w = final_w,
+            out_h = final_h,
+            width = final_w,
+            height = final_h,
+            display_scaled = display_scaled,
             crop_rect = { x = work_rect.x, y = work_rect.y, w = work_rect.w, h = work_rect.h },
             skipped_ops = skipped_ops,
             used_lowmem = used_lowmem,

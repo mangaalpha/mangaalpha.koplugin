@@ -422,6 +422,7 @@ end
 function NativeEpubBridge.new(opts)
     opts = type(opts) == "table" and opts or {}
     return setmetatable({
+        plugin = opts.plugin,
         storage = opts.storage or Storage,
         storage_opts = opts.storage_opts,
         launcher = opts.launcher or Launcher,
@@ -868,6 +869,7 @@ function NativeEpubBridge:_handleEndOfBook(session)
             index = session.next_index,
             series = session.series,
             series_id = session.series_id,
+            plugin = session.plugin,
             api_client = session.api_client,
             api_client_factory = session.api_client_factory,
             _reused_owned_api_client = transferred_owned,
@@ -893,6 +895,29 @@ function NativeEpubBridge:_handleEndOfBook(session)
     return false
 end
 
+function NativeEpubBridge:_syncScreensaverCover(session, plugin)
+    if type(session) ~= "table" or session._screensaver_synced == true then
+        return false
+    end
+    local target_plugin = (type(plugin) == "table" and plugin) or session.plugin or self.plugin
+    if type(target_plugin) ~= "table" or type(target_plugin.updateActiveScreensaverCover) ~= "function" then
+        return false
+    end
+    local api_client = session.api_client or self.api_client
+    local pool = (type(api_client) == "table" and api_client.pool) or nil
+    local ok = pcall(target_plugin.updateActiveScreensaverCover, target_plugin, {
+        book_id = session.book_id,
+        series_id = session.series_id,
+        api_client = api_client,
+        pool = pool,
+    })
+    if ok then
+        session._screensaver_synced = true
+        return true
+    end
+    return false
+end
+
 function NativeEpubBridge:_handoffToReaderUI(session, cb)
     self:_cancelProgressTimer()
     local prev_session = self._active_session
@@ -901,6 +926,8 @@ function NativeEpubBridge:_handoffToReaderUI(session, cb)
     end
     session.handed_off = true
     self._active_session = session
+
+    self:_syncScreensaverCover(session, session.plugin)
 
     local launcher = session.launcher or self.launcher
     if launcher and type(launcher.setReturnToBookshelf) == "function" then
@@ -989,6 +1016,7 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         series_id = series_id,
         series = ctx.series,
         book = book,
+        plugin = ctx.plugin or self.plugin,
         epub_path = epub_path,
         remote_pages = resolveRemotePages(book),
         books = ctx.books,
@@ -1014,6 +1042,7 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         last_percent = 0,
         last_completed = false,
         has_progress = false,
+        _screensaver_synced = false,
     }
 
     if file_exists_fn(epub_path) then
@@ -1052,6 +1081,8 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         self:_handoffToReaderUI(session, cb)
     end, ctx.on_progress)
 end
+
+NativeEpubBridge.openOnlineEpub = NativeEpubBridge.openEpub
 
 -- ============================================================================
 -- ReaderUI Document Lifecycle Hooks (forwarded from main.lua:_forwardEpubEvent)
@@ -1095,6 +1126,7 @@ function NativeEpubBridge:onReaderReady(plugin)
         return nil
     end
     session.reader_ready = true
+    self:_syncScreensaverCover(session, plugin)
     if type(plugin) == "table" and type(plugin.ui) == "table" then
         self:_attachEndOfBookListener(plugin.ui, plugin, session)
     end

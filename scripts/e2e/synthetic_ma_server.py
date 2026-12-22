@@ -115,6 +115,10 @@ def build_bw_manga_page_png(width: int, height: int, page_idx: int) -> bytes:
     half_r = inner - gutter - half_l
 
     row_margin = _solid_row(width, white)
+    pg_w = 18
+    pg_l = (width - pg_w) // 2
+    pg_r = width - pg_l - pg_w
+    row_printed_page_num = _segmented_row([(pg_l, white), (pg_w, black), (pg_r, white)])
     row_frame = _segmented_row([(margin, white), (inner, black), (margin, white)])
     row_box = _segmented_row([
         (margin, white),
@@ -136,6 +140,10 @@ def build_bw_manga_page_png(width: int, height: int, page_idx: int) -> bytes:
     ])
 
     def row_fn(y: int, _w: int, h: int) -> bytes:
+        # Place a small printed page-number mark inside the bottom margin (y = h-22..h-14)
+        # so conservative edge-hugging auto-crop must preserve printed page numbers without clipping.
+        if h - 22 <= y <= h - 14:
+            return row_printed_page_num
         if y < margin or y >= h - margin:
             return row_margin
         if y < margin + 6 or y >= h - margin - 6:

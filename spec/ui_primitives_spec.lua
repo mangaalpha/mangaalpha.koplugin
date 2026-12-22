@@ -926,6 +926,107 @@ describe("ui.modal_sheet paginateBlocks, MonoDialog, factories, and MonoBottomSh
         assert.is_true(sheet:onKeyPress("Back"))
         assert.is_true(closed)
     end)
+
+    it("repaints immediately on setBlocks/setPinnedBlocks, locks fixed_height across pages/tabs, and dirties all on close", function()
+        local dirty_calls = {}
+        local fake_ui = {
+            show = function() end,
+            close = function() end,
+            setDirty = function(_self, target, mode)
+                dirty_calls[#dirty_calls + 1] = { target = target, mode = mode }
+            end,
+        }
+
+        -- Build 15 blocks so page 1 has 6 items, page 2 has 6 items, page 3 has 3 items.
+        local function makeBlocks(n)
+            local list = {}
+            for i = 1, n do
+                list[i] = Theme.MonoToggleRow:new{
+                    title = "设置项 " .. i,
+                    height = 44,
+                    width = 572,
+                }
+            end
+            return list
+        end
+
+        local pinned1 = Theme.MonoHeader:new{ title = "阅读模式", width = 572 }
+        local pinned2 = Theme.MonoHeader:new{ title = "色彩滤镜", width = 572 }
+
+        -- 1. Default fixed_height = true: page 1 (6 items) -> page 3 (3 items) keeps sy and h constant.
+        local sheet = ModalSheet.MonoBottomSheet:new{
+            title = "阅读设置",
+            pinned_blocks = { pinned1 },
+            blocks = makeBlocks(15),
+            width = 600,
+            max_height = 480,
+            ui_manager = fake_ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+        }
+        sheet._shown_on_ui = fake_ui
+        assert.is_true(sheet.fixed_height)
+        assert.are.equal(0, #dirty_calls) -- init does not emit spurious setDirty
+
+        local bb = makeMockBlitbuffer(600, 800)
+        sheet:paintTo(bb, 0, 0)
+        local p1_y = sheet.sheet_dimen.y
+        local p1_h = sheet.sheet_dimen.h
+        local p1_count = #sheet:getCurrentPageBlocks()
+        assert.is_true(sheet:getPageCount() >= 3)
+
+        sheet:setPage(sheet:getPageCount())
+        sheet:paintTo(bb, 0, 0)
+        assert.is_true(#sheet:getCurrentPageBlocks() < p1_count)
+        assert.are.equal(p1_y, sheet.sheet_dimen.y)
+        assert.are.equal(p1_h, sheet.sheet_dimen.h)
+        assert.are.equal(1, #dirty_calls)
+        assert.are.equal(sheet, dirty_calls[1].target)
+        assert.are.equal("ui", dirty_calls[1].mode)
+
+        -- setPinnedBlocks & setBlocks (switching tab to fewer items) immediately trigger setDirty and keep height fixed.
+        sheet:setPinnedBlocks({ pinned2 })
+        assert.are.equal(2, #dirty_calls)
+        assert.are.equal(sheet, dirty_calls[2].target)
+        assert.are.equal("ui", dirty_calls[2].mode)
+
+        sheet:setBlocks(makeBlocks(2), true)
+        assert.are.equal(3, #dirty_calls)
+        assert.are.equal(sheet, dirty_calls[3].target)
+        assert.are.equal("ui", dirty_calls[3].mode)
+        assert.are.equal(p1_y, sheet.sheet_dimen.y)
+        assert.are.equal(p1_h, sheet.sheet_dimen.h)
+
+        -- Closing sheet always dirties "all" so underlying page is cleanly restored.
+        sheet:close()
+        assert.are.equal(4, #dirty_calls)
+        assert.are.equal("all", dirty_calls[4].target)
+        assert.are.equal("ui", dirty_calls[4].mode)
+
+        -- 2. Explicit fixed_height = false: shrinking height triggers "all" dirty repaint as safety net.
+        local dyn_dirty = {}
+        local dyn_ui = {
+            close = function() end,
+            setDirty = function(_self, target, mode)
+                dyn_dirty[#dyn_dirty + 1] = { target = target, mode = mode }
+            end,
+        }
+        local dyn_sheet = ModalSheet.MonoBottomSheet:new{
+            title = "动态抽屉",
+            blocks = makeBlocks(15),
+            width = 600,
+            max_height = 480,
+            fixed_height = false,
+            ui_manager = dyn_ui,
+            screen = { w = 600, h = 800, dpi = 167 },
+        }
+        dyn_sheet._shown_on_ui = dyn_ui
+        local tall_h = dyn_sheet.sheet_dimen.h
+        dyn_sheet:setBlocks(makeBlocks(1), true)
+        assert.is_true(dyn_sheet.sheet_dimen.h < tall_h)
+        assert.are.equal(1, #dyn_dirty)
+        assert.are.equal("all", dyn_dirty[1].target)
+        assert.are.equal("ui", dyn_dirty[1].mode)
+    end)
 end)
 
 describe("KOReader two-arg InputContainer:onGesture(nil, ev) dispatch regressions", function()

@@ -757,11 +757,11 @@ def main(argv: list[str] | None = None) -> int:
                 "expected_texts": [],
             })
 
-            # Shot 4: Back (dismiss chrome) -> Back (close reader) -> Back (close detail) -> tap [设置] (x=86.5%, y=2.4%)
+            # Shot 4: Back (dismiss chrome) -> Back (close reader) -> Back (close detail) -> tap 6th bottom Tab [设置] (x=91.7%, y=97.5%)
             for _ in range(3):
                 run_adb(adb_bin, serial, ["shell", "input", "keyevent", "4"], timeout=15, check=False)
                 time.sleep(1.2)
-            send_real_tap(adb_bin, serial, int(sw * 0.865), int(sh * 0.024))
+            send_real_tap(adb_bin, serial, int(sw * 0.917), int(sh * 0.975))
             time.sleep(2.5)
             if watchdog.has_crash():
                 raise RuntimeError("KOReader crashed opening Bookshelf Settings view")
@@ -773,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
                 "step": "android_settings",
                 "platform": "android",
                 "profile": args.slot_name,
-                "expected_texts": [],
+                "expected_texts": ["搜索漫画", "退出 MangaAlpha"],
             })
 
         if watchdog.has_crash():

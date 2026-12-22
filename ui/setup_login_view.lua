@@ -241,7 +241,8 @@ function H.resolveProxy(injected, mod_name, fallback)
     return setmetatable({}, {
         __index = function(_tbl, key)
             local val = primary[key]
-            if val ~= nil then
+            -- Use type(val) ~= "nil" so LuaJIT FFI cdata (e.g. Color8) never invokes __eq(cdata, nil).
+            if type(val) ~= "nil" then
                 return val
             end
             return fallback[key]

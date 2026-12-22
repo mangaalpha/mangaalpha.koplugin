@@ -703,4 +703,78 @@ describe("Live E2E & Fuzz Runtime Regressions", function()
             assert.are.equal(0, ri_calls)
         end)
     end)
+
+    describe("Bug #19: v0.1.0 Polish — MonoBottomSheet repaint/fixed_height, 6-Tab status bar, and 7.8-inch DetailView", function()
+        it("keeps MonoBottomSheet fixed_height, repaints on setBlocks, and fits 6 covers on 7.8-inch DetailView", function()
+            package.loaded["ui/theme"] = nil
+            local Theme = loadFresh("ui.theme")
+            package.loaded["ui/theme"] = Theme
+            local Widgets = loadFresh("ui/widgets")
+            local ModalSheet = loadFresh("ui/modal_sheet")
+            local DetailView = loadFresh("ui/detail_view")
+            local EinkShell = loadFresh("ui/eink_shell")
+
+            local dirty_targets = {}
+            local fake_ui = {
+                setDirty = function(_u, target) dirty_targets[#dirty_targets + 1] = target end,
+                close = function() end,
+                scheduleIn = function() end,
+                unschedule = function() end,
+            }
+
+            local blocks = {}
+            for i = 1, 9 do
+                blocks[i] = Theme.MonoToggleRow:new{ title = "项 " .. i, height = 44, width = 560 }
+            end
+            local sheet = ModalSheet.MonoBottomSheet:new{
+                title = "阅读设置",
+                blocks = blocks,
+                width = 600,
+                max_height = 420,
+                ui_manager = fake_ui,
+                screen = { w = 600, h = 800, dpi = 167 },
+            }
+            local sy1 = sheet.sheet_dimen.y
+            local sh1 = sheet.sheet_dimen.h
+            sheet:setBlocks({ blocks[1], blocks[2] }, true)
+            assert.are.equal(sy1, sheet.sheet_dimen.y)
+            assert.are.equal(sh1, sheet.sheet_dimen.h)
+            assert.are.equal(sheet, dirty_targets[#dirty_targets])
+            sheet:close()
+            assert.are.equal("all", dirty_targets[#dirty_targets])
+
+            -- Simulate 300-DPI CJK font metrics on 7.8-inch Kobo Aura ONE (1404x1872).
+            local orig_measure = Theme.measureText
+            Theme.measureText = function(text, size_pt)
+                local pt = tonumber(size_pt) or 16
+                return math.ceil(#tostring(text or "") * pt * 0.9), math.ceil(pt * 2.3)
+            end
+            local dv = DetailView:new{
+                series_id = "s-aura",
+                series = {
+                    id = "s-aura",
+                    booksCount = 6,
+                    metadata = { title = "AuraONE", summary = "第一行简介\n第二行简介" },
+                },
+                screen = {
+                    getWidth = function() return 1404 end,
+                    getHeight = function() return 1872 end,
+                    getDPI = function() return 300 end,
+                },
+                theme = Theme,
+                widgets = Widgets,
+            }
+            Theme.measureText = orig_measure
+            assert.are.equal(3, dv.grid_layout.cols)
+            assert.are.equal(2, dv.grid_layout.rows)
+            assert.are.equal(6, dv.grid_layout.page_size)
+
+            -- EinkShell exposes 6 Tabs including embedded settings and top status bar.
+            assert.are.equal(6, #EinkShell.TABS)
+            assert.are.equal("settings", EinkShell.TABS[6])
+            package.loaded["ui/theme"] = nil
+            package.loaded["ui.theme"] = nil
+            loadFresh("ui.theme")
+        end)
+    end)
 end)

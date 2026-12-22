@@ -1244,4 +1244,269 @@ describe("main.lua (MangaAlpha plugin entrypoint)", function()
         reader_plugin:onCloseDocument()
         reader_plugin:onSuspend()
     end)
+
+    it("manages lockscreen manga cover lifecycle, crash recovery, consecutive-suspend guard, and cover updates", function()
+        local lfs = require("lfs")
+        local RealStorage = require("storage")
+
+        local tmp_base = os.tmpname()
+        os.remove(tmp_base)
+        local tmp_dir = tmp_base .. "_main_lockscreen"
+        assert(lfs.mkdir(tmp_dir))
+
+        local function rmTree(p)
+            local stat_fn = lfs.symlinkattributes or lfs.attributes
+            local attr = stat_fn(p)
+            if not attr then
+                return
+            end
+            if attr.mode ~= "directory" then
+                os.remove(p)
+                return
+            end
+            for entry in lfs.dir(p) do
+                if entry ~= "." and entry ~= ".." then
+                    rmTree(p .. "/" .. entry)
+                end
+            end
+            lfs.rmdir(p)
+        end
+
+        local function makeReaderSettings(initial)
+            local data = {}
+            for k, v in pairs(initial or {}) do
+                data[k] = v
+            end
+            return {
+                _data = data,
+                has = function(_self, key)
+                    return data[key] ~= nil
+                end,
+                readSetting = function(_self, key)
+                    return data[key]
+                end,
+                saveSetting = function(_self, key, val)
+                    data[key] = val
+                end,
+                delSetting = function(_self, key)
+                    data[key] = nil
+                end,
+            }
+        end
+
+        local ok_test, test_err = pcall(function()
+            local storage_opts = {
+                data_dir = tmp_dir .. "/data",
+                settings_dir = tmp_dir .. "/settings",
+                ffi_util = false,
+            }
+            assert(RealStorage.ensureZones(storage_opts))
+
+            local jpg1 = "\255\216\255\224\000\016JFIFcover-1"
+            local png2 = "\137PNG\r\n\26\n\000\000\000\rIHDRcover-2"
+            local webp3 = "RIFF\020\000\000\000WEBPVP8 cover-3"
+
+            -- 1. Crash/power-loss fallback restore inside MangaAlpha:init().
+            local host_settings = makeReaderSettings({
+                lastfile = "/mnt/onboard/host-novel.epub",
+                screensaver_type = "document_cover",
+                screensaver_document_cover = "/stale/screensaver_cover.jpg",
+                screensaver_cover_prefix = "stale_prefix",
+            })
+            assert.is_true(RealStorage.saveScreensaverBackup({
+                had_type = true,
+                screensaver_type = "random_image",
+                had_cover = false,
+                had_prefix = true,
+                screensaver_cover_prefix = "orig_prefix",
+            }, storage_opts))
+
+            installMocks()
+            local MangaAlpha = require("main")
+            local plugin = MangaAlpha:new{
+                path = "/plugins/mangaalpha.koplugin",
+                ui = {},
+                storage = RealStorage,
+                storage_opts = storage_opts,
+                reader_settings = host_settings,
+                device_id = "kobo-test-1",
+            }
+
+            -- init() MUST immediately restore host screensaver settings & remove stale backup without touching lastfile.
+            assert.are.equal("random_image", host_settings._data.screensaver_type)
+            assert.is_nil(host_settings._data.screensaver_document_cover)
+            assert.are.equal("orig_prefix", host_settings._data.screensaver_cover_prefix)
+            assert.are.equal("/mnt/onboard/host-novel.epub", host_settings._data.lastfile)
+            assert.is_nil(RealStorage.loadScreensaverBackup(storage_opts))
+
+            -- 2. Device pref defaults (nil -> true) and explicit false override.
+            assert.is_true(plugin:isLockscreenCoverEnabled())
+            assert.is_true(plugin:isKeepWifiAliveEnabled())
+            local cfg = RealStorage.loadConfig(storage_opts)
+            local node = RealStorage.ensureDeviceNode(cfg, "kobo-test-1", {})
+            node.device_prefs.lockscreen_manga_cover = false
+            node.device_prefs.keep_wifi_alive = false
+            assert.is_true(RealStorage.saveConfig(cfg, storage_opts))
+            assert.is_false(plugin:isLockscreenCoverEnabled())
+            assert.is_false(plugin:isKeepWifiAliveEnabled())
+
+            node.device_prefs.lockscreen_manga_cover = true
+            node.device_prefs.keep_wifi_alive = true
+            assert.is_true(RealStorage.saveConfig(cfg, storage_opts))
+            assert.is_true(plugin:isLockscreenCoverEnabled())
+            assert.is_true(plugin:isKeepWifiAliveEnabled())
+
+            -- 3. updateActiveScreensaverCover: bytes, file_path, local cache, async book download & series fallback.
+            local saved_p1, saved_ext1 = plugin:updateActiveScreensaverCover({ bytes = jpg1 })
+            assert.are.equal("jpg", saved_ext1)
+            assert.are.equal(RealStorage.getScreensaverCoverPath("jpg", storage_opts), saved_p1)
+
+            local local_src = tmp_dir .. "/from_file.png"
+            local fh_src = assert(io.open(local_src, "wb"))
+            fh_src:write(png2)
+            fh_src:close()
+            local saved_p2, saved_ext2 = plugin:updateActiveScreensaverCover({ file_path = local_src })
+            assert.are.equal("png", saved_ext2)
+            assert.are.equal(RealStorage.getScreensaverCoverPath("png", storage_opts), saved_p2)
+
+            -- Local book cover cache hit.
+            local cached_book_cover = RealStorage.getCoverCachePath("book", "bk-cached", storage_opts)
+            local fh_bk = assert(io.open(cached_book_cover, "wb"))
+            fh_bk:write(webp3)
+            fh_bk:close()
+            local saved_p3, saved_ext3 = plugin:updateActiveScreensaverCover({ book_id = "bk-cached" })
+            assert.are.equal("webp", saved_ext3)
+            assert.are.equal(RealStorage.getScreensaverCoverPath("webp", storage_opts), saved_p3)
+
+            -- Async book thumbnail miss -> falls back to series thumbnail on 404.
+            local async_reqs = {}
+            local fake_pool = {
+                enqueue = function(_self, req, cb)
+                    async_reqs[#async_reqs + 1] = req
+                    if req.url:find("/api/v1/books/bk-miss/thumbnail?placeholder=0", 1, true) then
+                        cb({ ok = false, status = 404, body = "" })
+                    elseif req.url:find("/api/v1/series/ser-fb/thumbnail?placeholder=0", 1, true) then
+                        cb({ ok = true, status = 200, body = jpg1 })
+                    end
+                end,
+            }
+            local fake_client = {
+                server_url = "https://manga.example.com",
+                api_key = "fk115_demo_01",
+                device_id = "kobo-test-1",
+                insecure_tls = true,
+                pool = fake_pool,
+            }
+            plugin:updateActiveScreensaverCover({
+                book_id = "bk-miss",
+                series_id = "ser-fb",
+                api_client = fake_client,
+                pool = fake_pool,
+            })
+            assert.are.equal(2, #async_reqs)
+            assert.are.equal("https://manga.example.com/api/v1/books/bk-miss/thumbnail?placeholder=0", async_reqs[1].url)
+            assert.are.equal("prefetch", async_reqs[1].lane)
+            assert.are.equal("https://manga.example.com/api/v1/series/ser-fb/thumbnail?placeholder=0", async_reqs[2].url)
+            assert.are.equal(RealStorage.getScreensaverCoverPath("jpg", storage_opts),
+                RealStorage.findActiveScreensaverCover(storage_opts))
+
+            -- 4. Inactive plugin stack MUST NOT hijack host screensaver on onSuspend.
+            assert.is_false(plugin:isPluginStackActive())
+            assert.is_nil(plugin:onSuspend())
+            assert.are.equal("random_image", host_settings._data.screensaver_type)
+            assert.is_nil(host_settings._data.screensaver_document_cover)
+
+            -- 5. Active shell -> onSuspend applies cover, forwards onSuspend, consecutive suspend keeps original backup.
+            local shell_events = {}
+            local mock_shell = {
+                _closed = false,
+                device_id = "kobo-test-1",
+                onSuspend = function()
+                    shell_events[#shell_events + 1] = "suspend"
+                end,
+                onResume = function()
+                    shell_events[#shell_events + 1] = "resume"
+                end,
+            }
+            plugin._active_shell = mock_shell
+            assert.is_true(plugin:isPluginStackActive())
+
+            assert.is_nil(plugin:onSuspend())
+            assert.are.equal("document_cover", host_settings._data.screensaver_type)
+            assert.are.equal(RealStorage.getScreensaverCoverPath("jpg", storage_opts),
+                host_settings._data.screensaver_document_cover)
+            assert.are.equal("/mnt/onboard/host-novel.epub", host_settings._data.lastfile)
+            assert.are.same({ "suspend" }, shell_events)
+
+            -- Change active cover and trigger a second consecutive suspend before resume:
+            -- backup MUST retain original host "random_image", NOT "document_cover"!
+            plugin:updateActiveScreensaverCover({ bytes = png2 })
+            assert.is_nil(plugin:onSuspend())
+            assert.are.equal(RealStorage.getScreensaverCoverPath("png", storage_opts),
+                host_settings._data.screensaver_document_cover)
+            local bk_mid = RealStorage.loadScreensaverBackup(storage_opts)
+            assert.are.equal("random_image", bk_mid.screensaver_type)
+            assert.is_false(bk_mid.had_cover)
+
+            -- 6. onResume restores host settings, deletes backup, and forwards onResume to shell.
+            assert.is_nil(plugin:onResume())
+            assert.are.equal("random_image", host_settings._data.screensaver_type)
+            assert.is_nil(host_settings._data.screensaver_document_cover)
+            assert.are.equal("orig_prefix", host_settings._data.screensaver_cover_prefix)
+            assert.is_nil(RealStorage.loadScreensaverBackup(storage_opts))
+            assert.are.same({ "suspend", "suspend", "resume" }, shell_events)
+
+            -- 7. onShellClosed clears _active_shell and restores any active screensaver backup.
+            assert.is_nil(plugin:onSuspend())
+            assert.are.equal("document_cover", host_settings._data.screensaver_type)
+            plugin:onShellClosed(mock_shell)
+            assert.is_nil(plugin._active_shell)
+            assert.is_false(plugin:isPluginStackActive())
+            assert.are.equal("random_image", host_settings._data.screensaver_type)
+            assert.is_nil(host_settings._data.screensaver_document_cover)
+
+            -- 8. Active online EPUB ReaderUI session also counts as active plugin stack (while local book does NOT).
+            local epub_plugin = MangaAlpha:new{
+                path = "/plugins/mangaalpha.koplugin",
+                ui = { document = { file = "/cache/epub_temp/b1.epub" } },
+                storage = RealStorage,
+                storage_opts = storage_opts,
+                reader_settings = host_settings,
+                device_id = "kobo-test-1",
+                native_epub_bridge = {
+                    getActiveSession = function()
+                        return { epub_path = "/cache/epub_temp/b1.epub", closing = false }
+                    end,
+                },
+            }
+            assert.is_true(epub_plugin:isPluginStackActive())
+
+            local local_doc_plugin = MangaAlpha:new{
+                path = "/plugins/mangaalpha.koplugin",
+                ui = { document = { file = "/mnt/onboard/other-local.epub" } },
+                storage = RealStorage,
+                storage_opts = storage_opts,
+                reader_settings = host_settings,
+                device_id = "kobo-test-1",
+                native_epub_bridge = {
+                    getActiveSession = function()
+                        return { epub_path = "/cache/epub_temp/b1.epub", closing = false }
+                    end,
+                },
+            }
+            assert.is_false(local_doc_plugin:isPluginStackActive())
+
+            -- 9. onCloseWidget restores backup without calling HttpWorker.closeAll().
+            plugin._active_shell = mock_shell
+            assert.is_nil(plugin:onSuspend())
+            assert.are.equal("document_cover", host_settings._data.screensaver_type)
+            plugin:onCloseWidget()
+            assert.are.equal("random_image", host_settings._data.screensaver_type)
+            assert.is_nil(host_settings._data.screensaver_document_cover)
+            assert.are.equal(0, env.http_close_all_count)
+        end)
+
+        rmTree(tmp_dir)
+        assert.is_true(ok_test, tostring(test_err))
+    end)
 end)

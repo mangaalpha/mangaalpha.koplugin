@@ -859,8 +859,9 @@ function Util.buildHeaderFrame(view)
     local metrics = view.metrics
     local theme = view.theme
     local ts = view.text_scale
-    local pad = 16
-    local content_w = math.max(200, metrics.w - pad * 2)
+    local pad_h = 14
+    local pad_v = 8
+    local content_w = math.max(200, metrics.w - pad_h * 2)
     local cta_w = math.max(140, math.floor(content_w * 0.28))
     local left_w = math.max(140, content_w - cta_w - 12)
 
@@ -870,14 +871,14 @@ function Util.buildHeaderFrame(view)
         view._back_button,
         TextWidget:new{
             text = "  " .. view.series_title,
-            face = Font:getFace("cfont", theme.scaleFont(20, ts)),
+            face = Font:getFace("cfont", theme.scaleFont(18, ts)),
             bold = true,
             max_width = math.max(80, left_w - 110),
         },
     }
     left_col[#left_col + 1] = TextWidget:new{
         text = view.stats_text,
-        face = Font:getFace("smallinfofont", theme.scaleFont(14, ts)),
+        face = Font:getFace("smallinfofont", theme.scaleFont(13, ts)),
         max_width = left_w,
     }
     if view._synopsis_button then
@@ -911,7 +912,11 @@ function Util.buildHeaderFrame(view)
         background = Blitbuffer.COLOR_WHITE,
         bordersize = 0,
         radius = theme.RADIUS,
-        padding = pad,
+        padding = 0,
+        padding_top = pad_v,
+        padding_bottom = pad_v,
+        padding_left = pad_h,
+        padding_right = pad_h,
         width = metrics.w,
         header_rows,
     }
@@ -1084,6 +1089,9 @@ function DetailView:init()
     self._closed = false
     self._loaded_once = false
     self._req_gen = 0
+    self._books_req_seq = 0
+    self._books_req_in_flight = false
+    self._books_api_task_id = nil
     self._api_tasks = {}
     self._cover_tasks = {}
     self._owned_covers = {}
@@ -1211,6 +1219,8 @@ function DetailView:_cancelInFlightTasks(opts)
     end
 
     if not covers_only then
+        self._books_req_in_flight = false
+        self._books_api_task_id = nil
         for task_id in pairs(self._api_tasks) do
             self._api_tasks[task_id] = nil
             if pool and type(pool.cancel) == "function" then
@@ -1408,9 +1418,21 @@ end
 
 function DetailView:_computeHeaderReservedHeight()
     local dpi_scale = math.max(1.0, ((self.metrics and tonumber(self.metrics.dpi)) or 160) / 160)
-    local base = math.ceil(165 * dpi_scale * self.text_scale)
+    -- Compact vertical budget (back+title + stats + top/bottom padding) tuned so 7.8" 300-DPI
+    -- (1404x1872) cleanly fits 2 rows x 3 cols = 6 full 7:10 covers even with a 2-line synopsis.
+    local base = math.ceil(76 * dpi_scale * self.text_scale)
+    if type(self.synopsis_preview) == "string" and self.synopsis_preview ~= "" then
+        local syn_h = math.ceil(32 * dpi_scale * self.text_scale)
+        if type(self._synopsis_button) == "table" and type(self._synopsis_button.getSize) == "function" then
+            local ok_s, ssz = pcall(self._synopsis_button.getSize, self._synopsis_button)
+            if ok_s and type(ssz) == "table" and type(ssz.h) == "number" and ssz.h > 0 then
+                syn_h = math.ceil(ssz.h) + 4
+            end
+        end
+        base = base + syn_h
+    end
     if self.version_bar_mode == "chips" or self.version_bar_mode == "modal" then
-        base = base + math.ceil(52 * dpi_scale * self.text_scale)
+        base = base + math.ceil(30 * dpi_scale * self.text_scale)
     end
     return base
 end
@@ -1501,6 +1523,8 @@ function DetailView:rebuild()
     self._back_button = self.theme.MonoButton:new{
         text = "← 返回",
         bordersize = self.theme.BORDER_THIN,
+        font_size = 15,
+        padding_v = math.floor(5 * self.text_scale + 0.5),
         text_scale = self.text_scale,
         show_parent = self,
         callback = function()
@@ -1508,7 +1532,7 @@ function DetailView:rebuild()
         end,
     }
 
-    local header_content_w = math.max(200, self.metrics.w - 32)
+    local header_content_w = math.max(200, self.metrics.w - 28)
     local cta_w = math.max(140, math.floor(header_content_w * 0.28))
     local left_col_w = math.max(140, header_content_w - cta_w - 12)
 
@@ -1518,6 +1542,7 @@ function DetailView:rebuild()
         primary = true,
         bold = true,
         width = cta_w,
+        padding_v = math.floor(6 * self.text_scale + 0.5),
         bordersize = self.theme.BORDER_THICK,
         enabled = self.continue_book ~= nil,
         text_scale = self.text_scale,
@@ -1537,7 +1562,7 @@ function DetailView:rebuild()
             multiline = true,
             max_lines = 2,
             padding_h = 0,
-            padding_v = 2,
+            padding_v = 1,
             text_scale = self.text_scale,
             show_parent = self,
             callback = function()
@@ -1567,7 +1592,8 @@ function DetailView:rebuild()
     }
 
     local header_frame = Util.buildHeaderFrame(self)
-    local dpi_scale = math.max(1.0, (tonumber(self.metrics.dpi) or 160) / 160)
+    local dpi = tonumber(self.metrics.dpi) or 160
+    local dpi_scale = math.max(1.0, dpi / 160)
     local footer_h = math.ceil(64 * dpi_scale * self.text_scale)
     if type(self.pager_bar) == "table" and type(self.pager_bar.getSize) == "function" then
         local ok_ps, psz = pcall(self.pager_bar.getSize, self.pager_bar)
@@ -1590,6 +1616,9 @@ function DetailView:rebuild()
         avail_h = avail_h,
         header_h = header_h,
         footer_h = footer_h,
+        pad_y = math.max(6, math.floor(dpi * 0.03 + 0.5)),
+        gap_y = math.max(8, math.floor(dpi * 0.04 + 0.5)),
+        prefer_min_rows = (not self.metrics.is_landscape) and 2 or nil,
         text_scale = self.text_scale,
     })
 
@@ -1794,11 +1823,11 @@ function DetailView:openJumpPageDialog()
     return dlg
 end
 
-function DetailView:_applyBooksResponse(data, gen)
+function DetailView:_applyBooksResponse(data, gen, req_page_size)
     if self._closed or gen ~= self._req_gen then
         return
     end
-    local page_size = math.max(1, (self.grid_layout and self.grid_layout.page_size) or 9)
+    local cur_ps = math.max(1, (self.grid_layout and self.grid_layout.page_size) or 9)
     local raw_list = {}
     local total_elements = 0
     local total_pages = 1
@@ -1807,21 +1836,28 @@ function DetailView:_applyBooksResponse(data, gen)
         raw_list = data.content
         total_elements = tonumber(data.totalElements or data.total_elements) or #raw_list
         local resp_pages = tonumber(data.totalPages or data.total_pages)
-        if resp_pages and resp_pages >= 1 then
-            total_pages = math.floor(resp_pages)
+        -- Never trust server's totalPages computed for a stale req_page_size when page_size changed mid-flight.
+        if req_page_size ~= nil and req_page_size ~= cur_ps then
+            total_pages = math.max(1, math.ceil(total_elements / cur_ps))
+        elseif resp_pages and resp_pages >= 1 then
+            if total_elements > cur_ps and math.floor(resp_pages) == 1 then
+                total_pages = math.max(1, math.ceil(total_elements / cur_ps))
+            else
+                total_pages = math.floor(resp_pages)
+            end
         else
-            total_pages = math.max(1, math.ceil(total_elements / page_size))
+            total_pages = math.max(1, math.ceil(total_elements / cur_ps))
         end
     elseif type(data) == "table" then
         local is_arr, arr_len = Util.isContiguousArray(data)
         if is_arr and arr_len > 0 then
             total_elements = arr_len
-            if arr_len > page_size then
-                total_pages = math.max(1, math.ceil(arr_len / page_size))
+            if arr_len > cur_ps then
+                total_pages = math.max(1, math.ceil(arr_len / cur_ps))
                 local clamped_page = math.min(self.page, total_pages)
                 self.page = clamped_page
-                local start_idx = (clamped_page - 1) * page_size + 1
-                local end_idx = math.min(arr_len, start_idx + page_size - 1)
+                local start_idx = (clamped_page - 1) * cur_ps + 1
+                local end_idx = math.min(arr_len, start_idx + cur_ps - 1)
                 for i = start_idx, end_idx do
                     raw_list[#raw_list + 1] = data[i]
                 end
@@ -1837,6 +1873,35 @@ function DetailView:_applyBooksResponse(data, gen)
         local nb = Util.normalizeBook(raw_list[i], self.series_id, self.theme)
         if nb then
             normalized[#normalized + 1] = nb
+        end
+    end
+
+    if req_page_size ~= nil and req_page_size ~= cur_ps then
+        local has_cross_page_diff = (#normalized > cur_ps)
+            or (total_elements > math.min(req_page_size, cur_ps))
+        if has_cross_page_diff then
+            if self.page == 1 and #normalized >= math.min(cur_ps, total_elements) then
+                if #normalized > cur_ps then
+                    local sliced = {}
+                    for i = 1, cur_ps do
+                        sliced[i] = normalized[i]
+                    end
+                    normalized = sliced
+                end
+                self._loaded_page_size = cur_ps
+            else
+                self.total_elements = total_elements
+                self.total_pages = math.max(1, math.ceil(total_elements / cur_ps))
+                if self.page > self.total_pages then
+                    self.page = self.total_pages
+                end
+                self:_cancelInFlightTasks({ covers_only = true })
+                self:_freeAllCovers()
+                self:_fetchBooksPage(gen)
+                return
+            end
+        else
+            self._loaded_page_size = cur_ps
         end
     end
 
@@ -1856,29 +1921,47 @@ function DetailView:_fetchBooksPage(gen)
     if not self.api_client or type(self.api_client.listSeriesBooks) ~= "function" then
         return nil
     end
-    local page_size = math.max(1, (self.grid_layout and self.grid_layout.page_size) or 9)
-    self._loaded_page_size = page_size
+    if self._books_api_task_id ~= nil then
+        local pool = self:_getPool()
+        if pool and type(pool.cancel) == "function" then
+            pcall(pool.cancel, pool, self._books_api_task_id)
+        end
+        self:_untrackApiTask(self._books_api_task_id)
+        self._books_api_task_id = nil
+    end
+
+    local req_page_size = math.max(1, (self.grid_layout and self.grid_layout.page_size) or 9)
+    self._loaded_page_size = req_page_size
+    self._books_req_seq = (self._books_req_seq or 0) + 1
+    local req_seq = self._books_req_seq
+    self._books_req_in_flight = true
+
     local done = false
     local task_id
     task_id = self.api_client:listSeriesBooks(self.series_id, {
         page = math.max(0, self.page - 1),
-        size = page_size,
+        size = req_page_size,
     }, function(ok, data)
         done = true
         self:_untrackApiTask(task_id)
-        if self._closed or gen ~= self._req_gen then
+        if self._books_api_task_id == task_id then
+            self._books_api_task_id = nil
+        end
+        if self._closed or gen ~= self._req_gen or req_seq ~= self._books_req_seq then
             return
         end
+        self._books_req_in_flight = false
         self.loading = false
         if ok then
             self.last_error = nil
-            self:_applyBooksResponse(data, gen)
+            self:_applyBooksResponse(data, gen, req_page_size)
         else
             self.last_error = tostring(data or "load_books_failed")
             self:_markDirty("ui")
         end
     end)
     if not done then
+        self._books_api_task_id = task_id
         self:_trackApiTask(task_id)
     end
     return task_id
@@ -1893,7 +1976,11 @@ function DetailView:_maybeRefetchForPageSizeChange(gen)
     if not cur_ps or cur_ps < 1 or not loaded_ps or cur_ps == loaded_ps then
         return false
     end
-    local total = math.max(tonumber(self.total_elements) or 0, #self.books)
+    local total = math.max(
+        tonumber(self.total_elements) or 0,
+        tonumber(self.total_books_count) or 0,
+        #self.books
+    )
     if total <= math.min(cur_ps, loaded_ps) and #self.books <= cur_ps then
         return false
     end
@@ -1901,6 +1988,15 @@ function DetailView:_maybeRefetchForPageSizeChange(gen)
     self.total_pages = math.max(1, math.ceil(total / cur_ps))
     if self.page > self.total_pages then
         self.page = self.total_pages
+    end
+    if self._books_req_in_flight and self._books_api_task_id ~= nil then
+        local pool = self:_getPool()
+        if pool and type(pool.cancel) == "function" then
+            pcall(pool.cancel, pool, self._books_api_task_id)
+        end
+        self:_untrackApiTask(self._books_api_task_id)
+        self._books_api_task_id = nil
+        self._books_req_in_flight = false
     end
     self:_cancelInFlightTasks({ covers_only = true })
     self:_freeAllCovers()

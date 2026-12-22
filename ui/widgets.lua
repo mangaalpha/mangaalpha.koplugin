@@ -141,6 +141,35 @@ function Widgets.computeGridLayout(metrics, grid_density, opts)
         rows = rows - 1
     end
 
+    -- When caller prefers >= 2 balanced rows (e.g. DetailView portrait with synopsis/versions)
+    -- and the viewport falls just short of 2 rows, gently shrink card width (<= 20%) while
+    -- preserving exact 7:10 aspect ratio so the bottom half of the screen is not left blank.
+    local prefer_min_rows = tonumber(options.prefer_min_rows)
+    if prefer_min_rows and prefer_min_rows > rows and prefer_min_rows >= 2 then
+        local target_card_h = math.floor((content_h - 2 * pad_y - (prefer_min_rows - 1) * gap_y) / prefer_min_rows)
+        local target_cover_h = target_card_h - title_h
+        if target_cover_h >= 60 then
+            local target_cover_w = math.floor(target_cover_h * 7 / 10)
+            local adj_cover_h = math.floor(target_cover_w * 10 / 7)
+            while adj_cover_h > target_cover_h and target_cover_w > 1 do
+                target_cover_w = target_cover_w - 1
+                adj_cover_h = math.floor(target_cover_w * 10 / 7)
+            end
+            if target_cover_w >= math.max(min_card_w, math.floor(card_w * 0.80))
+                and (prefer_min_rows * (adj_cover_h + title_h) + (prefer_min_rows - 1) * gap_y + 2 * pad_y) <= content_h then
+                cover_w = target_cover_w
+                cover_h = adj_cover_h
+                card_w = cover_w
+                card_h = cover_h + title_h
+                rows = prefer_min_rows
+                local used_w = cols * card_w + (cols - 1) * gap_x
+                if content_w > used_w then
+                    pad_x = math.floor((content_w - used_w) / 2)
+                end
+            end
+        end
+    end
+
     local total_w = cols * card_w + (cols - 1) * gap_x + 2 * pad_x
     local total_h = rows * card_h + (rows - 1) * gap_y + 2 * pad_y
 

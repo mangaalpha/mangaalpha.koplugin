@@ -93,12 +93,12 @@ ReaderChrome.TAP_ZONE_INVERT_OPTIONS = {
 }
 
 ReaderChrome.FULL_REFRESH_POLICY_OPTIONS = {
-    { value = "smart", label = _("智能感知 24×32") },
+    { value = "smart_ghosting", label = _("智能感知 24×32") },
     { value = "every_1", label = _("每1页") },
     { value = "every_3", label = _("每3页") },
     { value = "every_5", label = _("每5页") },
     { value = "every_10", label = _("每10页") },
-    { value = "koreader", label = _("跟随 KOReader") },
+    { value = "follow_koreader", label = _("跟随 KOReader") },
 }
 
 ReaderChrome.SWIPE_ANIMATION_OPTIONS = {
@@ -1914,7 +1914,7 @@ function Chrome:buildSettingsTabBlocks(tab_idx, inner_w)
             ),
             self:_buildOptionBlock(
                 "swipe_animation",
-                _("丝滑无闪扫页"),
+                _("分段刷新"),
                 ReaderChrome.SWIPE_ANIMATION_OPTIONS,
                 eff,
                 overrides,

@@ -347,6 +347,63 @@ function Fallback.showJumpPageDialog(opts)
     }
 end
 
+function Util.rectContainsPoint(rect, point)
+    if type(rect) ~= "table" or type(point) ~= "table" then
+        return false
+    end
+    local px, py = point.x, point.y
+    if type(px) ~= "number" or type(py) ~= "number" then
+        return false
+    end
+    local rx = rect.x or 0
+    local ry = rect.y or 0
+    local rw = rect.w or 0
+    local rh = rect.h or 0
+    return px >= rx and px < (rx + rw) and py >= ry and py < (ry + rh)
+end
+
+function Util.extractGesture(arg_or_ges, maybe_ges)
+    if type(maybe_ges) == "table" then
+        return maybe_ges
+    end
+    if type(arg_or_ges) == "table" then
+        return arg_or_ges
+    end
+    return nil
+end
+
+function Util.measureWidgetHeight(widget, fallback_h)
+    if type(widget) == "table" and type(widget.getSize) == "function" then
+        local ok, sz = pcall(widget.getSize, widget)
+        if ok and type(sz) == "table" and type(sz.h) == "number" and sz.h > 0 then
+            return math.ceil(sz.h)
+        end
+    end
+    return math.max(0, math.floor(tonumber(fallback_h) or 0))
+end
+
+function Util.invokeWidgetGesture(widget, ev, is_hold)
+    if type(widget) ~= "table" or widget.enabled == false then
+        return false
+    end
+    if not Util.rectContainsPoint(widget.dimen, ev.pos) then
+        return false
+    end
+    if is_hold then
+        if type(widget.onHold) == "function" then
+            return widget:onHold(ev) == true
+        end
+        return false
+    end
+    if type(widget.onTap) == "function" then
+        return widget:onTap(ev) ~= false
+    end
+    if type(widget.tap) == "function" then
+        return widget:tap() ~= false
+    end
+    return false
+end
+
 function Util.resolveTheme(injected)
     local mod = injected or Util.tryRequire("ui/theme")
     mod = type(mod) == "table" and mod or {}
@@ -354,10 +411,17 @@ function Util.resolveTheme(injected)
         RADIUS = mod.RADIUS ~= nil and mod.RADIUS or 0,
         BORDER_THIN = mod.BORDER_THIN ~= nil and mod.BORDER_THIN or 1,
         BORDER_THICK = mod.BORDER_THICK ~= nil and mod.BORDER_THICK or 2,
+        BLACK = mod.BLACK or "#000000",
+        WHITE = mod.WHITE or "#FFFFFF",
         clampTextScale = type(mod.clampTextScale) == "function" and mod.clampTextScale or Fallback.clampTextScale,
         scaleFont = type(mod.scaleFont) == "function" and mod.scaleFont or Fallback.scaleFont,
         lineHeight = type(mod.lineHeight) == "function" and mod.lineHeight or nil,
         newGeom = type(mod.newGeom) == "function" and mod.newGeom or nil,
+        paintRect = type(mod.paintRect) == "function" and mod.paintRect or nil,
+        paintBorder = type(mod.paintBorder) == "function" and mod.paintBorder or nil,
+        paintText = type(mod.paintText) == "function" and mod.paintText or nil,
+        rectContainsPoint = type(mod.rectContainsPoint) == "function" and mod.rectContainsPoint or Util.rectContainsPoint,
+        extractGesture = type(mod.extractGesture) == "function" and mod.extractGesture or Util.extractGesture,
         getScreenMetrics = type(mod.getScreenMetrics) == "function" and mod.getScreenMetrics or Fallback.getScreenMetrics,
         MonoButton = type(mod.MonoButton) == "table" and mod.MonoButton or Fallback.MonoButton,
         MonoChip = type(mod.MonoChip) == "table" and mod.MonoChip or Fallback.MonoChip,
@@ -528,26 +592,29 @@ function Util.buildRootTree(view, visible_blocks)
     local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
     local VerticalGroup = Util.tryRequire("ui/widget/verticalgroup")
     local HorizontalGroup = Util.tryRequire("ui/widget/horizontalgroup")
+    local HorizontalSpan = Util.tryRequire("ui/widget/horizontalspan")
     local TextWidget = Util.tryRequire("ui/widget/textwidget")
     local LineWidget = Util.tryRequire("ui/widget/linewidget")
     local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
     local Font = Util.tryRequire("ui/font")
 
-    local metrics = view.metrics
+    local view_w, view_h = view:_resolveViewportSize()
     local theme = view.theme
     local ts = view.text_scale
 
     if not (FrameContainer and VerticalGroup and HorizontalGroup and TextWidget and Blitbuffer and Font) then
         return {
             _kind = "SettingsViewRoot",
-            width = metrics.w,
-            height = metrics.h,
+            width = view_w,
+            height = view_h,
+            embedded = view.embedded == true,
             radius = theme.RADIUS,
             has_scrollbar = false,
             page = view.current_page,
             sub_page = view._sub_page,
             total_sub_pages = #view._sub_pages,
             header = view._header_widget,
+            action_buttons = view._action_buttons,
             tabs = view._tab_buttons,
             blocks = visible_blocks,
             sub_pager = view._sub_pager_buttons,
@@ -576,44 +643,77 @@ function Util.buildRootTree(view, visible_blocks)
     end
 
     local root_group = VerticalGroup:new{ align = "left" }
-    root_group[#root_group + 1] = view._header_widget
-    if LineWidget then
-        root_group[#root_group + 1] = LineWidget:new{
-            background = Blitbuffer.COLOR_BLACK,
-            dimen = { w = metrics.w, h = theme.BORDER_THIN },
-        }
+    if not view.embedded and view._header_widget then
+        root_group[#root_group + 1] = view._header_widget
+        if LineWidget then
+            root_group[#root_group + 1] = LineWidget:new{
+                background = Blitbuffer.COLOR_BLACK,
+                dimen = { w = view_w, h = theme.BORDER_THIN },
+            }
+        end
     end
+
+    if view.show_top_actions and type(view._action_buttons) == "table" and #view._action_buttons > 0 then
+        local action_row = HorizontalGroup:new{ align = "center" }
+        for i = 1, #view._action_buttons do
+            if i > 1 and HorizontalSpan then
+                action_row[#action_row + 1] = HorizontalSpan:new{ width = 12 }
+            end
+            action_row[#action_row + 1] = view._action_buttons[i]
+        end
+        root_group[#root_group + 1] = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = 0,
+            radius = theme.RADIUS,
+            padding_top = 8,
+            padding_bottom = 8,
+            padding_left = 16,
+            padding_right = 16,
+            width = view_w,
+            action_row,
+        }
+        if LineWidget then
+            root_group[#root_group + 1] = LineWidget:new{
+                background = Blitbuffer.COLOR_BLACK,
+                dimen = { w = view_w, h = theme.BORDER_THIN },
+            }
+        end
+    end
+
     root_group[#root_group + 1] = tab_row
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
             background = Blitbuffer.COLOR_BLACK,
-            dimen = { w = metrics.w, h = theme.BORDER_THICK },
+            dimen = { w = view_w, h = theme.BORDER_THICK },
         }
     end
     root_group[#root_group + 1] = FrameContainer:new{
         background = Blitbuffer.COLOR_WHITE,
         bordersize = 0,
         radius = theme.RADIUS,
-        padding = 16,
-        width = metrics.w,
+        padding_top = 12,
+        padding_bottom = 12,
+        padding_left = 16,
+        padding_right = 16,
+        width = view_w,
         body_group,
     }
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
             background = Blitbuffer.COLOR_BLACK,
-            dimen = { w = metrics.w, h = theme.BORDER_THIN },
+            dimen = { w = view_w, h = theme.BORDER_THIN },
         }
     end
     root_group[#root_group + 1] = FrameContainer:new{
         background = Blitbuffer.COLOR_WHITE,
         bordersize = 0,
         radius = theme.RADIUS,
-        padding = 12,
-        width = metrics.w,
+        padding = 10,
+        width = view_w,
         TextWidget:new{
             text = view.status_text or view.footer_hint,
             face = Font:getFace("smallinfofont", theme.scaleFont(13, ts)),
-            max_width = math.max(100, metrics.w - 24),
+            max_width = math.max(100, view_w - 20),
         },
     }
 
@@ -623,8 +723,8 @@ function Util.buildRootTree(view, visible_blocks)
         radius = theme.RADIUS,
         margin = 0,
         padding = 0,
-        width = metrics.w,
-        height = metrics.h,
+        width = view_w,
+        height = view_h,
         root_group,
     }
 end
@@ -692,6 +792,15 @@ function SettingsView:init()
     self._sub_page = 1
     self._sub_pages = {}
     self.rendered_texts = {}
+    self.embedded = (self.embedded == true)
+    self.covers_fullscreen = (not self.embedded)
+    if self.show_top_actions == nil then
+        self.show_top_actions = self.embedded
+    else
+        self.show_top_actions = (self.show_top_actions == true)
+    end
+    self.viewport_w = tonumber(self.viewport_w) or nil
+    self.viewport_h = tonumber(self.viewport_h) or nil
 
     self.theme = Util.resolveTheme(self.theme)
     self.modal_sheet = Util.resolveModalSheet(self.modal_sheet)
@@ -734,15 +843,41 @@ function SettingsView:init()
     self.storage_usage = self:computeStorageUsage()
 
     self.metrics = self.theme.getScreenMetrics(self.screen)
+    local view_w, view_h = self:_resolveViewportSize()
     local Geom = Util.tryRequire("ui/geometry")
     if Geom and type(Geom.new) == "function" then
-        self.dimen = Geom:new{ x = 0, y = 0, w = self.metrics.w, h = self.metrics.h }
+        self.dimen = Geom:new{ x = 0, y = 0, w = view_w, h = view_h }
     else
-        self.dimen = { x = 0, y = 0, w = self.metrics.w, h = self.metrics.h }
+        self.dimen = { x = 0, y = 0, w = view_w, h = view_h }
     end
 
     self:_initKeyEvents()
     self:rebuild()
+end
+
+function SettingsView:_resolveViewportSize()
+    local metrics = self.metrics or self.theme.getScreenMetrics(self.screen)
+    local w = math.max(200, math.floor(tonumber(self.viewport_w) or metrics.w or 1072))
+    local h = math.max(180, math.floor(tonumber(self.viewport_h) or metrics.h or 1448))
+    return w, h
+end
+
+function SettingsView:setViewport(w, h)
+    local next_w = tonumber(w)
+    local next_h = tonumber(h)
+    local changed = false
+    if next_w and next_w > 0 and math.floor(next_w) ~= self.viewport_w then
+        self.viewport_w = math.floor(next_w)
+        changed = true
+    end
+    if next_h and next_h > 0 and math.floor(next_h) ~= self.viewport_h then
+        self.viewport_h = math.floor(next_h)
+        changed = true
+    end
+    if changed then
+        self:rebuild()
+    end
+    return changed
 end
 
 function SettingsView:_initKeyEvents()
@@ -832,6 +967,12 @@ function SettingsView:_extractDevicePrefs(cfg)
     if prefs.exit_to_native == nil then
         prefs.exit_to_native = true
     end
+    if prefs.lockscreen_manga_cover == nil then
+        prefs.lockscreen_manga_cover = true
+    end
+    if prefs.keep_wifi_alive == nil then
+        prefs.keep_wifi_alive = true
+    end
     return prefs
 end
 
@@ -854,6 +995,10 @@ function SettingsView:_getLauncherOpts()
 end
 
 function SettingsView:_markDirty(refresh_mode)
+    if self.embedded == true and type(self.on_dirty) == "function" then
+        self.on_dirty(refresh_mode or "ui")
+        return
+    end
     if self.ui_manager and type(self.ui_manager.setDirty) == "function" then
         if refresh_mode == "full" then
             self.ui_manager:setDirty("all", "full")
@@ -1088,6 +1233,35 @@ function SettingsView:_buildDisplayBlocks(content_w)
         focus_rows = { refresh_chips },
     }
 
+    local lockscreen_label = "休眠锁屏显示当前漫画封面"
+    local lockscreen_sub = "合盖自动展示当前在看漫画封面，退出插件无痕还原"
+    local lockscreen_flag = prefs.lockscreen_manga_cover ~= false
+    self:_recordText(lockscreen_label)
+    self:_recordText(lockscreen_sub)
+    local lockscreen_row = self.theme.MonoToggleRow:new{
+        label = lockscreen_label,
+        title = lockscreen_label,
+        subtitle = lockscreen_sub,
+        text = lockscreen_label,
+        checked = lockscreen_flag,
+        value = lockscreen_flag,
+        width = content_w,
+        text_scale = ts,
+        show_parent = self,
+        callback = function(next_val)
+            local target = (type(next_val) == "boolean") and next_val
+                or (self.device_prefs.lockscreen_manga_cover == false)
+            self:setDevicePref("lockscreen_manga_cover", target)
+        end,
+    }
+    self._lockscreen_cover_toggle = lockscreen_row
+    blocks[#blocks + 1] = {
+        id = "display_lockscreen_cover",
+        widget = lockscreen_row,
+        estimated_h = math.floor(84 * ts),
+        focus_rows = { { lockscreen_row } },
+    }
+
     local full_refresh_label = "立即全刷清残影"
     self:_recordText(full_refresh_label)
     local full_refresh_btn = self.theme.MonoButton:new{
@@ -1254,6 +1428,35 @@ function SettingsView:_buildPluginBlocks(content_w)
         end
     end
 
+    local wifi_label = "阅读期间保持 Wi-Fi 不断连"
+    local wifi_sub = "亮屏轻量保活防自动断网，休眠自动停用零耗电"
+    local wifi_flag = prefs.keep_wifi_alive ~= false
+    self:_recordText(wifi_label)
+    self:_recordText(wifi_sub)
+    local wifi_row = self.theme.MonoToggleRow:new{
+        label = wifi_label,
+        title = wifi_label,
+        subtitle = wifi_sub,
+        text = wifi_label,
+        checked = wifi_flag,
+        value = wifi_flag,
+        width = content_w,
+        text_scale = ts,
+        show_parent = self,
+        callback = function(next_val)
+            local target = (type(next_val) == "boolean") and next_val
+                or (self.device_prefs.keep_wifi_alive == false)
+            self:setDevicePref("keep_wifi_alive", target)
+        end,
+    }
+    self._keep_wifi_alive_toggle = wifi_row
+    blocks[#blocks + 1] = {
+        id = "plugin_keep_wifi_alive",
+        widget = wifi_row,
+        estimated_h = math.floor(84 * ts),
+        focus_rows = { { wifi_row } },
+    }
+
     local usage = self.storage_usage or self:computeStorageUsage()
     local cache_summary = string.format(
         "%s（封面 %s · EPUB临时 %s）",
@@ -1359,36 +1562,105 @@ end
 
 function SettingsView:rebuild()
     self.metrics = self.theme.getScreenMetrics(self.screen)
+    local view_w, view_h = self:_resolveViewportSize()
+    if self.theme.newGeom then
+        local ox = self.dimen and self.dimen.x or 0
+        local oy = self.dimen and self.dimen.y or 0
+        self.dimen = self.theme.newGeom(ox, oy, view_w, view_h)
+    else
+        self.dimen = {
+            x = self.dimen and self.dimen.x or 0,
+            y = self.dimen and self.dimen.y or 0,
+            w = view_w,
+            h = view_h,
+        }
+    end
+
     self.rendered_texts = {}
     local ts = self.text_scale
     local pad = 16
-    local content_w = math.max(200, self.metrics.w - pad * 2)
+    local content_w = math.max(200, view_w - pad * 2)
 
-    local back_fn = function()
-        self:onClose()
+    if self.embedded then
+        self._back_button = nil
+        self._header_widget = nil
+    else
+        local back_fn = function()
+            self:onClose()
+        end
+        self._back_button = self.theme.MonoButton:new{
+            text = "← 返回",
+            bordersize = self.theme.BORDER_THIN,
+            text_scale = ts,
+            show_parent = self,
+            callback = back_fn,
+        }
+        self._header_widget = self.theme.MonoHeader:new{
+            title = "设置",
+            left_text = "← 返回",
+            left_button = self._back_button,
+            on_back = back_fn,
+            back_callback = back_fn,
+            width = view_w,
+            text_scale = ts,
+            show_parent = self,
+        }
+        self:_recordText("设置")
     end
-    self._back_button = self.theme.MonoButton:new{
-        text = "← 返回",
-        bordersize = self.theme.BORDER_THIN,
-        text_scale = ts,
-        show_parent = self,
-        callback = back_fn,
-    }
-    self._header_widget = self.theme.MonoHeader:new{
-        title = "设置",
-        left_text = "← 返回",
-        left_button = self._back_button,
-        on_back = back_fn,
-        back_callback = back_fn,
-        width = self.metrics.w,
-        text_scale = ts,
-        show_parent = self,
-    }
-    self:_recordText("设置")
+
+    if self.show_top_actions then
+        local action_gap = 12
+        local left_w = math.max(80, math.floor((content_w - action_gap) / 2))
+        local right_w = math.max(80, content_w - action_gap - left_w)
+        local action_h = math.max(
+            44,
+            math.floor(48 * ts + 0.5),
+            self.theme.lineHeight and (self.theme.lineHeight(self.theme.scaleFont(16, ts), true) + 18) or 0
+        )
+        local search_label = "搜索漫画"
+        local exit_label = "退出 MangaAlpha"
+        self:_recordText(search_label)
+        self:_recordText(exit_label)
+        self._search_action_button = self.theme.MonoButton:new{
+            text = search_label,
+            width = left_w,
+            height = action_h,
+            bordersize = self.theme.BORDER_THIN,
+            bold = true,
+            text_scale = ts,
+            show_parent = self,
+            callback = function()
+                if type(self.on_open_search) == "function" then
+                    self.on_open_search(self)
+                end
+            end,
+        }
+        self._exit_app_button = self.theme.MonoButton:new{
+            text = exit_label,
+            width = right_w,
+            height = action_h,
+            bordersize = self.theme.BORDER_THICK,
+            bold = true,
+            text_scale = ts,
+            show_parent = self,
+            callback = function()
+                if type(self.on_exit_app) == "function" then
+                    self.on_exit_app(self)
+                end
+            end,
+        }
+        self._action_buttons = { self._search_action_button, self._exit_app_button }
+    else
+        self._search_action_button = nil
+        self._exit_app_button = nil
+        self._action_buttons = nil
+    end
 
     self._tab_buttons = {}
-    local tab_w = math.floor(self.metrics.w / #SettingsView.PAGES)
-    for i = 1, #SettingsView.PAGES do
+    local n_tabs = #SettingsView.PAGES
+    local base_tab_w = math.floor(view_w / n_tabs)
+    local tab_rem = view_w - base_tab_w * n_tabs
+    for i = 1, n_tabs do
         local page_key = SettingsView.PAGES[i]
         local label = SettingsView.PAGE_LABELS[page_key]
         local is_active = (self.current_page == page_key)
@@ -1399,7 +1671,7 @@ function SettingsView:rebuild()
             selected = is_active,
             active = is_active,
             bold = is_active,
-            width = tab_w,
+            width = base_tab_w + (i <= tab_rem and 1 or 0),
             bordersize = self.theme.BORDER_THIN,
             text_scale = ts,
             show_parent = self,
@@ -1419,9 +1691,26 @@ function SettingsView:rebuild()
     end
     self._all_page_blocks = blocks
 
-    local chrome_h = math.floor(210 * ts)
-    local avail_body_h = math.max(120, self.metrics.h - chrome_h)
+    local header_h = self._header_widget
+        and (Util.measureWidgetHeight(self._header_widget, math.floor(56 * ts)) + self.theme.BORDER_THIN) or 0
+    local actions_h = 0
+    if self._action_buttons and #self._action_buttons > 0 then
+        actions_h = Util.measureWidgetHeight(self._action_buttons[1], math.floor(48 * ts)) + 16 + self.theme.BORDER_THIN
+    end
+    local tab_h = (self._tab_buttons[1]
+        and Util.measureWidgetHeight(self._tab_buttons[1], math.floor(44 * ts))
+        or math.floor(44 * ts)) + self.theme.BORDER_THICK
+    local footer_lh = self.theme.lineHeight and self.theme.lineHeight(self.theme.scaleFont(13, ts), false)
+        or math.ceil(self.theme.scaleFont(13, ts) * 1.4)
+    local footer_h = footer_lh + 20 + self.theme.BORDER_THIN
+    local body_pad_v = 24
+    local chrome_h = header_h + actions_h + tab_h + footer_h + body_pad_v
+    local avail_body_h = math.max(120, view_h - chrome_h)
     self._sub_pages = self:_paginateBlocks(blocks, avail_body_h)
+    if #self._sub_pages > 1 then
+        local pager_reserve = math.max(46, math.floor(52 * ts))
+        self._sub_pages = self:_paginateBlocks(blocks, math.max(120, avail_body_h - pager_reserve))
+    end
     if self._sub_page < 1 then
         self._sub_page = 1
     elseif self._sub_page > #self._sub_pages then
@@ -1460,6 +1749,9 @@ function SettingsView:rebuild()
     self:_recordText(self.status_text or self.footer_hint)
     self[1] = Util.buildRootTree(self, visible_blocks)
     self.layout = self:getFocusLayout()
+    if type(self.on_rebuild) == "function" then
+        self.on_rebuild(self)
+    end
 end
 
 -- ============================================================================
@@ -1498,6 +1790,14 @@ function SettingsView:onPrevSubPage()
     return true
 end
 
+function SettingsView:onPrevPage()
+    return self:onPrevSubPage()
+end
+
+function SettingsView:onNextPage()
+    return self:onNextSubPage()
+end
+
 -- INVARIANT(§1.4): Device/display prefs write ONLY to cfg.devices[device_id].device_prefs, never cfg.global.
 function SettingsView:setDevicePref(key, value)
     if type(key) ~= "string" or key == "" then
@@ -1521,7 +1821,7 @@ function SettingsView:setDevicePref(key, value)
             return false, "invalid_refresh_interval"
         end
         norm_val = num
-    elseif key == "exit_to_native" then
+    elseif key == "exit_to_native" or key == "lockscreen_manga_cover" or key == "keep_wifi_alive" then
         norm_val = (value == true)
     end
 
@@ -1549,6 +1849,20 @@ function SettingsView:setDevicePref(key, value)
     self.status_text = "已保存本机显示偏好"
     self:rebuild()
     self:_markDirty("ui")
+
+    if key == "lockscreen_manga_cover" then
+        if type(self.on_lockscreen_cover_toggled) == "function" then
+            self.on_lockscreen_cover_toggled(norm_val)
+        elseif norm_val == false
+            and type(self.plugin) == "table"
+            and type(self.plugin.restoreLockscreenCover) == "function" then
+            pcall(self.plugin.restoreLockscreenCover, self.plugin)
+        end
+    elseif key == "keep_wifi_alive" then
+        if type(self.on_keep_wifi_alive_toggled) == "function" then
+            self.on_keep_wifi_alive_toggled(norm_val)
+        end
+    end
 
     if type(self.on_prefs_changed) == "function" then
         self.on_prefs_changed(key, norm_val, Util.copyTable(self.device_prefs))
@@ -1862,17 +2176,270 @@ function SettingsView:uploadDiagReport(cb)
     return ok_call, payload_or_err
 end
 
+function SettingsView:getSize()
+    local view_w, view_h = self:_resolveViewportSize()
+    if self.theme and type(self.theme.newGeom) == "function" then
+        return self.theme.newGeom(0, 0, view_w, view_h)
+    end
+    return { x = 0, y = 0, w = view_w, h = view_h }
+end
+
+function SettingsView:paintTo(bb, x, y)
+    local rx = math.floor(x or 0)
+    local ry = math.floor(y or 0)
+    local view_w, view_h = self:_resolveViewportSize()
+    if self.theme and type(self.theme.newGeom) == "function" then
+        self.dimen = self.theme.newGeom(rx, ry, view_w, view_h)
+    else
+        self.dimen = { x = rx, y = ry, w = view_w, h = view_h }
+    end
+
+    if type(self[1]) == "table" and type(self[1].paintTo) == "function" then
+        self[1]:paintTo(bb, rx, ry)
+        return
+    end
+
+    -- Pure-Lua / offline fallback painter: paints layout and records child dimens for gesture hit-testing.
+    local theme = self.theme
+    local ts = self.text_scale
+    local pad_x = 16
+    local cur_y = ry
+
+    if theme.paintRect then
+        theme.paintRect(bb, rx, ry, view_w, view_h, theme.WHITE)
+    end
+
+    if not self.embedded and self._header_widget and type(self._header_widget.paintTo) == "function" then
+        local hdr_h = Util.measureWidgetHeight(self._header_widget, math.floor(56 * ts))
+        self._header_widget:paintTo(bb, rx, cur_y)
+        cur_y = cur_y + hdr_h
+        if theme.paintRect then
+            theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THIN, theme.BLACK)
+        end
+        cur_y = cur_y + theme.BORDER_THIN
+    end
+
+    if self.show_top_actions and type(self._action_buttons) == "table" and #self._action_buttons > 0 then
+        local gap = 12
+        local btn_h = Util.measureWidgetHeight(self._action_buttons[1], math.floor(48 * ts))
+        local bx = rx + pad_x
+        local by = cur_y + 8
+        for i = 1, #self._action_buttons do
+            local btn = self._action_buttons[i]
+            local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = 160, h = btn_h }
+            if type(btn.paintTo) == "function" then
+                btn:paintTo(bb, bx, by)
+            end
+            if not btn.dimen or btn.dimen.x ~= bx or btn.dimen.y ~= by then
+                btn.dimen = theme.newGeom and theme.newGeom(bx, by, bsz.w, bsz.h) or { x = bx, y = by, w = bsz.w, h = bsz.h }
+            end
+            bx = bx + bsz.w + gap
+        end
+        cur_y = by + btn_h + 8
+        if theme.paintRect then
+            theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THIN, theme.BLACK)
+        end
+        cur_y = cur_y + theme.BORDER_THIN
+    end
+
+    if type(self._tab_buttons) == "table" and #self._tab_buttons > 0 then
+        local tab_h = Util.measureWidgetHeight(self._tab_buttons[1], math.floor(44 * ts))
+        local tx = rx
+        for i = 1, #self._tab_buttons do
+            local tbtn = self._tab_buttons[i]
+            local tsz = type(tbtn.getSize) == "function" and tbtn:getSize() or { w = math.floor(view_w / #self._tab_buttons), h = tab_h }
+            if type(tbtn.paintTo) == "function" then
+                tbtn:paintTo(bb, tx, cur_y)
+            end
+            if not tbtn.dimen or tbtn.dimen.x ~= tx or tbtn.dimen.y ~= cur_y then
+                tbtn.dimen = theme.newGeom and theme.newGeom(tx, cur_y, tsz.w, tsz.h) or { x = tx, y = cur_y, w = tsz.w, h = tsz.h }
+            end
+            tx = tx + tsz.w
+        end
+        cur_y = cur_y + tab_h
+        if theme.paintRect then
+            theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THICK, theme.BLACK)
+        end
+        cur_y = cur_y + theme.BORDER_THICK
+    end
+
+    cur_y = cur_y + 12
+    local content_w = math.max(100, view_w - pad_x * 2)
+    local visible = self._visible_blocks or {}
+    for i = 1, #visible do
+        local blk = visible[i]
+        local w = blk.widget
+        local bh = tonumber(blk.estimated_h) or 64
+        if type(w) == "table" and type(w.paintTo) == "function" then
+            bh = Util.measureWidgetHeight(w, bh)
+            w:paintTo(bb, rx + pad_x, cur_y)
+        elseif type(w) == "table" and w._kind == "ChipGroup" and type(w.chips) == "table" then
+            if theme.paintBorder then
+                theme.paintBorder(bb, rx + pad_x, cur_y, content_w, bh, theme.BORDER_THIN, theme.BLACK)
+            end
+            if theme.paintText then
+                theme.paintText(bb, rx + pad_x + 10, cur_y + 6, content_w - 20, 24, w.title or "", theme.scaleFont(15, ts), {
+                    fg = theme.BLACK,
+                    bg = theme.WHITE,
+                    bold = true,
+                    align = "left",
+                })
+            end
+            local cx = rx + pad_x + 10
+            local cy = cur_y + 34
+            for j = 1, #w.chips do
+                local chip = w.chips[j]
+                local csz = type(chip.getSize) == "function" and chip:getSize() or { w = 100, h = 36 }
+                if type(chip.paintTo) == "function" then
+                    chip:paintTo(bb, cx, cy)
+                end
+                if not chip.dimen or chip.dimen.x ~= cx or chip.dimen.y ~= cy then
+                    chip.dimen = theme.newGeom and theme.newGeom(cx, cy, csz.w, csz.h) or { x = cx, y = cy, w = csz.w, h = csz.h }
+                end
+                cx = cx + csz.w + 8
+            end
+        elseif type(w) == "table" and theme.paintText then
+            theme.paintText(bb, rx + pad_x + 8, cur_y, content_w - 16, bh, w.text or "", theme.scaleFont(15, ts), {
+                fg = theme.BLACK,
+                bg = theme.WHITE,
+                align = "left",
+            })
+        end
+        cur_y = cur_y + bh + 6
+    end
+
+    if #self._sub_pages > 1 and self._sub_pager_buttons then
+        local prev_btn = self._sub_pager_buttons.prev
+        local next_btn = self._sub_pager_buttons.next
+        local px = rx + pad_x
+        if prev_btn then
+            local psz = type(prev_btn.getSize) == "function" and prev_btn:getSize() or { w = 100, h = 40 }
+            if type(prev_btn.paintTo) == "function" then
+                prev_btn:paintTo(bb, px, cur_y)
+            end
+            if not prev_btn.dimen or prev_btn.dimen.x ~= px or prev_btn.dimen.y ~= cur_y then
+                prev_btn.dimen = theme.newGeom and theme.newGeom(px, cur_y, psz.w, psz.h) or { x = px, y = cur_y, w = psz.w, h = psz.h }
+            end
+            px = px + psz.w + 24
+        end
+        if next_btn then
+            local nsz = type(next_btn.getSize) == "function" and next_btn:getSize() or { w = 100, h = 40 }
+            if type(next_btn.paintTo) == "function" then
+                next_btn:paintTo(bb, px, cur_y)
+            end
+            if not next_btn.dimen or next_btn.dimen.x ~= px or next_btn.dimen.y ~= cur_y then
+                next_btn.dimen = theme.newGeom and theme.newGeom(px, cur_y, nsz.w, nsz.h) or { x = px, y = cur_y, w = nsz.w, h = nsz.h }
+            end
+        end
+    end
+end
+
+function SettingsView:_dispatchGesture(ev, is_hold)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+
+    if not self.embedded and self._header_widget then
+        if Util.rectContainsPoint(self._header_widget.dimen, ev.pos) then
+            local fn = is_hold and self._header_widget.onHold or self._header_widget.onTap
+            if type(fn) == "function" and fn(self._header_widget, ev) then
+                return true
+            end
+        end
+        if self._back_button and Util.invokeWidgetGesture(self._back_button, ev, is_hold) then
+            return true
+        end
+    end
+
+    if type(self._action_buttons) == "table" then
+        for i = 1, #self._action_buttons do
+            if Util.invokeWidgetGesture(self._action_buttons[i], ev, is_hold) then
+                return true
+            end
+        end
+    end
+
+    if type(self._tab_buttons) == "table" then
+        for i = 1, #self._tab_buttons do
+            if Util.invokeWidgetGesture(self._tab_buttons[i], ev, is_hold) then
+                return true
+            end
+        end
+    end
+
+    local visible = self._visible_blocks or {}
+    for i = 1, #visible do
+        local blk = visible[i]
+        local frows = blk.focus_rows
+        if type(frows) == "table" then
+            for r = 1, #frows do
+                local row = frows[r]
+                if type(row) == "table" then
+                    for c = 1, #row do
+                        if Util.invokeWidgetGesture(row[c], ev, is_hold) then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        if type(blk.widget) == "table" and Util.invokeWidgetGesture(blk.widget, ev, is_hold) then
+            return true
+        end
+    end
+
+    if self._sub_pager_buttons then
+        if self._sub_pager_buttons.prev and Util.invokeWidgetGesture(self._sub_pager_buttons.prev, ev, is_hold) then
+            return true
+        end
+        if self._sub_pager_buttons.next and Util.invokeWidgetGesture(self._sub_pager_buttons.next, ev, is_hold) then
+            return true
+        end
+    end
+
+    return false
+end
+
+function SettingsView:onTap(ges, maybe_ges)
+    return self:_dispatchGesture(Util.extractGesture(ges, maybe_ges), false)
+end
+
+-- INVARIANT(§1.6): KOReader onTapSelect/onHoldSelect receive (_arg, ges) two-arg signature.
+function SettingsView:onTapSelect(arg, ges)
+    return self:onTap(Util.extractGesture(arg, ges))
+end
+
+function SettingsView:onHold(ges, maybe_ges)
+    return self:_dispatchGesture(Util.extractGesture(ges, maybe_ges), true)
+end
+
+function SettingsView:onHoldSelect(arg, ges)
+    return self:onHold(Util.extractGesture(arg, ges))
+end
+
 function SettingsView:getFocusLayout()
     local rows = {}
 
-    local before_hdr = #rows
-    if self._header_widget and type(self._header_widget.getFocusLayout) == "function" then
-        Util.appendNonEmptyRows(rows, self._header_widget:getFocusLayout())
-    elseif self._header_widget and self._header_widget.back_button then
-        rows[#rows + 1] = { self._header_widget.back_button }
+    if not self.embedded then
+        local before_hdr = #rows
+        if self._header_widget and type(self._header_widget.getFocusLayout) == "function" then
+            Util.appendNonEmptyRows(rows, self._header_widget:getFocusLayout())
+        elseif self._header_widget and self._header_widget.back_button then
+            rows[#rows + 1] = { self._header_widget.back_button }
+        end
+        if #rows == before_hdr and self._back_button then
+            rows[#rows + 1] = { self._back_button }
+        end
     end
-    if #rows == before_hdr and self._back_button then
-        rows[#rows + 1] = { self._back_button }
+
+    if self.show_top_actions and type(self._action_buttons) == "table" and #self._action_buttons > 0 then
+        local action_row = {}
+        for i = 1, #self._action_buttons do
+            action_row[#action_row + 1] = self._action_buttons[i]
+        end
+        if #action_row > 0 then
+            rows[#rows + 1] = action_row
+        end
     end
 
     if type(self._tab_buttons) == "table" and #self._tab_buttons > 0 then
@@ -1912,7 +2479,7 @@ function SettingsView:onClose()
         self._active_dialog = nil
     end
     self:onCloseWidget()
-    if self.ui_manager and type(self.ui_manager.close) == "function" then
+    if not self.embedded and self.ui_manager and type(self.ui_manager.close) == "function" then
         pcall(self.ui_manager.close, self.ui_manager, self)
     end
     if not self._close_notified then

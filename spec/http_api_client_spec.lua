@@ -1367,3 +1367,200 @@ describe("ApiClient pure-Lua JSON fallback & full MangaAlpha REST contract", fun
         assert.are.equal("log line 1\nlog line 2", probe_body.report)
     end)
 end)
+
+describe("HttpWorker foreground Wi-Fi keepalive controller (AT-12)", function()
+    after_each(function()
+        HttpWorker.closeAll()
+    end)
+
+    it("detects loopback URLs accurately and tracks Pool:enqueue activity timestamps", function()
+        assert.is_true(HttpWorker.isLoopbackUrl("http://127.0.0.1:8080/api"))
+        assert.is_true(HttpWorker.isLoopbackUrl("https://127.0.0.1"))
+        assert.is_true(HttpWorker.isLoopbackUrl("http://localhost:3000/v1"))
+        assert.is_true(HttpWorker.isLoopbackUrl("https://LOCALHOST/health"))
+        assert.is_true(HttpWorker.isLoopbackUrl("http://[::1]:8080/api"))
+        assert.is_true(HttpWorker.isLoopbackUrl("http://[::1]"))
+        assert.is_true(HttpWorker.isLoopbackUrl("http://::1/health"))
+        assert.is_true(HttpWorker.isLoopbackUrl("https://user:pass@localhost:8443/sub"))
+
+        assert.is_false(HttpWorker.isLoopbackUrl("http://192.168.1.100:8080"))
+        assert.is_false(HttpWorker.isLoopbackUrl("https://manga.example.com"))
+        assert.is_false(HttpWorker.isLoopbackUrl("http://localhost.example.com"))
+        assert.is_false(HttpWorker.isLoopbackUrl(""))
+        assert.is_false(HttpWorker.isLoopbackUrl(nil))
+
+        local fake_clock = 500
+        local pool = HttpWorker.Pool.new({
+            max_workers = 2,
+            clock = function()
+                return fake_clock
+            end,
+            transport = function(_req_opts, cbs)
+                cbs.on_done({ ok = true, status = 200, body = "" })
+            end,
+        })
+        assert.is_nil(HttpWorker.getLastActivityTs())
+        pool:enqueue({ url = "http://192.168.1.100:8080/api/v1/libraries" })
+        assert.are.equal(500, HttpWorker.getLastActivityTs())
+
+        fake_clock = 625
+        pool:closeAll()
+        -- Closed pool must not update activity timestamp on rejected enqueue.
+        assert.are.equal(500, HttpWorker.getLastActivityTs())
+        pool:enqueue({ url = "http://192.168.1.100:8080/api/v1/libraries" })
+        assert.are.equal(500, HttpWorker.getLastActivityTs())
+    end)
+
+    it("schedules 90s /health keepalive, skips active/loopback/offline/disabled, and unschedules on suspend/stop", function()
+        local fake_now = 1000
+        local server_url = "https://manga.example.com:8443/subpath/ignored"
+        local enabled = true
+        local connected = true
+        local insecure_tls = true
+        local custom_cafile = "/etc/ssl/custom-ca.pem"
+
+        local scheduled = {}
+        local unscheduled_count = 0
+        local debounce_called = false
+        local fake_ui = {
+            scheduleIn = function(_self, delay, cb)
+                scheduled[#scheduled + 1] = { delay = delay, cb = cb }
+            end,
+            unschedule = function(_self, cb)
+                unscheduled_count = unscheduled_count + 1
+                for i = #scheduled, 1, -1 do
+                    if scheduled[i].cb == cb then
+                        table.remove(scheduled, i)
+                    end
+                end
+            end,
+            debounce = function()
+                debounce_called = true
+            end,
+        }
+        local fake_net = {
+            isConnected = function()
+                return connected
+            end,
+        }
+
+        local enqueued = {}
+        local pool = HttpWorker.Pool.new({
+            max_workers = 2,
+            clock = function()
+                return fake_now
+            end,
+            transport = function(req_opts, cbs)
+                enqueued[#enqueued + 1] = req_opts
+                cbs.on_done({ ok = true, status = 200, body = "ok" })
+            end,
+        })
+
+        local ctrl = HttpWorker.createWifiKeepaliveController({
+            pool = pool,
+            server_url_fn = function()
+                return server_url
+            end,
+            enabled_fn = function()
+                return enabled
+            end,
+            ui_manager = fake_ui,
+            network_mgr = fake_net,
+            clock_fn = function()
+                return fake_now
+            end,
+            insecure_tls_fn = function()
+                return insecure_tls
+            end,
+            custom_cafile_fn = function()
+                return custom_cafile
+            end,
+        })
+
+        assert.is_false(ctrl:isRunning())
+        ctrl:start()
+        assert.is_true(ctrl:isRunning())
+        assert.is_false(debounce_called)
+        assert.are.equal(1, #scheduled)
+        assert.are.equal(90, scheduled[1].delay)
+
+        -- Recent activity (74s ago < 75s threshold) MUST skip keepalive ping and re-arm next 90s timer.
+        HttpWorker.noteActivity(1000)
+        fake_now = 1074
+        local cb1 = scheduled[1].cb
+        scheduled = {}
+        cb1()
+        assert.are.equal(0, #enqueued)
+        assert.are.equal(1, #scheduled)
+        assert.are.equal(90, scheduled[1].delay)
+
+        -- Idle >= 75s MUST send anonymous GET <origin>/health on LANE_PREFETCH with 3s/5s timeouts and zero auth headers.
+        fake_now = 1075
+        local cb2 = scheduled[1].cb
+        scheduled = {}
+        cb2()
+        assert.are.equal(1, #enqueued)
+        assert.are.equal("https://manga.example.com:8443/health", enqueued[1].url)
+        assert.are.equal("GET", enqueued[1].method)
+        assert.are.equal(HttpWorker.LANE_PREFETCH, enqueued[1].lane)
+        assert.are.equal(3, enqueued[1].block_timeout)
+        assert.are.equal(5, enqueued[1].total_timeout)
+        assert.is_true(enqueued[1].insecure_tls)
+        assert.are.equal("/etc/ssl/custom-ca.pem", enqueued[1].custom_cafile)
+        assertNoForbiddenHeaders(enqueued[1].headers)
+        assert.is_nil(enqueued[1].headers["X-API-Key"])
+        assert.is_nil(enqueued[1].headers["Cookie"])
+        assert.is_nil(enqueued[1].headers["Authorization"])
+        assert.are.equal(1075, HttpWorker.getLastActivityTs())
+        assert.are.equal(1, #scheduled)
+        assert.are.equal(90, scheduled[1].delay)
+
+        -- Skip when loopback URL, disabled, or offline.
+        fake_now = 1200
+        server_url = "http://127.0.0.1:8080"
+        local sent_lb, reason_lb = ctrl:tickNow()
+        assert.is_false(sent_lb)
+        assert.are.equal("loopback", reason_lb)
+
+        server_url = "https://manga.example.com:8443"
+        enabled = false
+        local sent_dis, reason_dis = ctrl:tickNow()
+        assert.is_false(sent_dis)
+        assert.are.equal("disabled", reason_dis)
+
+        enabled = true
+        connected = false
+        local sent_off, reason_off = ctrl:tickNow()
+        assert.is_false(sent_off)
+        assert.are.equal("offline", reason_off)
+        assert.are.equal(1, #enqueued)
+
+        -- onSuspend MUST immediately unschedule timer and suppress ticks (0 wakeups while asleep).
+        connected = true
+        ctrl:onSuspend()
+        assert.is_false(ctrl:isRunning())
+        assert.are.equal(0, #scheduled)
+        assert.is_true(unscheduled_count >= 1)
+        local sent_sus, reason_sus = ctrl:tickNow()
+        assert.is_false(sent_sus)
+        assert.are.equal("suspended", reason_sus)
+
+        -- onResume re-arms the 90s timer and allows pinging again.
+        ctrl:onResume()
+        assert.is_true(ctrl:isRunning())
+        assert.are.equal(1, #scheduled)
+        assert.are.equal(90, scheduled[1].delay)
+        local sent_res = ctrl:tickNow()
+        assert.is_true(sent_res)
+        assert.are.equal(2, #enqueued)
+
+        -- stop() immediately unschedules timer and stays stopped across onResume().
+        ctrl:stop()
+        assert.is_false(ctrl:isRunning())
+        assert.are.equal(0, #scheduled)
+        ctrl:onResume()
+        assert.is_false(ctrl:isRunning())
+        assert.are.equal(0, #scheduled)
+        assert.is_false(debounce_called)
+    end)
+end)

@@ -468,8 +468,8 @@ function EinkSwipeGovernor.new(opts)
         screen = opts.screen,
         ui_manager = opts.ui_manager,
         scheduler = opts.scheduler,
-        refresh_policy = opts.refresh_policy or "smart_ghosting",
-        swipe_mode = opts.swipe_mode or "standard",
+        refresh_policy = opts.refresh_policy or "every_1",
+        swipe_mode = opts.swipe_mode or "off",
         ghost_grid = makeZeroGrid(),
         pages_since_full = 0,
         _prev_grid = nil,
@@ -590,7 +590,12 @@ end
 
 --- Evaluate whether the current page turn requires a full e-ink refresh.
 function EinkSwipeGovernor:evaluateTurn(curr_luma_grid, policy)
-    local eff_policy = policy or self.refresh_policy or "smart_ghosting"
+    local eff_policy = policy or self.refresh_policy or "every_1"
+    if eff_policy == "koreader" then
+        eff_policy = "follow_koreader"
+    elseif eff_policy == "smart" then
+        eff_policy = "smart_ghosting"
+    end
     local curr = normalizeInputGrid(curr_luma_grid)
 
     if eff_policy == "follow_koreader" then
@@ -812,7 +817,7 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
         }
     end
 
-    local swipe_mode = opts.swipe_mode or opts.swipe_animation or self.swipe_mode or "standard"
+    local swipe_mode = opts.swipe_mode or opts.swipe_animation or self.swipe_mode or "off"
     local steps = EinkSwipeGovernor.SWIPE_STEPS[swipe_mode] or 0
     local path = EinkSwipeGovernor.detectSwipePath(device, screen)
     local is_color = type(device) == "table"

@@ -45,6 +45,50 @@ local function safeRequire(mod_name)
     return nil
 end
 
+local function urlEncodePath(str)
+    return (tostring(str):gsub("([^A-Za-z0-9%-_%.~])", function(ch)
+        return string.format("%%%02X", string.byte(ch))
+    end))
+end
+
+local function readReaderSetting(settings, key)
+    if type(settings) ~= "table" or type(settings.readSetting) ~= "function" then
+        return nil, false
+    end
+    local ok_r, val = pcall(settings.readSetting, settings, key)
+    if not ok_r then
+        return nil, false
+    end
+    if type(settings.has) == "function" then
+        local ok_h, exists = pcall(settings.has, settings, key)
+        if ok_h and type(exists) == "boolean" then
+            return val, exists
+        end
+    end
+    return val, val ~= nil
+end
+
+local function deleteReaderSetting(settings, key)
+    if type(settings) ~= "table" then
+        return
+    end
+    if type(settings.delSetting) == "function" then
+        pcall(settings.delSetting, settings, key)
+    elseif type(settings.saveSetting) == "function" then
+        pcall(settings.saveSetting, settings, key, nil)
+    end
+end
+
+local function getReaderSettings(inst, opts)
+    if type(opts) == "table" and opts.reader_settings ~= nil then
+        return opts.reader_settings or nil
+    end
+    if type(inst) == "table" and inst.reader_settings ~= nil then
+        return inst.reader_settings or nil
+    end
+    return G_reader_settings
+end
+
 local function buildShortcutProviderSpec(launcher_mod, plugin_name)
     if launcher_mod and type(launcher_mod.buildShortcutProviderSpec) == "function" then
         return launcher_mod.buildShortcutProviderSpec(plugin_name)
@@ -179,8 +223,13 @@ function MangaAlpha:_resolveDeviceId()
     if type(self.device_id) == "string" and self.device_id ~= "" then
         return self.device_id
     end
-    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
-        local ok, setting_id = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
+    local client = self.api_client or self._api_client
+    if type(client) == "table" and type(client.device_id) == "string" and client.device_id ~= "" then
+        return client.device_id
+    end
+    local settings = getReaderSettings(self, nil)
+    if type(settings) == "table" and type(settings.readSetting) == "function" then
+        local ok, setting_id = pcall(settings.readSetting, settings, "device_id")
         if ok and type(setting_id) == "string" and setting_id ~= "" then
             return setting_id
         end
@@ -189,6 +238,378 @@ function MangaAlpha:_resolveDeviceId()
         return DEVICE_ID
     end
     return nil
+end
+
+local function isPluginReceiver(val)
+    return type(val) == "table"
+        and (val == MangaAlpha or val.name == "mangaalpha" or type(val._getStorage) == "function")
+end
+
+local function resolveReceiverAndArg(first, second)
+    if isPluginReceiver(first) then
+        return first, second
+    end
+    return MangaAlpha, first
+end
+
+function MangaAlpha:_isOnlineEpubSessionActive()
+    if not (self.ui and self.ui.document) then
+        return false
+    end
+    local bridge = self:_getNativeEpubBridge()
+    if type(bridge) ~= "table" then
+        return false
+    end
+    local session = nil
+    if type(bridge.getActiveSession) == "function" then
+        local ok_s, res_s = pcall(bridge.getActiveSession, bridge)
+        if ok_s then
+            session = res_s
+        end
+    elseif type(bridge._active_session) == "table" then
+        session = bridge._active_session
+    end
+    if type(session) ~= "table" or session.closing == true then
+        return false
+    end
+    local doc = self.ui.document
+    local doc_file = type(doc) == "table" and (doc.file or doc.file_path) or nil
+    if type(doc_file) == "string" and doc_file ~= ""
+        and type(session.epub_path) == "string" and session.epub_path ~= ""
+        and doc_file ~= session.epub_path then
+        return false
+    end
+    return true
+end
+
+function MangaAlpha:_readDeviceBoolPref(pref_key, default_val, opts)
+    local fallback = default_val ~= false
+    local storage = (type(opts) == "table" and opts.storage) or self:_getStorage()
+    if not storage or type(storage.loadConfig) ~= "function" then
+        return fallback
+    end
+    local storage_opts = (type(opts) == "table" and opts.storage_opts) or self.storage_opts
+    local ok_cfg, cfg = pcall(storage.loadConfig, storage_opts)
+    if not ok_cfg or type(cfg) ~= "table" or type(cfg.devices) ~= "table" then
+        return fallback
+    end
+
+    local dev_id = nil
+    if type(self._active_shell) == "table"
+        and type(self._active_shell.device_id) == "string"
+        and self._active_shell.device_id ~= "" then
+        dev_id = self._active_shell.device_id
+    end
+    if not dev_id then
+        dev_id = self:_resolveDeviceId()
+    end
+
+    local candidates = {}
+    if type(dev_id) == "string" and dev_id ~= "" then
+        candidates[1] = dev_id
+    else
+        local dev_mod = safeRequire("device")
+        if type(dev_mod) == "table" and type(dev_mod.model) == "string" and dev_mod.model ~= "" then
+            candidates[#candidates + 1] = dev_mod.model
+        end
+        candidates[#candidates + 1] = "default-device"
+        candidates[#candidates + 1] = "default"
+    end
+
+    for i = 1, #candidates do
+        local node = cfg.devices[candidates[i]]
+        if type(node) == "table" and type(node.device_prefs) == "table" then
+            local val = node.device_prefs[pref_key]
+            if type(val) == "boolean" then
+                return val
+            end
+        end
+    end
+    return fallback
+end
+
+function MangaAlpha:isPluginStackActive()
+    local inst = isPluginReceiver(self) and self or MangaAlpha
+    if type(inst._active_shell) == "table" and inst._active_shell._closed ~= true then
+        return true
+    end
+    return inst:_isOnlineEpubSessionActive()
+end
+
+function MangaAlpha:isLockscreenCoverEnabled(opts)
+    local inst, effective_opts = resolveReceiverAndArg(self, opts)
+    return inst:_readDeviceBoolPref("lockscreen_manga_cover", true, effective_opts)
+end
+
+function MangaAlpha:isKeepWifiAliveEnabled(opts)
+    local inst, effective_opts = resolveReceiverAndArg(self, opts)
+    return inst:_readDeviceBoolPref("keep_wifi_alive", true, effective_opts)
+end
+
+--- Temporarily apply the active MangaAlpha manga cover to KOReader's native screensaver settings.
+-- NEVER modifies host `lastfile`; backs up host screensaver settings atomically before writing.
+function MangaAlpha:applyLockscreenCover(opts)
+    local inst, effective_opts = resolveReceiverAndArg(self, opts)
+    if not inst:isLockscreenCoverEnabled(effective_opts) then
+        return false
+    end
+    local storage = (type(effective_opts) == "table" and effective_opts.storage) or inst:_getStorage()
+    if not storage
+        or type(storage.findActiveScreensaverCover) ~= "function"
+        or type(storage.saveScreensaverBackup) ~= "function" then
+        return false
+    end
+    local storage_opts = (type(effective_opts) == "table" and effective_opts.storage_opts) or inst.storage_opts
+    local ok_find, cover_path = pcall(storage.findActiveScreensaverCover, storage_opts)
+    if not ok_find or type(cover_path) ~= "string" or cover_path == "" then
+        return false
+    end
+    local settings = getReaderSettings(inst, effective_opts)
+    if type(settings) ~= "table" or type(settings.saveSetting) ~= "function" then
+        return false
+    end
+
+    local orig_type, had_type = readReaderSetting(settings, "screensaver_type")
+    local orig_cover, had_cover = readReaderSetting(settings, "screensaver_document_cover")
+    local orig_prefix, had_prefix = readReaderSetting(settings, "screensaver_cover_prefix")
+
+    local backup_tbl = {
+        had_type = had_type,
+        screensaver_type = orig_type,
+        had_cover = had_cover,
+        screensaver_document_cover = orig_cover,
+        had_prefix = had_prefix,
+        screensaver_cover_prefix = orig_prefix,
+    }
+    local ok_bk, saved_bk = pcall(storage.saveScreensaverBackup, backup_tbl, storage_opts)
+    if not ok_bk or not saved_bk then
+        return false
+    end
+
+    pcall(settings.saveSetting, settings, "screensaver_type", "document_cover")
+    pcall(settings.saveSetting, settings, "screensaver_document_cover", cover_path)
+    return true, cover_path
+end
+
+--- Restore host KOReader screensaver settings from state/screensaver_backup.lua and clear backup.
+function MangaAlpha:restoreLockscreenCover(opts)
+    local inst, effective_opts = resolveReceiverAndArg(self, opts)
+    local storage = (type(effective_opts) == "table" and effective_opts.storage) or inst:_getStorage()
+    if not storage or type(storage.loadScreensaverBackup) ~= "function" then
+        return false
+    end
+    local storage_opts = (type(effective_opts) == "table" and effective_opts.storage_opts) or inst.storage_opts
+    local ok_load, backup = pcall(storage.loadScreensaverBackup, storage_opts)
+    if not ok_load or type(backup) ~= "table" then
+        return false
+    end
+    local settings = getReaderSettings(inst, effective_opts)
+    if type(settings) ~= "table" then
+        return false
+    end
+
+    if backup.had_type == true or (backup.had_type == nil and backup.screensaver_type ~= nil) then
+        if type(settings.saveSetting) == "function" then
+            pcall(settings.saveSetting, settings, "screensaver_type", backup.screensaver_type)
+        end
+    else
+        deleteReaderSetting(settings, "screensaver_type")
+    end
+
+    if backup.had_cover == true or (backup.had_cover == nil and backup.screensaver_document_cover ~= nil) then
+        if type(settings.saveSetting) == "function" then
+            pcall(settings.saveSetting, settings, "screensaver_document_cover", backup.screensaver_document_cover)
+        end
+    else
+        deleteReaderSetting(settings, "screensaver_document_cover")
+    end
+
+    if backup.had_prefix == true then
+        if type(settings.saveSetting) == "function" then
+            pcall(settings.saveSetting, settings, "screensaver_cover_prefix", backup.screensaver_cover_prefix)
+        end
+    end
+
+    if type(storage.removeScreensaverBackup) == "function" then
+        pcall(storage.removeScreensaverBackup, storage_opts)
+    end
+    return true
+end
+
+function MangaAlpha:_buildThumbnailRequest(api_client, path, http_worker)
+    if type(api_client) ~= "table" then
+        return nil
+    end
+    local base_url = type(api_client.server_url) == "string" and api_client.server_url:gsub("/+$", "") or ""
+    if base_url == "" then
+        return nil
+    end
+    local headers
+    if type(api_client._buildHeaders) == "function" then
+        local ok_h, built = pcall(api_client._buildHeaders, api_client, { Accept = "image/*" })
+        if ok_h and type(built) == "table" then
+            headers = built
+        end
+    end
+    if not headers then
+        headers = { Accept = "image/*" }
+        if type(api_client.api_key) == "string" and api_client.api_key ~= "" then
+            headers["X-API-Key"] = api_client.api_key
+        end
+        if type(api_client.device_id) == "string" and api_client.device_id ~= "" then
+            headers["X-FK115-Device-Id"] = api_client.device_id
+        end
+        if type(http_worker) == "table" and type(http_worker.stripForbiddenHeaders) == "function" then
+            headers = http_worker.stripForbiddenHeaders(headers)
+        end
+    end
+    local lane = (type(http_worker) == "table" and http_worker.LANE_PREFETCH) or "prefetch"
+    return {
+        url = base_url .. path,
+        method = "GET",
+        headers = headers,
+        lane = lane,
+        insecure_tls = api_client.insecure_tls == true,
+        custom_cafile = api_client.custom_cafile,
+    }
+end
+
+--- Update cache/screensaver_cover.<ext> from bytes, local file, local cover cache, or async prefetch thumbnail.
+function MangaAlpha:updateActiveScreensaverCover(info)
+    local inst, payload = resolveReceiverAndArg(self, info)
+    if type(payload) ~= "table" then
+        return nil, "invalid_info"
+    end
+    local storage = payload.storage or inst:_getStorage()
+    if not storage or type(storage.saveScreensaverCover) ~= "function" then
+        return nil, "storage_unavailable"
+    end
+    local storage_opts = payload.storage_opts or inst.storage_opts
+    local on_done = type(payload.on_done) == "function" and payload.on_done or nil
+
+    inst._screensaver_cover_gen = (inst._screensaver_cover_gen or 0) + 1
+    local gen = inst._screensaver_cover_gen
+
+    local function finish(path, ext)
+        if on_done then
+            pcall(on_done, path, ext)
+        end
+        return path, ext
+    end
+
+    if type(payload.bytes) == "string" and #payload.bytes > 0 then
+        local path, ext = storage.saveScreensaverCover(payload.bytes, storage_opts)
+        return finish(path, ext)
+    end
+
+    if type(payload.file_path) == "string" and payload.file_path ~= ""
+        and type(storage.saveScreensaverCoverFromFile) == "function" then
+        local path, ext = storage.saveScreensaverCoverFromFile(payload.file_path, storage_opts)
+        if path then
+            return finish(path, ext)
+        end
+        if payload.book_id == nil and payload.series_id == nil then
+            return finish(nil, ext)
+        end
+    end
+
+    local function tryLocalCache(kind, id)
+        if id == nil or tostring(id) == "" then
+            return nil, nil
+        end
+        if type(storage.getCoverCachePath) ~= "function"
+            or type(storage.saveScreensaverCoverFromFile) ~= "function" then
+            return nil, nil
+        end
+        local cache_path = storage.getCoverCachePath(kind, id, storage_opts)
+        if type(cache_path) ~= "string" or cache_path == "" then
+            return nil, nil
+        end
+        local saved_path, saved_ext = storage.saveScreensaverCoverFromFile(cache_path, storage_opts)
+        if saved_path then
+            return saved_path, saved_ext
+        end
+        return nil, nil
+    end
+
+    local api_client = payload.api_client or inst:_getApiClient()
+    local pool = payload.pool or (type(api_client) == "table" and api_client.pool) or inst.http_pool
+    local http_worker = inst:_getHttpWorker()
+
+    local function trySeriesFallback()
+        local series_id = payload.series_id
+        if series_id == nil or tostring(series_id) == "" then
+            return finish(nil, "not_found")
+        end
+        local local_path, local_ext = tryLocalCache("series", series_id)
+        if local_path then
+            return finish(local_path, local_ext)
+        end
+        if type(pool) ~= "table" or type(pool.enqueue) ~= "function" then
+            return finish(nil, "pool_unavailable")
+        end
+        local req = inst:_buildThumbnailRequest(
+            api_client,
+            "/api/v1/series/" .. urlEncodePath(series_id) .. "/thumbnail?placeholder=0",
+            http_worker
+        )
+        if not req then
+            return finish(nil, "server_url_unavailable")
+        end
+        pool:enqueue(req, function(res)
+            if gen ~= inst._screensaver_cover_gen then
+                return
+            end
+            if type(res) == "table" and res.ok and type(res.body) == "string" and #res.body > 0 then
+                local saved_path, saved_ext = storage.saveScreensaverCover(res.body, storage_opts)
+                finish(saved_path, saved_ext)
+                return
+            end
+            finish(nil, "series_thumbnail_failed")
+        end)
+        return nil, "pending"
+    end
+
+    local book_id = payload.book_id
+    if book_id ~= nil and tostring(book_id) ~= "" then
+        local local_path, local_ext = tryLocalCache("book", book_id)
+        if local_path then
+            return finish(local_path, local_ext)
+        end
+        if type(pool) == "table" and type(pool.enqueue) == "function" then
+            local req = inst:_buildThumbnailRequest(
+                api_client,
+                "/api/v1/books/" .. urlEncodePath(book_id) .. "/thumbnail?placeholder=0",
+                http_worker
+            )
+            if req then
+                pool:enqueue(req, function(res)
+                    if gen ~= inst._screensaver_cover_gen then
+                        return
+                    end
+                    if type(res) == "table" and res.ok and type(res.body) == "string" and #res.body > 0 then
+                        local saved_path, saved_ext = storage.saveScreensaverCover(res.body, storage_opts)
+                        if saved_path then
+                            finish(saved_path, saved_ext)
+                            return
+                        end
+                    end
+                    trySeriesFallback()
+                end)
+                return nil, "pending"
+            end
+        end
+    end
+
+    return trySeriesFallback()
+end
+
+function MangaAlpha:onShellClosed(shell)
+    local inst, closed_shell = resolveReceiverAndArg(self, shell)
+    if closed_shell == nil or inst._active_shell == closed_shell then
+        inst._active_shell = nil
+    end
+    inst:restoreLockscreenCover()
 end
 
 function MangaAlpha:_getLauncher()
@@ -417,6 +838,9 @@ function MangaAlpha:init()
     self._direct_launch = extractDirectLaunchFlag(nil, nil, init_launcher, false)
     self._launch_context = nil
 
+    -- 0. Crash/power-loss safety net: restore any leftover host screensaver backup immediately.
+    self:restoreLockscreenCover()
+
     -- 1. Register Dispatcher hotkey/gesture action.
     self:onDispatcherRegisterActions()
 
@@ -533,6 +957,20 @@ function MangaAlpha:openBookshelf(launch_opts)
 end
 
 function MangaAlpha:onResume(...)
+    -- Restore host screensaver settings immediately upon wake-up.
+    self:restoreLockscreenCover()
+
+    -- Forward onResume to active bookshelf shell (e.g. resume foreground Wi-Fi keepalive).
+    local shell = self._active_shell
+    if type(shell) == "table" and shell._closed ~= true and type(shell.onResume) == "function" then
+        local diag = self:_getDiag()
+        local argc = select("#", ...)
+        local args = { ... }
+        diag:xpcall("shell.on_resume", function()
+            shell:onResume(unpack_fn(args, 1, argc))
+        end)
+    end
+
     -- Re-scan USB/MTP pairing file after device wake-up / MTP disconnect.
     self:_scanUsbAuth("usb_auth.resume")
 
@@ -577,6 +1015,7 @@ end
 -- NEVER call global HttpWorker.closeAll() here: tearing down FileManager on ReaderUI launch
 -- would otherwise kill active pools owned by an ongoing online EPUB session.
 function MangaAlpha:onCloseWidget()
+    self:restoreLockscreenCover()
     local client = self._api_client
     self._api_client = nil
     if client and type(client.close) == "function" then
@@ -589,6 +1028,7 @@ end
 
 -- INVARIANT(§1.2): Reclaim all subprocess workers and paired preventStandby refcounts on app exit.
 function MangaAlpha:onExit()
+    self:restoreLockscreenCover()
     self:onCloseWidget()
     local bridge = self:_getNativeEpubBridge()
     if bridge and type(bridge.onExit) == "function" then
@@ -663,7 +1103,20 @@ function MangaAlpha:onCloseDocument(...)
 end
 
 function MangaAlpha:onSuspend(...)
-    return self:_forwardEpubEvent("onSuspend", ...)
+    if self:isPluginStackActive() then
+        self:applyLockscreenCover()
+    end
+    local shell = self._active_shell
+    if type(shell) == "table" and shell._closed ~= true and type(shell.onSuspend) == "function" then
+        local diag = self:_getDiag()
+        local argc = select("#", ...)
+        local args = { ... }
+        diag:xpcall("shell.on_suspend", function()
+            shell:onSuspend(unpack_fn(args, 1, argc))
+        end)
+    end
+    self:_forwardEpubEvent("onSuspend", ...)
+    return nil
 end
 
 return MangaAlpha

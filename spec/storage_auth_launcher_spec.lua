@@ -507,6 +507,141 @@ describe("storage.lua", function()
         assert.is_nil(reason_del)
         assert.is_nil(Storage.loadProgressOutbox(opts)["b_cas"])
     end)
+
+    it("validates image magic, saves/replaces screensaver covers atomically, and picks latest active cover", function()
+        local opts = { data_dir = tmp_dir .. "/data", ffi_util = false }
+        local zones = assert(Storage.ensureZones(opts))
+
+        assert.are.equal(zones.cache .. "/screensaver_cover.jpg", Storage.getScreensaverCoverPath("jpeg", opts))
+        assert.are.equal(zones.cache .. "/screensaver_cover.png", Storage.getScreensaverCoverPath(".PNG", opts))
+        assert.are.equal(zones.cache .. "/screensaver_cover.webp", Storage.getScreensaverCoverPath("webp", opts))
+        assert.are.equal(zones.state .. "/screensaver_backup.lua", Storage.getScreensaverBackupPath(opts))
+        assert.is_nil(Storage.findActiveScreensaverCover(opts))
+
+        -- Reject non-image bytes (HTML, JSON, empty, GIF).
+        local bad_p1, bad_e1 = Storage.saveScreensaverCover("<html>error</html>", opts)
+        assert.is_nil(bad_p1)
+        assert.are.equal("unsupported_image_format", bad_e1)
+        local bad_p2, bad_e2 = Storage.saveScreensaverCover("GIF89a123456", opts)
+        assert.is_nil(bad_p2)
+        assert.are.equal("unsupported_image_format", bad_e2)
+        local bad_p3, bad_e3 = Storage.saveScreensaverCover("", opts)
+        assert.is_nil(bad_p3)
+        assert.are.equal("unsupported_image_format", bad_e3)
+
+        -- Save JPEG cover -> found as active.
+        local jpg_bytes = "\255\216\255\224\000\016JFIF\000\001jpgdata"
+        local p_jpg, ext_jpg = Storage.saveScreensaverCover(jpg_bytes, opts)
+        assert.are.equal(zones.cache .. "/screensaver_cover.jpg", p_jpg)
+        assert.are.equal("jpg", ext_jpg)
+        assert.are.equal(jpg_bytes, readRawFile(p_jpg))
+        assert.are.equal(p_jpg, Storage.findActiveScreensaverCover(opts))
+
+        -- Save PNG cover -> writes PNG atomically and removes stale .jpg variant.
+        local png_bytes = "\137PNG\r\n\26\n\000\000\000\rIHDRpngdata"
+        local p_png, ext_png = Storage.saveScreensaverCover(png_bytes, opts)
+        assert.are.equal(zones.cache .. "/screensaver_cover.png", p_png)
+        assert.are.equal("png", ext_png)
+        assert.is_nil(lfs.attributes(p_jpg))
+        assert.are.equal(png_bytes, readRawFile(p_png))
+        assert.are.equal(p_png, Storage.findActiveScreensaverCover(opts))
+
+        -- Save WebP cover from file -> writes WebP and removes stale .png variant.
+        local webp_src = tmp_dir .. "/source_cover.img"
+        local webp_bytes = "RIFF\020\000\000\000WEBPVP8 webpdata"
+        writeRawFile(webp_src, webp_bytes)
+        local p_webp, ext_webp = Storage.saveScreensaverCoverFromFile(webp_src, opts)
+        assert.are.equal(zones.cache .. "/screensaver_cover.webp", p_webp)
+        assert.are.equal("webp", ext_webp)
+        assert.is_nil(lfs.attributes(p_png))
+        assert.are.equal(webp_bytes, readRawFile(p_webp))
+        assert.are.equal(p_webp, Storage.findActiveScreensaverCover(opts))
+
+        -- When multiple non-empty variants coexist, findActiveScreensaverCover picks the newest mtime
+        -- and ignores 0-byte empty files.
+        writeRawFile(p_jpg, jpg_bytes)
+        writeRawFile(p_png, "")
+        assert(lfs.touch(p_webp, 1000, 1000))
+        assert(lfs.touch(p_jpg, 2000, 2000))
+        assert(lfs.touch(p_png, 3000, 3000))
+        assert.are.equal(p_jpg, Storage.findActiveScreensaverCover(opts))
+
+        assert(lfs.touch(p_webp, 4000, 4000))
+        assert.are.equal(p_webp, Storage.findActiveScreensaverCover(opts))
+    end)
+
+    it("preserves active screensaver_cover.* inside cache/ during clearTempCache", function()
+        local opts = { data_dir = tmp_dir .. "/data", ffi_util = false }
+        local zones = assert(Storage.ensureZones(opts))
+
+        local jpg_bytes = "\255\216\255\224\000\016JFIFkeep-cover"
+        local ss_path = assert(Storage.saveScreensaverCover(jpg_bytes, opts))
+        local stray_file = zones.cache .. "/stray_temp.dat"
+        local cover_file = Storage.getCoverCachePath("series", "s9", opts)
+        local epub_file = Storage.getEpubCachePath("b9", opts)
+        writeRawFile(stray_file, "delete-me")
+        writeRawFile(cover_file, "delete-cover")
+        writeRawFile(epub_file, "delete-epub")
+        assert.is_true(Storage.saveScreensaverBackup({ had_type = true, screensaver_type = "message" }, opts))
+
+        local res = Storage.clearTempCache(opts)
+        assert.is_true(res.ok)
+        assert.is_nil(lfs.attributes(stray_file))
+        assert.is_nil(lfs.attributes(cover_file))
+        assert.is_nil(lfs.attributes(epub_file))
+        -- Active screensaver cover and state/ backup MUST survive temp cache clearing.
+        assert.are.equal(jpg_bytes, readRawFile(ss_path))
+        assert.are.equal(ss_path, Storage.findActiveScreensaverCover(opts))
+        local backup = Storage.loadScreensaverBackup(opts)
+        assert.are.same({ had_type = true, screensaver_type = "message" }, backup)
+    end)
+
+    it("guards screensaver_backup.lua against consecutive overwrite unless opts.force == true", function()
+        local opts = { data_dir = tmp_dir .. "/data", ffi_util = false }
+
+        -- Removing non-existent backup is idempotent.
+        local ok_rm0, err_rm0 = Storage.removeScreensaverBackup(opts)
+        assert.is_true(ok_rm0)
+        assert.is_nil(err_rm0)
+        assert.is_nil(Storage.loadScreensaverBackup(opts))
+
+        local first_backup = {
+            had_type = true,
+            screensaver_type = "random_image",
+            had_cover = false,
+        }
+        local ok1, err1 = Storage.saveScreensaverBackup(first_backup, opts)
+        assert.is_true(ok1)
+        assert.is_nil(err1)
+        assert.are.same(first_backup, Storage.loadScreensaverBackup(opts))
+
+        -- Second save without force MUST NOT overwrite original host backup!
+        local clobber_attempt = {
+            had_type = true,
+            screensaver_type = "document_cover",
+            had_cover = true,
+            screensaver_document_cover = "/cache/screensaver_cover.jpg",
+        }
+        local ok2, reason2 = Storage.saveScreensaverBackup(clobber_attempt, opts)
+        assert.is_true(ok2)
+        assert.are.equal("already_backed_up", reason2)
+        assert.are.same(first_backup, Storage.loadScreensaverBackup(opts))
+
+        -- Explicit opts.force == true replaces backup.
+        local ok3, err3 = Storage.saveScreensaverBackup(clobber_attempt, {
+            data_dir = opts.data_dir,
+            ffi_util = false,
+            force = true,
+        })
+        assert.is_true(ok3)
+        assert.is_nil(err3)
+        assert.are.same(clobber_attempt, Storage.loadScreensaverBackup(opts))
+
+        -- Clean removal.
+        assert.is_true(Storage.removeScreensaverBackup(opts))
+        assert.is_nil(Storage.loadScreensaverBackup(opts))
+        assert.is_true(Storage.removeScreensaverBackup(opts))
+    end)
 end)
 
 describe("usb_auth.lua", function()

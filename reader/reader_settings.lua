@@ -31,6 +31,8 @@ ReaderSettings.DEVICE_ONLY_KEYS = {
     swipe_mode = true,
     exit_to_native = true,
     server_offload = true,
+    lockscreen_manga_cover = true,
+    keep_wifi_alive = true,
 }
 
 -- Complete reader/filter/device defaults (1:1 aligned with Android e-ink edition, no continuous webtoon).
@@ -53,12 +55,12 @@ ReaderSettings.DEFAULTS = {
     tap_zone_invert = "none",
 
     -- Tab 1: General & refresh
-    show_page_number = true,
+    show_page_number = false,
     always_show_chapter_transition = true,
     show_tap_guide = false,
     invert_hw_keys = false,
-    refresh_policy = "smart_ghosting",
-    swipe_mode = "standard",
+    refresh_policy = "every_1",
+    swipe_mode = "off",
 
     -- Tab 2: Color & levels filter
     level_enabled = false,
@@ -76,6 +78,8 @@ ReaderSettings.DEFAULTS = {
     default_layout_mode = "single",
     exit_to_native = true,
     server_offload = false,
+    lockscreen_manga_cover = true,
+    keep_wifi_alive = true,
 }
 
 -- Enum whitelists (notably excludes continuous webtoon scrolling per UD-05).
@@ -97,6 +101,7 @@ local VALID_ENUMS = {
         fit_width = true,
         fit_height = true,
         smart_fit = true,
+        original = true,
     },
     zoom_start = {
         auto = true,
@@ -194,6 +199,12 @@ local function canonicalizeKeyAndValue(key, value)
     local val = value
     if canon == "reading_mode" and val == "vertical" then
         val = "vertical_paged"
+    elseif canon == "refresh_policy" then
+        if val == "smart" then
+            val = "smart_ghosting"
+        elseif val == "koreader" then
+            val = "follow_koreader"
+        end
     end
     return canon, val
 end

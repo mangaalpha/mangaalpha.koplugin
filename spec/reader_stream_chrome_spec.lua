@@ -1005,6 +1005,7 @@ describe("MangaReader end-to-end streaming, caching & lifecycle", function()
 
         -- Switch to LTR: p2 on left, p3 on right
         rs:setSetting("global", nil, "reading_mode", "ltr")
+        reader:onSettingsChanged({ rebuild_slots = false })
         local screen_ltr = makeMockBlitbuffer(1872, 1404, "screen_ltr")
         reader:paintTo(screen_ltr, 0, 0)
         assert.are.equal(2, reader._last_paint_layout.left_page)
@@ -1172,7 +1173,7 @@ describe("MangaReader end-to-end streaming, caching & lifecycle", function()
 
     it("debounces progress via 10s scheduleIn/unschedule, persists to atomic outbox first, and keeps outbox on failure", function()
         local ui = makeFakeUIManager()
-        local rs = makeMockReaderSettings()
+        local rs = makeMockReaderSettings({ keep_wifi_alive = false })
         local api = makeMockApiClient()
         api.patch_should_succeed = false -- simulate offline so outbox retains entry!
         local pipe = makeMockImagePipeline()
@@ -2028,5 +2029,411 @@ describe("ReaderChrome bars, menus, tap guide & 3-Tab zero-scroll settings drawe
         end)
         removeDirRecursive(tmp_dir)
         assert.is_true(ok_test, tostring(err_test))
+    end)
+
+    it("uses new defaults (show_page_number=false, every_1, swipe off, 分段刷新) and passes fit_max_w/h", function()
+        assert.is_false(StreamReader.DEFAULT_SETTINGS.show_page_number)
+        assert.are.equal("every_1", StreamReader.DEFAULT_SETTINGS.full_refresh_policy)
+        assert.are.equal("off", StreamReader.DEFAULT_SETTINGS.swipe_animation)
+        assert.is_true(StreamReader.DEFAULT_SETTINGS.lockscreen_manga_cover)
+        assert.is_true(StreamReader.DEFAULT_SETTINGS.keep_wifi_alive)
+
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings()
+        local pipe = makeMockImagePipeline()
+        local gov = makeMockSwipeGovernor()
+        local src = makeMockPageSource({
+            b1 = {
+                book_id = "b1",
+                total_pages = 2,
+                pages = {
+                    { number = 1, width = 1000, height = 1400 },
+                    { number = 2, width = 1000, height = 1400 },
+                },
+            },
+        })
+
+        local reader = StreamReader.new({
+            book = { id = "b1", title = "Vol 1", seriesId = "s1" },
+            page_source = src,
+            image_pipeline = pipe,
+            swipe_governor = gov,
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1404, h = 1872, dpi = 300 },
+            device = makeMockDevice(false),
+        })
+        reader:open()
+
+        -- Default single-page requests bypass_low_bw=true and passes fit_max_w/h + scale_type.
+        assert.is_true(src.fetch_calls[1].render_profile.bypass_low_bw)
+        assert.are.equal(1404, pipe.decode_calls[1].opts.fit_max_w)
+        assert.are.equal(1872, pipe.decode_calls[1].opts.fit_max_h)
+        assert.are.equal("fit_screen", pipe.decode_calls[1].opts.scale_type)
+        assert.are.equal("every_1", gov.evaluate_calls[1].policy)
+        assert.are.equal("off", gov.refresh_calls[1].swipe_mode)
+
+        -- Page badge MUST stay hidden by default when show_page_number == false.
+        local bb = makeMockBlitbuffer(1404, 1872, "screen")
+        reader:paintTo(bb, 0, 0)
+        assert.is_nil(reader.chrome._last_page_badge)
+
+        -- Oversized single-axis blit (e.g. fit_height) respects zoom_start (RTL auto -> right edge, center -> mid).
+        local wide_bb = makeMockBlitbuffer(2400, 1872, "wide_fit_h")
+        local placed_rtl = reader:_blitCentered(bb, wide_bb, 0, 0, 1404, 1872, "center", "right", "top")
+        assert.are.equal(2400 - 1404, placed_rtl.sx)
+        assert.are.equal(0, placed_rtl.sy)
+        local placed_ctr = reader:_blitCentered(bb, wide_bb, 0, 0, 1404, 1872, "center", "center", "center")
+        assert.are.equal(math.floor((2400 - 1404) / 2), placed_ctr.sx)
+
+        -- ReaderChrome Tab 1 menu item MUST be named "分段刷新" (not "丝滑无闪扫页").
+        local tab1_blocks = reader.chrome:buildSettingsTabBlocks(ReaderChrome.TAB_GENERAL, 600)
+        local found_new_label = false
+        for i = 1, #tab1_blocks do
+            assert.are_not.equal("丝滑无闪扫页", tab1_blocks[i].title)
+            if tab1_blocks[i].key == "swipe_animation" then
+                assert.are.equal("分段刷新", tab1_blocks[i].title)
+                found_new_label = true
+            end
+        end
+        assert.is_true(found_new_label)
+
+        reader:onCloseWidget()
+    end)
+
+    it("falls back ONCE from bypass_low_bw=true to server JPEG transcode on unsupported AVIF/HEIC/JXL", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings()
+
+        -- Page 1 returns AVIF when bypass_low_bw=true, and valid JPEG when bypass_low_bw=false.
+        -- Page 2 returns unsupported AVIF on BOTH attempts to verify strict 1-retry cap (no infinite loop!).
+        local src = makeMockPageSource({
+            b_rare = {
+                book_id = "b_rare",
+                total_pages = 2,
+                pages = {
+                    { number = 1, width = 1000, height = 1400 },
+                    { number = 2, width = 1000, height = 1400 },
+                },
+            },
+        }, function(_bid, slot_item, render_profile)
+            if slot_item.page == 1 and render_profile and render_profile.bypass_low_bw == false then
+                return "\255\216\255\224TRANSCODED_JPEG_P1", { status = 200, bypass_low_bw = false }
+            end
+            return "\0\0\0\24ftypavifRAW_UNSUPPORTED", { status = 200, bypass_low_bw = true }
+        end)
+
+        local pipe = makeMockImagePipeline()
+        local orig_decode = pipe.decodeAndTransform
+        function pipe.decodeAndTransform(bytes, dec_opts)
+            if bytes:find("ftypavif", 1, true) then
+                return nil, nil, "unsupported or unknown image format"
+            end
+            return orig_decode(bytes, dec_opts)
+        end
+
+        local reader = StreamReader.new({
+            book = { id = "b_rare", title = "RareFmt" },
+            page_source = src,
+            image_pipeline = pipe,
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1072, h = 1448, dpi = 300 },
+        })
+
+        reader:open()
+        -- Page 1: first fetched with bypass_low_bw=true -> failed unsupported -> retried ONCE with false -> ready!
+        assert.is_true(reader:isCurrentSlotReady())
+        assert.are.equal("ready", reader._slot_load_state)
+        assert.is_true(reader._transcode_fallback_pages["b_rare:1"])
+        local p1_calls = {}
+        for i = 1, #src.fetch_calls do
+            if src.fetch_calls[i].slot_item.page == 1 then
+                p1_calls[#p1_calls + 1] = src.fetch_calls[i].render_profile.bypass_low_bw
+            end
+        end
+        assert.are.same({ true, false }, p1_calls)
+
+        -- Page 2: even when server still returns unsupported payload on fallback, stops after 1 fallback!
+        reader:nextSlot()
+        assert.is_false(reader:isCurrentSlotReady())
+        assert.are.equal("error", reader._slot_load_state)
+        assert.is_true(reader._transcode_fallback_pages["b_rare:2"])
+        local p2_calls = {}
+        for i = 1, #src.fetch_calls do
+            if src.fetch_calls[i].slot_item.page == 2 and src.fetch_calls[i].render_profile.lane == "interactive" then
+                p2_calls[#p2_calls + 1] = src.fetch_calls[i].render_profile.bypass_low_bw
+            end
+        end
+        -- Either prefetched with true (then 1 interactive false) or interactive true + interactive false; <= 1 false!
+        local false_count = 0
+        for i = 1, #p2_calls do
+            if p2_calls[i] == false then
+                false_count = false_count + 1
+            end
+        end
+        assert.are.equal(1, false_count)
+
+        reader:onCloseWidget()
+    end)
+
+    it("syncs screensaver cover on init, switchVolume, and page-1 bytes fallback", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings()
+        local cover_calls = {}
+        local active_cover_path = nil
+        local mock_plugin = {
+            updateActiveScreensaverCover = function(_self, payload)
+                cover_calls[#cover_calls + 1] = payload
+            end,
+        }
+        local spy_storage = {}
+        for k, v in pairs(Storage) do
+            spy_storage[k] = v
+        end
+        spy_storage.findActiveScreensaverCover = function()
+            return active_cover_path
+        end
+
+        local books = {
+            { id = "bk1", title = "V1", seriesId = "ser1" },
+            { id = "bk2", title = "V2", seriesId = "ser1" },
+        }
+        local src = makeMockPageSource({
+            bk1 = { book_id = "bk1", total_pages = 1, pages = { { number = 1, width = 800, height = 1200 } } },
+            bk2 = { book_id = "bk2", total_pages = 1, pages = { { number = 1, width = 800, height = 1200 } } },
+        })
+        local reader = StreamReader.new({
+            book = books[1],
+            books = books,
+            book_index = 1,
+            series = { id = "ser1", title = "Ser1" },
+            plugin = mock_plugin,
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            storage = spy_storage,
+            ui_manager = ui,
+            screen = { w = 1072, h = 1448, dpi = 300 },
+        })
+
+        -- init() called updateActiveScreensaverCover for bk1
+        assert.are.equal(1, #cover_calls)
+        assert.are.equal("bk1", cover_calls[1].book_id)
+        assert.is_nil(cover_calls[1].bytes)
+
+        -- open() decodes page 1 -> active_cover_path is nil -> fallback sends page 1 bytes!
+        reader:open()
+        assert.are.equal(2, #cover_calls)
+        assert.are.equal("bk1", cover_calls[2].book_id)
+        assert.is_string(cover_calls[2].bytes)
+
+        -- switchVolume to bk2 with active_cover_path already set -> calls for bk2 on switch, skips bytes fallback!
+        active_cover_path = "/tmp/active_cover.jpg"
+        reader:switchVolume(books[2], 2)
+        assert.are.equal(3, #cover_calls)
+        assert.are.equal("bk2", cover_calls[3].book_id)
+        assert.is_nil(cover_calls[3].bytes)
+
+        reader:onCloseWidget()
+    end)
+
+    it("manages Wi-Fi keepalive on open/suspend/resume/close and auto-reconnects via runWhenConnected", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings()
+        local ka_events = {}
+        local run_when_connected_cbs = {}
+
+        local mock_hw = {
+            createWifiKeepaliveController = function(opts)
+                ka_events[#ka_events + 1] = "create:" .. tostring(opts.enabled)
+                return {
+                    start = function() ka_events[#ka_events + 1] = "start" end,
+                    onSuspend = function() ka_events[#ka_events + 1] = "suspend" end,
+                    onResume = function() ka_events[#ka_events + 1] = "resume" end,
+                    stop = function() ka_events[#ka_events + 1] = "stop" end,
+                }
+            end,
+            runWhenConnected = function(cb)
+                run_when_connected_cbs[#run_when_connected_cbs + 1] = cb
+            end,
+        }
+
+        local is_connected = false
+        local mock_net = {
+            isConnected = function()
+                return is_connected
+            end,
+            -- Poison pill (INVARIANT §1.3): NEVER call runWhenOnline!
+            runWhenOnline = function()
+                error("FORBIDDEN: must never call NetworkMgr:runWhenOnline")
+            end,
+        }
+
+        local src = makeMockPageSource({
+            b1 = {
+                book_id = "b1",
+                total_pages = 2,
+                pages = {
+                    { number = 1, width = 1000, height = 1400 },
+                    { number = 2, width = 1000, height = 1400 },
+                },
+            },
+        })
+        local api = makeMockApiClient()
+        api.server_url = "https://manga.example.com"
+
+        local reader = StreamReader.new({
+            book = { id = "b1", title = "Vol 1" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            api_client = api,
+            http_worker = mock_hw,
+            network_mgr = mock_net,
+            ui_manager = ui,
+            screen = { w = 1072, h = 1448, dpi = 300 },
+        })
+
+        -- Keepalive created and started on init!
+        assert.are.same({ "create:true", "start" }, ka_events)
+
+        -- Open while disconnected -> enters reconnecting state, paints reconnect box, invokes runWhenConnected!
+        reader:open()
+        assert.are.equal("reconnecting", reader._slot_load_state)
+        assert.are.equal(1, #run_when_connected_cbs)
+        local screen_reconn = makeMockBlitbuffer(1072, 1448, "screen_reconn")
+        reader:paintTo(screen_reconn, 0, 0)
+        assert.are.equal("status_reconnecting", reader._last_paint_layout.kind)
+        assert.is_true(#screen_reconn.texts >= 1)
+
+        -- Wi-Fi reconnects -> callback loads manifest & page 1 cleanly!
+        is_connected = true
+        run_when_connected_cbs[1]()
+        assert.is_true(reader:isCurrentSlotReady())
+        assert.are.equal("ready", reader._slot_load_state)
+
+        -- Suspend stops keepalive immediately; resume restores keepalive and reloads unready slot!
+        reader:onSuspend()
+        assert.are.equal("suspend", ka_events[#ka_events])
+
+        -- Simulate returning from sleep on an uncached page 2 while Wi-Fi dropped
+        reader:_clearRawCache()
+        reader.current_slot_index = 2
+        is_connected = false
+        reader:onResume()
+        assert.are.equal("resume", ka_events[#ka_events])
+        assert.are.equal("reconnecting", reader._slot_load_state)
+        assert.are.equal(2, #run_when_connected_cbs)
+        is_connected = true
+        run_when_connected_cbs[2]()
+        assert.is_true(reader:isCurrentSlotReady())
+
+        -- Close stops keepalive immediately!
+        reader:close()
+        assert.are.equal("stop", ka_events[#ka_events])
+    end)
+
+    it("renders loading box & sanitized dual-button error panel with tap/key actions without blocking chrome menu", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings()
+        local reconnect_calls = 0
+        local mock_hw = {
+            runWhenConnected = function(cb)
+                reconnect_calls = reconnect_calls + 1
+                cb()
+            end,
+        }
+
+        local mode = "defer"
+        local deferred_cb = nil
+        local src = {
+            getManifest = function(_self, bid, cb)
+                cb(true, {
+                    book_id = bid,
+                    total_pages = 3,
+                    pages = {
+                        { number = 1, width = 1000, height = 1400 },
+                        { number = 2, width = 1000, height = 1400 },
+                        { number = 3, width = 1000, height = 1400 },
+                    },
+                })
+            end,
+            fetchSlotBytes = function(_self, _bid, slot_item, _profile, cb)
+                if mode == "defer" then
+                    deferred_cb = cb
+                elseif mode == "fail" then
+                    cb(false, nil, { status = 500 },
+                        "HTTP 500 from http://192.168.1.100:8080/api X-API-Key: demo_secret_token")
+                else
+                    cb(true, "\255\216\255\224OKJPEG_" .. tostring(slot_item.page), { status = 200 }, nil)
+                end
+            end,
+            cancelPrefetch = function() end,
+        }
+
+        local closed_called = false
+        local reader = StreamReader.new({
+            book = { id = "b_ui", title = "Vol 1" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            http_worker = mock_hw,
+            ui_manager = ui,
+            screen = { w = 1072, h = 1448, dpi = 300 },
+            on_close = function()
+                closed_called = true
+            end,
+        })
+
+        -- 1. Deferred fetch -> loading state paints loading box (never silent white screen).
+        reader:open()
+        assert.are.equal("loading", reader._slot_load_state)
+        local screen_load = makeMockBlitbuffer(1072, 1448, "screen_load")
+        reader:paintTo(screen_load, 0, 0)
+        assert.are.equal("status_loading", reader._last_paint_layout.kind)
+        assert.is_truthy(reader._last_paint_layout.text:find("1 / 3", 1, true))
+
+        -- 2. Non-network HTTP 500 error -> error panel with sanitized summary & 2 clickable buttons.
+        mode = "fail"
+        deferred_cb(false, nil, { status = 500 },
+            "HTTP 500 from http://192.168.1.100:8080/api X-API-Key: demo_secret_token")
+        assert.are.equal("error", reader._slot_load_state)
+        assert.is_nil(reader._slot_error_msg:find("192.168.1.100", 1, true))
+        assert.is_nil(reader._slot_error_msg:find("demo_secret_token", 1, true))
+
+        local screen_err = makeMockBlitbuffer(1072, 1448, "screen_err")
+        reader:paintTo(screen_err, 0, 0)
+        assert.are.equal("status_error", reader._last_paint_layout.kind)
+        assert.is_table(reader._error_panel_buttons)
+        local retry_d = reader._error_panel_buttons.retry.dimen
+        local back_d = reader._error_panel_buttons.back.dimen
+        assert.is_true(retry_d.w > 0 and retry_d.h > 0)
+        assert.is_true(back_d.w > 0 and back_d.h > 0)
+
+        -- 3. Tapping outside the panel in center zone STILL opens top/bottom chrome bars!
+        reader:onTapReader(nil, { pos = { x = 536, y = 120 } })
+        assert.is_true(reader.chrome:isBarsVisible())
+        reader.chrome:hideBars()
+
+        -- 4. Tapping [重连 Wi-Fi 并重试] runs runWhenConnected and reloads page to ready!
+        mode = "ok"
+        reader:onTapReader(nil, { pos = { x = retry_d.x + 10, y = retry_d.y + 10 } })
+        assert.are.equal(1, reconnect_calls)
+        assert.is_true(reader:isCurrentSlotReady())
+        assert.are.equal("ready", reader._slot_load_state)
+
+        -- 5. Fail again on uncached page 3 -> keyboard focus Left/Right + Press on [返回书架] closes reader!
+        reader:_clearRawCache()
+        mode = "fail"
+        reader:goToSlot(3)
+        assert.are.equal("error", reader._slot_load_state)
+        reader:paintTo(makeMockBlitbuffer(1072, 1448, "screen_err2"), 0, 0)
+        assert.are.equal(1, reader._error_panel_focus_idx)
+        assert.is_true(reader:onKeyPress("Right"))
+        assert.are.equal(2, reader._error_panel_focus_idx)
+        assert.is_true(reader:onKeyPress("Press"))
+        assert.is_true(reader._closed)
+        assert.is_true(closed_called)
     end)
 end)

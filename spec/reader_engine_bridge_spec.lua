@@ -318,6 +318,17 @@ describe("RemotePageSource (reader/page_source.lua)", function()
         assert.is_true(meta2.low_bandwidth)
         assert.is_true(meta2.retried_high_res)
         assert.are.equal(3, #reqs)
+
+        -- Explicit force_transcode suppresses low_bw=0 retry even if prefer_high_res were set.
+        local ok3, bytes3, meta3
+        src:fetchSlotBytes("bk-8", { page = 3 }, { prefer_high_res = true, force_transcode = true }, function(ok, bytes, meta)
+            ok3, bytes3, meta3 = ok, bytes, meta
+        end)
+        assert.is_true(ok3)
+        assert.are.equal("LOW_BW_ONLY", bytes3)
+        assert.is_false(meta3.retried_high_res)
+        assert.are.equal(4, #reqs)
+        assert.is_nil(reqs[4].url:find("low_bw=0", 1, true))
     end)
 
     it("flags meta.archive_locked on HTTP 423 or ARCHIVE_LOCKED payload", function()
@@ -519,8 +530,36 @@ describe("EinkSwipeGovernor (reader/eink_swipe_governor.lua)", function()
         assert.is_true(math.abs(grid_c8[1] - (128 / 255)) < 1e-6)
     end)
 
-    it("triggers peak, global, hard_max=36, resets cleanly, and suppresses high-texture false positives", function()
+    it("defaults to every_1 full refresh and swipe_mode off out of the box", function()
         local gov = EinkSwipeGovernor.new()
+        assert.are.equal("every_1", gov.refresh_policy)
+        assert.are.equal("off", gov.swipe_mode)
+
+        local r = gov:evaluateTurn(makeUniformGrid(0.5))
+        assert.is_true(r.need_full_refresh)
+        assert.are.equal("every_1", r.reason)
+
+        local dirty_calls = {}
+        local kobo = makeStrictDevice({ isKobo = true, hasColorScreen = false })
+        local screen = { w = 1072, h = 1448, alignment_constraint = 8, refreshPartial = function() end }
+        local res = gov:performTurnRefresh({
+            device = kobo,
+            screen = screen,
+            ui_manager = {
+                setDirty = function(_self, widget, mode)
+                    dirty_calls[#dirty_calls + 1] = { widget = widget, mode = mode }
+                end,
+            },
+            widget = "reader_w",
+            need_full_refresh = false,
+        })
+        assert.are.equal("standard", res.path)
+        assert.are.equal(0, res.steps)
+        assert.are.equal(1, #dirty_calls)
+    end)
+
+    it("triggers peak, global, hard_max=36, resets cleanly, and suppresses high-texture false positives", function()
+        local gov = EinkSwipeGovernor.new({ refresh_policy = "smart_ghosting" })
 
         -- 1. Dark (<80/255) -> Bright (>200/255) in flat region immediately triggers peak >= 0.34.
         local r1 = gov:evaluateTurn(makeUniformGrid(0.05))
@@ -765,10 +804,24 @@ describe("ReaderSettings (reader/reader_settings.lua)", function()
             scheduler = sched,
         })
         local eff_b1 = rs_b:getEffective("ser-1")
-        assert.are.equal("standard", eff_b1.swipe_mode) -- dev-B default, unaffected by dev-A's "fast"
+        assert.are.equal("off", eff_b1.swipe_mode) -- dev-B default, unaffected by dev-A's "fast"
+        assert.are.equal("every_1", eff_b1.refresh_policy)
+        assert.is_false(eff_b1.show_page_number)
+        assert.is_true(eff_b1.lockscreen_manga_cover)
+        assert.is_true(eff_b1.keep_wifi_alive)
         assert.are.equal("vertical_paged", eff_b1.reading_mode) -- series override shared
         local eff_b2 = rs_b:getEffective("ser-2")
         assert.are.equal("ltr", eff_b2.reading_mode) -- global (not dev-A's device override)
+
+        -- Verify scale_type="original" and new device-only keys stay isolated per device.
+        assert.is_true(rs_b:setSetting("global", nil, "scale_type", "original"))
+        assert.are.equal("original", rs_b:getEffective("ser-1").scale_type)
+        assert.is_true(rs_b:setSetting("series", "ser-1", "lockscreen_manga_cover", false))
+        assert.is_true(rs_b:setSetting("series", "ser-1", "keep_wifi_alive", false))
+        assert.is_nil(rs_b.cfg.series["ser-1"].lockscreen_manga_cover)
+        assert.is_nil(rs_b.cfg.series["ser-1"].keep_wifi_alive)
+        assert.is_false(rs_b.cfg.devices["dev-B"].device_prefs.lockscreen_manga_cover)
+        assert.is_false(rs_b.cfg.devices["dev-B"].device_prefs.keep_wifi_alive)
     end)
 
     it("debounces 250ms, atomically persists locally BEFORE pushing koreader.* keys, and degrades silently on HTTP 400", function()
@@ -1589,5 +1642,51 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         patch_cbs[2](true)
         local after_fresh = Storage.loadProgressOutbox(storage_opts)
         assert.is_nil(after_fresh["epub-cas"])
+    end)
+
+    it("syncs active screensaver cover on openOnlineEpub handoff and onReaderReady", function()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local epub1 = Storage.getEpubCachePath("epub-cov-1", storage_opts)
+        local epub2 = Storage.getEpubCachePath("epub-cov-2", storage_opts)
+        Storage.ensureZones(storage_opts)
+        Storage.atomicWriteFile(epub1, "PK\3\4EPUB1", { ffi_util = false })
+        Storage.atomicWriteFile(epub2, "PK\3\4EPUB2", { ffi_util = false })
+
+        local cover_updates = {}
+        local mock_plugin = {
+            updateActiveScreensaverCover = function(_self, payload)
+                cover_updates[#cover_updates + 1] = payload
+            end,
+        }
+
+        local bridge = NativeEpubBridge.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            launcher = Launcher,
+            reader_ui = { showReader = function() end },
+        })
+
+        -- 1. Passing ctx.plugin triggers cover update immediately during openOnlineEpub handoff.
+        assert.is_true(bridge:openOnlineEpub(
+            { id = "epub-cov-1", seriesId = "ser-epub-1", mediaProfile = "EPUB" },
+            { plugin = mock_plugin }
+        ))
+        assert.are.equal(1, #cover_updates)
+        assert.are.equal("epub-cov-1", cover_updates[1].book_id)
+        assert.are.equal("ser-epub-1", cover_updates[1].series_id)
+
+        -- 2. When openEpub did not have plugin, ReaderUI's onReaderReady(plugin) syncs the cover.
+        assert.is_true(bridge:openEpub({ id = "epub-cov-2", seriesId = "ser-epub-2", mediaProfile = "EPUB" }, {}))
+        assert.are.equal(1, #cover_updates)
+        local rui_plugin = {
+            ui = { document = { file = epub2, info = { has_pages = false } } },
+            updateActiveScreensaverCover = function(_self, payload)
+                cover_updates[#cover_updates + 1] = payload
+            end,
+        }
+        assert.is_nil(bridge:onReaderReady(rui_plugin))
+        assert.are.equal(2, #cover_updates)
+        assert.are.equal("epub-cov-2", cover_updates[2].book_id)
+        assert.are.equal("ser-epub-2", cover_updates[2].series_id)
     end)
 end)

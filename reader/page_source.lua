@@ -340,12 +340,14 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
             local archive_locked = isArchiveLockedResponse(res, headers)
 
             -- Automatically retry once with bypass_low_bw=true (&low_bw=0) when high-res decoding
-            -- (e.g. wide-page split or 10-inch dual-page spread) receives a low-bandwidth response.
+            -- (e.g. wide-page split or 10-inch dual-page spread) receives a low-bandwidth response,
+            -- unless caller explicitly requested server JPEG transcode fallback (force_transcode).
             if attempt == 1
                 and res.ok == true
                 and not archive_locked
                 and low_bw == true
                 and not is_raw
+                and profile.force_transcode ~= true
                 and profile.prefer_high_res == true
                 and profile.bypass_low_bw ~= true then
                 local retry_profile = shallowCopy(profile)
@@ -377,6 +379,7 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
                 low_bandwidth = low_bw,
                 archive_locked = archive_locked,
                 retried_high_res = (attempt > 1),
+                bypass_low_bw = (profile.bypass_low_bw == true) or (attempt > 1),
             }
 
             if archive_locked then

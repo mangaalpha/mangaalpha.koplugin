@@ -615,6 +615,15 @@ local function runFullMode()
         end
     end
 
+    -- Verify 6-Tab main shell + top system status bar contract (UD-05)
+    assert(type(shell.TABS) == "table" and #shell.TABS == 6 and shell.TABS[6] == "settings",
+        "expected 6-Tab EinkShell with settings as 6th tab, got: " .. tostring(shell.TABS and #shell.TABS))
+    assert(type(shell._status_bar) == "table", "expected top system status bar widget on EinkShell")
+    local st_left = type(shell._formatStatusTime) == "function" and shell:_formatStatusTime() or ""
+    local st_right = type(shell._formatStatusRight) == "function" and shell:_formatStatusRight() or ""
+    assert(type(st_left) == "string" and st_left ~= "", "expected top system status bar time text")
+    assert(type(st_right) == "string" and st_right ~= "", "expected top system status bar Wi-Fi/battery text")
+
     captureScreen("01_bookshelf.png", {
         step = "bookshelf",
         expected_texts = shelf_expected,
@@ -665,6 +674,20 @@ local function runFullMode()
         end
     end
 
+    -- Verify DetailView pagination invariant (never traps hidden volumes at 1/1) & 7.8" 2x3=6 layout
+    local d_ps = math.max(1, (detail_widget.grid_layout and detail_widget.grid_layout.page_size) or 1)
+    local d_total = tonumber(detail_widget.total_elements) or #(detail_widget.books or {})
+    local expected_pages = math.max(1, math.ceil(d_total / d_ps))
+    assert(detail_widget.total_pages == expected_pages,
+        string.format("DetailView total_pages mismatch: got %s expected %d (total=%d page_size=%d)",
+            tostring(detail_widget.total_pages), expected_pages, d_total, d_ps))
+    if sw == 1404 and sh == 1872 and detail_widget.grid_layout then
+        assert(detail_widget.grid_layout.rows >= 2 and detail_widget.grid_layout.cols >= 3,
+            string.format("expected 7.8\" DetailView >= 2x3 grid, got %dx%d",
+                tonumber(detail_widget.grid_layout.rows) or 0,
+                tonumber(detail_widget.grid_layout.cols) or 0))
+    end
+
     captureScreen("02_detail.png", {
         step = "series_detail",
         expected_texts = detail_expected,
@@ -704,6 +727,20 @@ local function runFullMode()
         expected_texts = {},
     })
     assert(reader_widget._last_paint_layout ~= nil, "StreamReader did not paint decoded page onto Screen.bb")
+    -- Verify default hidden page number (2B) & full-screen upscaling of <1100x1500 comic pages (1B)
+    local eff_r = (type(reader_widget.getEffectiveSettings) == "function" and reader_widget:getEffectiveSettings())
+        or reader_widget.settings or {}
+    assert(eff_r.show_page_number == false,
+        "expected default show_page_number == false, got: " .. tostring(eff_r.show_page_number))
+    if is_synthetic_server and sw >= 1000 and sh > sw
+        and type(reader_widget._last_paint_layout.rect) == "table" then
+        local pr = reader_widget._last_paint_layout.rect
+        local filled_w = (tonumber(pr.w) or 0) >= math.floor(sw * 0.90)
+        local filled_h = (tonumber(pr.h) or 0) >= math.floor(sh * 0.90)
+        assert(filled_w or filled_h,
+            string.format("expected small synthetic page to upscale flush to %dx%d viewport, got painted %sx%s",
+                sw, sh, tostring(pr.w), tostring(pr.h)))
+    end
 
     local function getReaderChrome(rw)
         return rw.chrome or rw._chrome
@@ -748,6 +785,41 @@ local function runFullMode()
             step = "reader_settings_drawer",
             expected_texts = {},
         })
+        -- Verify fixed drawer height on page 3/3 (zero stacked-page ghosting) & live Tab switch repaint
+        local sheet = ch_now.active_settings_sheet
+        if type(sheet) == "table" and type(sheet.sheet_dimen) == "table" then
+            local orig_y = sheet.sheet_dimen.y
+            local orig_h = sheet.sheet_dimen.h
+            local total_p = (type(sheet.pages) == "table" and #sheet.pages)
+                or tonumber(sheet.total_pages)
+                or 1
+            if total_p > 1 and type(sheet.setPage) == "function" then
+                sheet:setPage(total_p)
+                pumpUiLoop(function() return false end, 0.25)
+                assert(sheet.page == total_p, "settings sheet failed to turn to last page")
+                assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
+                    string.format("MonoBottomSheet height jumped on page %d: (%d,%d) -> (%d,%d)",
+                        sheet.page, orig_y, orig_h, sheet.sheet_dimen.y, sheet.sheet_dimen.h))
+                captureScreen("05b_reader_settings_page3.png", {
+                    step = "reader_settings_page3",
+                    expected_texts = {},
+                })
+            end
+            if type(ch_now.selectSettingsTab) == "function" then
+                ch_now:selectSettingsTab(1) -- Tab 常规
+                pumpUiLoop(function() return false end, 0.25)
+                assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
+                    "MonoBottomSheet height jumped switching to 常规 tab")
+                captureScreen("05c_reader_settings_general.png", {
+                    step = "reader_settings_general",
+                    expected_texts = { "分段刷新", "每1页", "显示底部页码" },
+                })
+                ch_now:selectSettingsTab(2) -- Tab 色彩滤镜
+                pumpUiLoop(function() return false end, 0.25)
+                assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
+                    "MonoBottomSheet height jumped switching to 色彩滤镜 tab")
+            end
+        end
         if type(ch_now.dismissTopLayer) == "function" then
             pcall(ch_now.dismissTopLayer, ch_now)
         end
@@ -763,7 +835,7 @@ local function runFullMode()
         expected_texts = {},
     })
 
-    -- Close manga reader back to detail/shelf.
+    -- Close manga reader AND detail view back to 6-Tab EinkShell before opening embedded Settings tab.
     if type(reader_widget.close) == "function" then
         pcall(reader_widget.close, reader_widget)
     elseif type(reader_widget.onClose) == "function" then
@@ -773,26 +845,26 @@ local function runFullMode()
     end
     pumpUiLoop(function() return UIManager:getTopmostVisibleWidget() ~= reader_widget end, 2.0)
 
-    -- P0-3: Bookshelf 3-Tab Settings page (账户 | 显示 | 插件).
-    if type(shell.openSettings) == "function" then
-        local settings_widget = shell:openSettings()
-        pumpUiLoop(function()
-            local top = UIManager:getTopmostVisibleWidget()
-            return top ~= nil and top ~= shell and top ~= detail_widget
-        end, 3.0)
+    if detail_widget and detail_widget ~= shell then
+        if type(detail_widget.onClose) == "function" then
+            pcall(detail_widget.onClose, detail_widget)
+        else
+            UIManager:close(detail_widget)
+        end
+        pumpUiLoop(function() return UIManager:getTopmostVisibleWidget() == shell end, 2.0)
+    end
+
+    -- Verify 6th Tab embedded Settings page (top status bar + [搜索漫画]/[退出 MangaAlpha] + 账户|显示|插件 + 6-Tab).
+    if type(shell.switchTab) == "function" then
+        shell:switchTab("settings")
+        pumpUiLoop(function() return shell.active_tab == "settings" end, 2.0)
+        pumpUiLoop(function() return false end, 0.25)
         captureScreen("07_bookshelf_settings.png", {
             step = "bookshelf_settings",
-            expected_texts = {},
+            expected_texts = { "搜索漫画", "退出 MangaAlpha", "账户", "显示", "插件" },
         })
-        local top_s = settings_widget or UIManager:getTopmostVisibleWidget()
-        if top_s and top_s ~= shell and top_s ~= detail_widget then
-            if type(top_s.onClose) == "function" then
-                pcall(top_s.onClose, top_s)
-            else
-                UIManager:close(top_s)
-            end
-        end
-        pumpUiLoop(function() return true end, 0.2)
+        shell:switchTab("home")
+        pumpUiLoop(function() return shell.active_tab == "home" end, 2.0)
     end
 
     -- P0-3: Online streaming EPUB handoff to native KOReader ReaderUI + return progress check.

@@ -167,7 +167,9 @@ function H.resolveProxy(injected, mod_name, fallback)
     return setmetatable({}, {
         __index = function(_tbl, key)
             local val = primary[key]
-            if val ~= nil then
+            -- Use type(val) ~= "nil" rather than val ~= nil so LuaJIT FFI cdata (e.g. Color8)
+            -- never triggers Blitbuffer Color:__eq(cdata, nil) metamethod crash.
+            if type(val) ~= "nil" then
                 return val
             end
             return fallback[key]
@@ -798,6 +800,51 @@ function H.wrapFullScreen(inner, width, height)
     return { _widget_kind = "RootFrame", width = width, height = height, child = inner }
 end
 
+function H.rectContainsPoint(rect, point)
+    if type(rect) ~= "table" or type(point) ~= "table" then
+        return false
+    end
+    local px, py = point.x, point.y
+    if type(px) ~= "number" or type(py) ~= "number" then
+        return false
+    end
+    local rx = rect.x or 0
+    local ry = rect.y or 0
+    local rw = rect.w or 0
+    local rh = rect.h or 0
+    return px >= rx and px < (rx + rw) and py >= ry and py < (ry + rh)
+end
+
+function H.extractGesture(arg_or_ges, maybe_ges)
+    if type(maybe_ges) == "table" then
+        return maybe_ges
+    end
+    if type(arg_or_ges) == "table" then
+        return arg_or_ges
+    end
+    return nil
+end
+
+function H.measureWidgetH(w)
+    if type(w) ~= "table" then
+        return 0
+    end
+    if type(w.getSize) == "function" then
+        local ok_s, sz = pcall(w.getSize, w)
+        if ok_s and type(sz) == "table" and type(sz.h) == "number" then
+            return math.max(0, math.floor(sz.h))
+        end
+    end
+    if w._widget_kind == "HorizontalGroup" and type(w.children) == "table" then
+        local max_h = 0
+        for i = 1, #w.children do
+            max_h = math.max(max_h, H.measureWidgetH(w.children[i]))
+        end
+        return max_h
+    end
+    return 0
+end
+
 -- ============================================================================
 -- EinkShell Class & Locked Constants
 -- ============================================================================
@@ -807,13 +854,14 @@ local EinkShell = BaseWidget:extend{
     covers_fullscreen = true,
 }
 
-EinkShell.TABS = { "home", "library", "collections", "readlists", "history" }
+EinkShell.TABS = { "home", "library", "collections", "readlists", "history", "settings" }
 EinkShell.TAB_LABELS = {
     home = "首页",
     library = "书库",
     collections = "收藏",
     readlists = "列表",
     history = "历史",
+    settings = "设置",
 }
 EinkShell.HOME_MODES = { "recent", "continue" }
 EinkShell.SORT_OPTIONS = {
@@ -822,6 +870,104 @@ EinkShell.SORT_OPTIONS = {
     { key = "metadata.titleSort,asc", label = "标题" },
     { key = "bgmRank,asc", label = "Bangumi 排名" },
 }
+
+local function isValidSortKey(key)
+    if type(key) ~= "string" then
+        return false
+    end
+    for i = 1, #EinkShell.SORT_OPTIONS do
+        if EinkShell.SORT_OPTIONS[i].key == key then
+            return true
+        end
+    end
+    return false
+end
+
+local StatusBarWidget = BaseWidget:extend{
+    width = 1072,
+    height = 42,
+    text_scale = 1.0,
+    left_text = "",
+    right_text = "",
+    get_texts = nil,
+    theme = nil,
+    is_focusable = false,
+    focusable = false,
+}
+
+function StatusBarWidget:init()
+    self.width = math.max(120, math.floor(tonumber(self.width) or 1072))
+    self.height = math.max(36, math.floor(tonumber(self.height) or 42))
+    local theme = self.theme
+    if theme and type(theme.newGeom) == "function" then
+        self._size = theme.newGeom(0, 0, self.width, self.height)
+    else
+        self._size = { x = 0, y = 0, w = self.width, h = self.height }
+    end
+    self.dimen = { x = 0, y = 0, w = self.width, h = self.height }
+    if theme and type(theme.newGeom) == "function" then
+        self.dimen = theme.newGeom(0, 0, self.width, self.height)
+    end
+    self:refreshTexts()
+end
+
+function StatusBarWidget:refreshTexts()
+    if type(self.get_texts) == "function" then
+        local left_s, right_s = self.get_texts()
+        self.left_text = tostring(left_s or "")
+        self.right_text = tostring(right_s or "")
+    end
+end
+
+function StatusBarWidget:getSize()
+    if self._size and type(self._size.copy) == "function" then
+        return self._size:copy()
+    end
+    return { x = 0, y = 0, w = self.width, h = self.height }
+end
+
+function StatusBarWidget:paintTo(bb, x, y)
+    self:refreshTexts()
+    local rx = math.floor(x or 0)
+    local ry = math.floor(y or 0)
+    local w = self.width
+    local h = self.height
+    local theme = self.theme
+    if theme and type(theme.newGeom) == "function" then
+        self.dimen = theme.newGeom(rx, ry, w, h)
+    else
+        self.dimen = { x = rx, y = ry, w = w, h = h }
+    end
+    if not bb or not theme then
+        return
+    end
+    local white = theme.WHITE or "#FFFFFF"
+    local black = theme.BLACK or "#000000"
+    local border_thin = theme.BORDER_THIN or 1
+    if type(theme.paintRect) == "function" then
+        theme.paintRect(bb, rx, ry, w, h, white)
+        theme.paintRect(bb, rx, ry + h - border_thin, w, border_thin, black)
+    end
+    if type(theme.paintText) == "function" then
+        local pad_x = math.floor(14 * (self.text_scale or 1.0) + 0.5)
+        local inner_w = math.max(20, w - 2 * pad_x)
+        local pt = type(theme.scaleFont) == "function" and theme.scaleFont(14, self.text_scale) or 14
+        local left_w = math.floor(inner_w * 0.45)
+        local right_w = inner_w - left_w
+        theme.paintText(bb, rx + pad_x, ry, left_w, h - border_thin, self.left_text, pt, {
+            fg = black,
+            bg = white,
+            bold = true,
+            align = "left",
+        })
+        theme.paintText(bb, rx + pad_x + left_w, ry, right_w, h - border_thin, self.right_text, pt, {
+            fg = black,
+            bg = white,
+            bold = false,
+            align = "right",
+        })
+    end
+end
 
 -- INVARIANT(§1.6): Custom :new MUST invoke InputContainer/FocusManager:_init()
 -- so _ordered_touch_zones and ges_events are initialized before any blank-area tap.
@@ -937,7 +1083,7 @@ function EinkShell:_isNetworkConnected()
     return false
 end
 
-function EinkShell:_loadConfigAndPrefs()
+function EinkShell:_loadConfigAndPrefs(restore_shelf_state)
     local cfg = {
         auth = { server_url = "", api_key = "", insecure_tls = false },
         global = {},
@@ -974,7 +1120,47 @@ function EinkShell:_loadConfigAndPrefs()
         refresh_n = math.max(0, math.floor(refresh_n))
     end
     self.shelf_full_refresh_every = refresh_n
+    self.lockscreen_manga_cover = (prefs.lockscreen_manga_cover ~= false)
+    self.keep_wifi_alive = (prefs.keep_wifi_alive ~= false)
+
+    if restore_shelf_state then
+        if self.initial_home_mode == nil and (prefs.home_mode == "recent" or prefs.home_mode == "continue") then
+            self.home_mode = prefs.home_mode
+        end
+        if self.initial_sort_key == nil and isValidSortKey(prefs.sort_key) then
+            self.sort_key = prefs.sort_key
+        end
+        if type(prefs.selected_library_id) == "string"
+            and prefs.selected_library_id ~= ""
+            and prefs.selected_library_id ~= "all" then
+            self.selected_library_id = prefs.selected_library_id
+        else
+            self.selected_library_id = nil
+        end
+        if type(prefs.merge_bangumi) == "boolean" then
+            self.merge_bangumi = prefs.merge_bangumi
+        end
+    end
     return cfg
+end
+
+function EinkShell:_persistShelfState()
+    if not self._storage
+        or type(self._storage.loadConfig) ~= "function"
+        or type(self._storage.ensureDeviceNode) ~= "function"
+        or type(self._storage.saveConfig) ~= "function" then
+        return false
+    end
+    local ok = pcall(function()
+        local cfg = self._storage.loadConfig(self.storage_opts)
+        local node = self._storage.ensureDeviceNode(cfg, self.device_id)
+        node.device_prefs.merge_bangumi = (self.merge_bangumi == true)
+        node.device_prefs.selected_library_id = self.selected_library_id or ""
+        node.device_prefs.sort_key = self.sort_key
+        node.device_prefs.home_mode = self.home_mode
+        self._storage.saveConfig(cfg, self.storage_opts)
+    end)
+    return ok == true
 end
 
 function EinkShell:_hasValidAuth()
@@ -1012,6 +1198,13 @@ function EinkShell:init()
     self.device_id = self:_resolveDeviceId()
     self._closed = false
     self._exited = false
+    self._suspended = false
+    self._closing_for_reader = false
+    self._shell_closed_notified = false
+    self._status_clock_scheduled = false
+    self._status_clock_cb = nil
+    self._wifi_keepalive = nil
+    self._embedded_settings = nil
     self._cloud_settings_pulled = false
     self._request_gen = 0
     self._active_list_task_id = nil
@@ -1045,7 +1238,7 @@ function EinkShell:init()
     self.status_message = nil
     self.items = {}
 
-    self:_loadConfigAndPrefs()
+    self:_loadConfigAndPrefs(true)
 
     if type(BaseWidget.init) == "function" and BaseWidget.init ~= EinkShell.init then
         self.layout = self.layout or {}
@@ -1083,6 +1276,14 @@ end
 
 function EinkShell:onNextPage()
     if self.mode == "shelf" then
+        if self.active_tab == "settings" and self._embedded_settings then
+            if type(self._embedded_settings.onNextPage) == "function" then
+                return self._embedded_settings:onNextPage()
+            elseif type(self._embedded_settings.onNextSubPage) == "function" then
+                return self._embedded_settings:onNextSubPage()
+            end
+            return true
+        end
         self:nextPage()
     end
     return true
@@ -1090,6 +1291,14 @@ end
 
 function EinkShell:onPrevPage()
     if self.mode == "shelf" then
+        if self.active_tab == "settings" and self._embedded_settings then
+            if type(self._embedded_settings.onPrevPage) == "function" then
+                return self._embedded_settings:onPrevPage()
+            elseif type(self._embedded_settings.onPrevSubPage) == "function" then
+                return self._embedded_settings:onPrevSubPage()
+            end
+            return true
+        end
         self:prevPage()
     end
     return true
@@ -1113,12 +1322,246 @@ function EinkShell:onBack()
 end
 
 -- ============================================================================
+-- Top System Status Bar (Time, Wi-Fi, Battery) & Foreground Wi-Fi Keepalive
+-- ============================================================================
+
+function EinkShell:_formatStatusTime()
+    local date_fn = type(self.clock_date_fn) == "function" and self.clock_date_fn or os.date
+    local hour, min = 0, 0
+    local ok_t, t = pcall(date_fn, "*t")
+    if ok_t and type(t) == "table" and tonumber(t.hour) ~= nil and tonumber(t.min) ~= nil then
+        hour = tonumber(t.hour) or 0
+        min = tonumber(t.min) or 0
+    else
+        local ok_s, s = pcall(date_fn, "%H:%M")
+        if ok_s and type(s) == "string" then
+            local h_s, m_s = s:match("^(%d+):(%d+)")
+            hour = tonumber(h_s) or 0
+            min = tonumber(m_s) or 0
+        end
+    end
+
+    local is_12h = false
+    if type(G_reader_settings) == "table" and type(G_reader_settings.isTrue) == "function" then
+        local ok_12, val_12 = pcall(G_reader_settings.isTrue, G_reader_settings, "twelve_hour_clock")
+        is_12h = ok_12 and (val_12 == true) or false
+    end
+
+    if is_12h then
+        local suffix = (hour >= 12) and "PM" or "AM"
+        local h12 = hour % 12
+        if h12 == 0 then
+            h12 = 12
+        end
+        return string.format("%02d:%02d %s", h12, min, suffix)
+    end
+    return string.format("%02d:%02d", hour, min)
+end
+
+function EinkShell:_secondsUntilNextMinute()
+    local date_fn = type(self.clock_date_fn) == "function" and self.clock_date_fn or os.date
+    local sec = nil
+    local ok_s, raw_s = pcall(date_fn, "%S")
+    if ok_s then
+        sec = tonumber(raw_s)
+    end
+    if sec == nil then
+        local ok_t, t = pcall(date_fn, "*t")
+        if ok_t and type(t) == "table" then
+            sec = tonumber(t.sec)
+        end
+    end
+    return math.max(1, 60 - (sec or 0))
+end
+
+function EinkShell:_formatStatusRight()
+    local wifi_part = self:_isNetworkConnected() and "Wi-Fi" or _("未联网")
+    local dev = self:_getDevice()
+    -- INVARIANT(§1.6): Device:hasBattery() MUST be called with colon/self + parentheses.
+    local has_battery = false
+    if type(dev) == "table" and type(dev.hasBattery) == "function" then
+        local ok_hb, hb = pcall(dev.hasBattery, dev)
+        has_battery = ok_hb and (hb == true) or false
+    end
+
+    local bat_part = nil
+    if has_battery and type(dev.getPowerDevice) == "function" then
+        local ok_pd, powerd = pcall(dev.getPowerDevice, dev)
+        if ok_pd and type(powerd) == "table" then
+            local cap = nil
+            if type(powerd.getCapacity) == "function" then
+                local ok_c, c = pcall(powerd.getCapacity, powerd)
+                if ok_c and type(c) == "number" then
+                    cap = math.max(0, math.min(100, math.floor(c + 0.5)))
+                end
+            end
+            local charging = false
+            if type(powerd.isCharging) == "function" then
+                local ok_ch, ch = pcall(powerd.isCharging, powerd)
+                charging = ok_ch and (ch == true) or false
+            end
+            if cap ~= nil and (cap > 0 or charging) then
+                bat_part = (charging and "⚡" or "") .. string.format("%d%%", cap)
+            end
+        end
+    end
+
+    if bat_part then
+        return wifi_part .. " · " .. bat_part
+    end
+    return wifi_part
+end
+
+function EinkShell:_unscheduleStatusBarClock()
+    if self._status_clock_scheduled and self._status_clock_cb then
+        local ui_mgr = self:_getUIManager()
+        if ui_mgr and type(ui_mgr.unschedule) == "function" then
+            pcall(ui_mgr.unschedule, ui_mgr, self._status_clock_cb)
+        end
+    end
+    self._status_clock_scheduled = false
+end
+
+-- INVARIANT(§1.6): Use UIManager:scheduleIn/unschedule aligned to next minute (NEVER UIManager:debounce).
+function EinkShell:_scheduleStatusBarClock()
+    self:_unscheduleStatusBarClock()
+    if self._closed or self._exited or self._suspended or self.mode ~= "shelf" then
+        return false
+    end
+    local ui_mgr = self:_getUIManager()
+    if not (ui_mgr and type(ui_mgr.scheduleIn) == "function") then
+        return false
+    end
+    if not self._status_clock_cb then
+        self._status_clock_cb = function()
+            self._status_clock_scheduled = false
+            if self._closed or self._exited or self._suspended or self.mode ~= "shelf" then
+                return
+            end
+            if self._status_bar and type(self._status_bar.refreshTexts) == "function" then
+                self._status_bar:refreshTexts()
+            end
+            local region = self._status_bar and self._status_bar.dimen or nil
+            self:_setDirty("ui", region)
+            self:_scheduleStatusBarClock()
+        end
+    end
+    local delay = self:_secondsUntilNextMinute()
+    self._status_clock_scheduled = true
+    self._status_clock_last_delay = delay
+    ui_mgr:scheduleIn(delay, self._status_clock_cb)
+    return true
+end
+
+function EinkShell:_ensureWifiKeepalive()
+    if self._wifi_keepalive then
+        return self._wifi_keepalive
+    end
+    local hw = self._http_worker
+    if type(hw) == "table" and type(hw.createWifiKeepaliveController) == "function" then
+        local ok, ctrl = pcall(hw.createWifiKeepaliveController, {
+            api_client = self.api_client,
+            pool = self.api_client and self.api_client.pool or nil,
+            ui_manager = self:_getUIManager(),
+            scheduler = self:_getUIManager(),
+            network_mgr = self:_getNetworkMgr(),
+            device = self:_getDevice(),
+            storage = self._storage,
+            storage_opts = self.storage_opts,
+            device_id = self.device_id,
+            enabled = self.keep_wifi_alive ~= false,
+        })
+        if ok and type(ctrl) == "table" then
+            self._wifi_keepalive = ctrl
+            return ctrl
+        end
+    end
+    return nil
+end
+
+function EinkShell:_startWifiKeepalive()
+    if self._closed or self._exited or self._suspended or self.mode ~= "shelf" then
+        return false
+    end
+    if self.keep_wifi_alive == false then
+        return false
+    end
+    local ctrl = self:_ensureWifiKeepalive()
+    if not ctrl then
+        return false
+    end
+    if type(ctrl.setEnabled) == "function" then
+        pcall(ctrl.setEnabled, ctrl, true)
+    end
+    if type(ctrl.start) == "function" then
+        pcall(ctrl.start, ctrl)
+        return true
+    elseif type(ctrl.resume) == "function" then
+        pcall(ctrl.resume, ctrl)
+        return true
+    end
+    return false
+end
+
+function EinkShell:_stopWifiKeepalive()
+    local ctrl = self._wifi_keepalive
+    if not ctrl then
+        return
+    end
+    if type(ctrl.stop) == "function" then
+        pcall(ctrl.stop, ctrl)
+    elseif type(ctrl.pause) == "function" then
+        pcall(ctrl.pause, ctrl)
+    elseif type(ctrl.close) == "function" then
+        pcall(ctrl.close, ctrl)
+    end
+end
+
+function EinkShell:_notifyPluginShellClosed()
+    if self._shell_closed_notified then
+        return
+    end
+    self._shell_closed_notified = true
+    if type(self.plugin) == "table" and type(self.plugin.onShellClosed) == "function" then
+        pcall(self.plugin.onShellClosed, self.plugin, self)
+    end
+end
+
+function EinkShell:onSuspend()
+    self._suspended = true
+    self:_unscheduleStatusBarClock()
+    self:_stopWifiKeepalive()
+    return nil
+end
+
+function EinkShell:onResume()
+    self._suspended = false
+    if not self._closed and not self._exited and self.mode == "shelf" then
+        if self._status_bar and type(self._status_bar.refreshTexts) == "function" then
+            self._status_bar:refreshTexts()
+        end
+        self:_scheduleStatusBarClock()
+        self:_startWifiKeepalive()
+        if self._status_bar then
+            self:_setDirty("ui", self._status_bar.dimen)
+        end
+    end
+    return nil
+end
+
+-- ============================================================================
 -- Setup Mode vs Shelf Mode Switching
 -- ============================================================================
 
 function EinkShell:_enterSetupMode(extra_opts)
+    self:_unscheduleStatusBarClock()
+    self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
+        pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
+    end
+    self._embedded_settings = nil
     self.mode = "setup"
     self.is_offline = false
     self.offline_banner = nil
@@ -1259,6 +1702,13 @@ function EinkShell:_enterShelfMode()
     self.is_offline = not self:_isNetworkConnected()
     self:_computeGridLayout()
     self:_rebuildShelfUI()
+    self:_scheduleStatusBarClock()
+    self:_startWifiKeepalive()
+
+    if self.active_tab == "settings" then
+        self:_setDirty("ui")
+        return
+    end
 
     if self.is_offline then
         self:_loadOfflineShelf()
@@ -1369,9 +1819,30 @@ function EinkShell:_getSelectedSortLabel()
     return EinkShell.SORT_OPTIONS[1].label
 end
 
-function EinkShell:_buildTopBar(screen_w)
+function EinkShell:_buildStatusBar(screen_w)
+    local ts = self.text_scale
+    local pt = self._theme.scaleFont(14, ts)
+    local lh = type(self._theme.lineHeight) == "function"
+        and self._theme.lineHeight(pt, true)
+        or math.ceil(pt * 1.4)
+    local h = math.max(40, math.floor(42 * ts + 0.5), lh + 12)
+    local bar = StatusBarWidget:new{
+        width = screen_w,
+        height = h,
+        text_scale = ts,
+        theme = self._theme,
+        get_texts = function()
+            return self:_formatStatusTime(), self:_formatStatusRight()
+        end,
+    }
+    self._status_bar = bar
+    return bar
+end
+
+function EinkShell:_buildSubFilterBar(screen_w)
     local ts = self.text_scale
     local left_widgets = {}
+    local right_widgets = {}
     local title_text = ""
 
     if self.active_tab == "home" then
@@ -1418,7 +1889,7 @@ function EinkShell:_buildTopBar(screen_w)
             end,
         }
         if self.search_query ~= "" then
-            left_widgets[#left_widgets + 1] = self._theme.MonoChip:new{
+            right_widgets[#right_widgets + 1] = self._theme.MonoChip:new{
                 text = _("清除搜索:") .. " " .. self.search_query .. " ×",
                 selected = true,
                 active = true,
@@ -1429,59 +1900,35 @@ function EinkShell:_buildTopBar(screen_w)
             }
         end
     elseif self.active_tab == "collections" then
-        if self.active_collection ~= nil then
-            left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
-                text = _("← 收藏夹"),
-                text_scale = ts,
-                callback = function()
-                    self:leaveCollection()
-                end,
-            }
-            title_text = self.active_collection.name or ""
-        else
-            title_text = _("收藏夹")
+        if self.active_collection == nil then
+            return nil, {}
         end
+        left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
+            text = _("← 返回收藏"),
+            text_scale = ts,
+            callback = function()
+                self:leaveCollection()
+            end,
+        }
+        title_text = self.active_collection.name or ""
     elseif self.active_tab == "readlists" then
-        if self.active_readlist ~= nil then
-            left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
-                text = _("← 阅读列表"),
-                text_scale = ts,
-                callback = function()
-                    self:leaveReadList()
-                end,
-            }
-            title_text = self.active_readlist.name or ""
-        else
-            title_text = _("阅读列表")
+        if self.active_readlist == nil then
+            return nil, {}
         end
-    elseif self.active_tab == "history" then
-        title_text = _("阅读历史")
+        left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
+            text = _("← 返回列表"),
+            text_scale = ts,
+            callback = function()
+                self:leaveReadList()
+            end,
+        }
+        title_text = self.active_readlist.name or ""
+    else
+        -- history & settings have NO sub-filter bar.
+        return nil, {}
     end
 
-    local search_btn = self._theme.MonoButton:new{
-        text = _("搜索"),
-        text_scale = ts,
-        callback = function()
-            self:openSearchDialog()
-        end,
-    }
-    local settings_btn = self._theme.MonoButton:new{
-        text = _("设置"),
-        text_scale = ts,
-        callback = function()
-            self:openSettings()
-        end,
-    }
-    local exit_btn = self._theme.MonoButton:new{
-        text = _("退出"),
-        text_scale = ts,
-        callback = function()
-            self:exitBookshelf()
-        end,
-    }
-    local right_widgets = { search_btn, settings_btn, exit_btn }
-
-    local header = self._theme.MonoHeader:new{
+    local sub_bar = self._theme.MonoHeader:new{
         title = title_text,
         left_widgets = left_widgets,
         left = left_widgets,
@@ -1499,7 +1946,7 @@ function EinkShell:_buildTopBar(screen_w)
     for i = 1, #right_widgets do
         focus_row[#focus_row + 1] = right_widgets[i]
     end
-    return header, focus_row
+    return sub_bar, focus_row
 end
 
 function EinkShell:_buildOfflineBanner(screen_w)
@@ -1566,16 +2013,19 @@ end
 
 function EinkShell:_buildTabBar(screen_w)
     local ts = self.text_scale
-    local tab_w = math.max(60, math.floor(screen_w / #EinkShell.TABS))
+    local n_tabs = #EinkShell.TABS
+    local base_w = math.max(48, math.floor(screen_w / n_tabs))
+    local rem = math.max(0, screen_w - base_w * n_tabs)
     local tab_buttons = {}
-    for i = 1, #EinkShell.TABS do
+    for i = 1, n_tabs do
         local tab_id = EinkShell.TABS[i]
         local is_active = (self.active_tab == tab_id)
         tab_buttons[i] = self._theme.MonoButton:new{
             text = _(EinkShell.TAB_LABELS[tab_id] or tab_id),
             selected = is_active,
             active = is_active,
-            width = tab_w,
+            width = base_w + (i <= rem and 1 or 0),
+            padding_h = 2,
             border = is_active and self._theme.BORDER_THICK or self._theme.BORDER_THIN,
             text_scale = ts,
             callback = function()
@@ -1585,6 +2035,100 @@ function EinkShell:_buildTabBar(screen_w)
     end
     self._tab_buttons = tab_buttons
     return H.buildHorizontalGroup(tab_buttons), tab_buttons
+end
+
+function EinkShell:_ensureEmbeddedSettings(screen_w, viewport_h)
+    if self._embedded_settings then
+        if type(self._embedded_settings.setViewport) == "function" then
+            self._embedded_settings:setViewport(screen_w, viewport_h)
+        end
+        return self._embedded_settings
+    end
+    local SettingsView = self.settings_view or H.safeRequire("ui/settings_view")
+    if type(SettingsView) ~= "table" or type(SettingsView.new) ~= "function" then
+        return nil
+    end
+    local view = SettingsView:new{
+        embedded = true,
+        show_top_actions = true,
+        viewport_w = screen_w,
+        viewport_h = viewport_h,
+        plugin = self.plugin,
+        plugin_dir = self.plugin_dir,
+        api_client = self.api_client,
+        storage = self._storage,
+        storage_opts = self.storage_opts,
+        usb_auth = self._usb_auth,
+        launcher = self._launcher,
+        diag = self._diag,
+        device_id = self.device_id,
+        device = self.device,
+        screen = self.screen,
+        direct_launch = self.direct_launch,
+        text_scale = self.text_scale,
+        theme = self._raw_theme,
+        widgets = self._raw_widgets,
+        modal_sheet = self._raw_modal_sheet,
+        ui_manager = self.ui_manager,
+        on_open_search = function()
+            self:openSearchDialog()
+        end,
+        on_exit_app = function()
+            self:exitBookshelf()
+        end,
+        on_lockscreen_cover_toggled = function(enabled)
+            self:_handleLockscreenCoverToggled(enabled)
+        end,
+        on_keep_wifi_alive_toggled = function(enabled)
+            self:_handleKeepWifiAliveToggled(enabled)
+        end,
+        on_auth_changed = function(reason_or_auth, maybe_auth)
+            local auth_tbl = type(maybe_auth) == "table" and maybe_auth or reason_or_auth
+            self:_handleSettingsAuthChanged(auth_tbl)
+        end,
+        on_display_changed = function(prefs)
+            self:_handleSettingsDisplayChanged(prefs)
+        end,
+        on_prefs_changed = function(key, _val, prefs)
+            if key == "grid_density"
+                or key == "text_scale"
+                or key == "auto_full_refresh_pages"
+                or key == "shelf_full_refresh_every"
+            then
+                self:_handleSettingsDisplayChanged(prefs)
+            end
+        end,
+        on_cache_cleared = function()
+            self:_handleSettingsCacheCleared()
+        end,
+        on_switch_server = function()
+            self:showSetupView({ initial_server_url = self.auth and self.auth.server_url or "" })
+        end,
+        on_exit_to_koreader = function()
+            self:exitBookshelf({ switch_to_koreader = true })
+        end,
+        on_dirty = function(mode)
+            if mode == "full" then
+                local ui_mgr = self:_getUIManager()
+                self.last_refresh_mode = "full"
+                if ui_mgr and type(ui_mgr.setDirty) == "function" then
+                    ui_mgr:setDirty("all", "full")
+                end
+            else
+                self:_setDirty(mode or "ui")
+            end
+        end,
+        on_rebuild = function()
+            if self.mode == "shelf" and self.active_tab == "settings" then
+                self.layout = self:getFocusLayout()
+            end
+        end,
+        on_back = function()
+            self:_setDirty("ui")
+        end,
+    }
+    self._embedded_settings = view
+    return view
 end
 
 function EinkShell:_rebuildShelfUI()
@@ -1599,29 +2143,53 @@ function EinkShell:_rebuildShelfUI()
         self.dimen = { x = 0, y = 0, w = screen_w, h = screen_h }
     end
 
-    local header, top_focus = self:_buildTopBar(screen_w)
+    local status_bar = self:_buildStatusBar(screen_w)
+    local tab_bar, tab_focus = self:_buildTabBar(screen_w)
+    self._tab_bar_widget = tab_bar
+    self._tab_focus_row = tab_focus
+
+    if self.active_tab == "settings" then
+        self._sub_bar_widget = nil
+        self._header_widget = nil
+        self._top_focus_row = {}
+        self.offline_banner = nil
+
+        local status_h = H.measureWidgetH(status_bar)
+        local tab_h = H.measureWidgetH(tab_bar)
+        if tab_h <= 0 then
+            tab_h = math.floor(48 * self.text_scale)
+        end
+        local settings_h = math.max(180, screen_h - status_h - tab_h)
+        local sv = self:_ensureEmbeddedSettings(screen_w, settings_h)
+
+        local stages = { status_bar }
+        if sv then
+            stages[#stages + 1] = sv
+        else
+            stages[#stages + 1] = H.buildTextLine(_("设置页面模块暂不可用。"), 18, screen_w - 24)
+        end
+        stages[#stages + 1] = tab_bar
+
+        self._current_stages = stages
+        self[1] = H.wrapFullScreen(H.buildVerticalGroup(stages), screen_w, screen_h)
+        self.layout = self:getFocusLayout()
+        return
+    end
+
+    local sub_bar, top_focus = self:_buildSubFilterBar(screen_w)
     local offline_banner = self:_buildOfflineBanner(screen_w)
     local status_widget = nil
     if type(self.status_message) == "string" and self.status_message ~= "" then
         status_widget = H.buildTextLine(self.status_message, self._theme.scaleFont(15, self.text_scale), screen_w - 24)
     end
     local pager = self:_buildPagerBar(screen_w)
-    local tab_bar, tab_focus = self:_buildTabBar(screen_w)
 
-    local function measureWidgetH(w)
-        if type(w) == "table" and type(w.getSize) == "function" then
-            local ok_s, sz = pcall(w.getSize, w)
-            if ok_s and type(sz) == "table" and type(sz.h) == "number" then
-                return math.max(0, math.floor(sz.h))
-            end
-        end
-        return 0
-    end
-    local actual_chrome_h = measureWidgetH(header)
-        + measureWidgetH(offline_banner)
-        + measureWidgetH(status_widget)
-        + measureWidgetH(pager)
-        + measureWidgetH(tab_bar)
+    local actual_chrome_h = H.measureWidgetH(status_bar)
+        + H.measureWidgetH(sub_bar)
+        + H.measureWidgetH(offline_banner)
+        + H.measureWidgetH(status_widget)
+        + H.measureWidgetH(pager)
+        + H.measureWidgetH(tab_bar)
     local target_grid_h = math.max(120, screen_h - actual_chrome_h)
     if actual_chrome_h > 0 and self.grid_layout and type(self.grid_layout.content_h) == "number"
         and self.grid_layout.content_h ~= target_grid_h then
@@ -1633,12 +2201,14 @@ function EinkShell:_rebuildShelfUI()
 
     local grid = self:_ensureGrid()
 
-    self._header_widget = header
+    self._sub_bar_widget = sub_bar
+    self._header_widget = sub_bar
     self._top_focus_row = top_focus
-    self._tab_bar_widget = tab_bar
-    self._tab_focus_row = tab_focus
 
-    local stages = { header }
+    local stages = { status_bar }
+    if sub_bar then
+        stages[#stages + 1] = sub_bar
+    end
     if offline_banner then
         stages[#stages + 1] = offline_banner
     end
@@ -1649,6 +2219,7 @@ function EinkShell:_rebuildShelfUI()
     stages[#stages + 1] = pager
     stages[#stages + 1] = tab_bar
 
+    self._current_stages = stages
     self[1] = H.wrapFullScreen(H.buildVerticalGroup(stages), screen_w, screen_h)
     self.layout = self:getFocusLayout()
 end
@@ -1656,6 +2227,15 @@ end
 function EinkShell:getFocusLayout()
     if self.mode == "setup" and self.setup_view and type(self.setup_view.getFocusLayout) == "function" then
         return self.setup_view:getFocusLayout()
+    end
+
+    if self.active_tab == "settings" then
+        local rows = {}
+        if self._embedded_settings and type(self._embedded_settings.getFocusLayout) == "function" then
+            H.appendRows(rows, self._embedded_settings:getFocusLayout())
+        end
+        H.appendRow(rows, self._tab_focus_row)
+        return rows
     end
 
     local rows = {}
@@ -1675,6 +2255,136 @@ function EinkShell:getFocusLayout()
     end
     H.appendRow(rows, self._tab_focus_row)
     return rows
+end
+
+function EinkShell:paintTo(bb, x, y)
+    local rx = math.floor(x or 0)
+    local ry = math.floor(y or 0)
+    if type(self[1]) == "table" and type(self[1].paintTo) == "function" then
+        self[1]:paintTo(bb, rx, ry)
+        return
+    end
+    -- Offline/headless fallback painter for unit tests without KOReader FrameContainer/VerticalGroup.
+    local metrics = self.screen_metrics or self._theme.getScreenMetrics(self:_getScreen())
+    local screen_w = metrics.width or metrics.w or 1072
+    local screen_h = metrics.height or metrics.h or 1448
+    if type(self._theme.paintRect) == "function" then
+        self._theme.paintRect(bb, rx, ry, screen_w, screen_h, self._theme.WHITE or "#FFFFFF")
+    end
+    local stages = self._current_stages
+    if type(stages) ~= "table" then
+        return
+    end
+    local cur_y = ry
+    for i = 1, #stages do
+        local st = stages[i]
+        if type(st) == "table" then
+            if type(st.paintTo) == "function" then
+                st:paintTo(bb, rx, cur_y)
+                cur_y = cur_y + H.measureWidgetH(st)
+            elseif st._widget_kind == "HorizontalGroup" and type(st.children) == "table" then
+                local cx = rx
+                local row_h = 0
+                for j = 1, #st.children do
+                    local child = st.children[j]
+                    if type(child) == "table" then
+                        local csz = type(child.getSize) == "function" and child:getSize() or { w = 100, h = 44 }
+                        if type(child.paintTo) == "function" then
+                            child:paintTo(bb, cx, cur_y)
+                        end
+                        if not child.dimen or child.dimen.x ~= cx or child.dimen.y ~= cur_y then
+                            child.dimen = { x = cx, y = cur_y, w = csz.w, h = csz.h }
+                        end
+                        cx = cx + csz.w
+                        row_h = math.max(row_h, csz.h)
+                    end
+                end
+                cur_y = cur_y + row_h
+            end
+        end
+    end
+end
+
+function EinkShell:_dispatchTouchToWidget(widget, ev, is_hold)
+    if type(widget) ~= "table" then
+        return false
+    end
+    local fn = is_hold and widget.onHold or widget.onTap
+    if type(fn) == "function" then
+        if not widget.dimen or H.rectContainsPoint(widget.dimen, ev.pos) then
+            return fn(widget, ev) == true
+        end
+    end
+    return false
+end
+
+function EinkShell:onTap(ges, maybe_ges)
+    local ev = H.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+    if self.mode == "setup" then
+        return self:_dispatchTouchToWidget(self.setup_view, ev, false)
+    end
+    if type(self._tab_buttons) == "table" then
+        for i = 1, #self._tab_buttons do
+            local btn = self._tab_buttons[i]
+            if btn and btn.enabled ~= false and H.rectContainsPoint(btn.dimen, ev.pos) then
+                if type(btn.onTap) == "function" then
+                    return btn:onTap(ev) ~= false
+                elseif type(btn.callback) == "function" then
+                    btn.callback()
+                    return true
+                end
+            end
+        end
+    end
+    if self.active_tab == "settings" then
+        return self:_dispatchTouchToWidget(self._embedded_settings, ev, false)
+    end
+    if self._sub_bar_widget and self:_dispatchTouchToWidget(self._sub_bar_widget, ev, false) then
+        return true
+    end
+    if self.offline_banner and H.rectContainsPoint(self.offline_banner.dimen, ev.pos) then
+        if type(self.offline_banner.onTap) == "function" then
+            return self.offline_banner:onTap(ev) ~= false
+        elseif type(self.offline_banner.callback) == "function" then
+            self.offline_banner.callback()
+            return true
+        end
+    end
+    if self.grid and self:_dispatchTouchToWidget(self.grid, ev, false) then
+        return true
+    end
+    if self.pager_bar and self:_dispatchTouchToWidget(self.pager_bar, ev, false) then
+        return true
+    end
+    return false
+end
+
+function EinkShell:onTapSelect(arg, ges)
+    return self:onTap(H.extractGesture(arg, ges))
+end
+
+function EinkShell:onHold(ges, maybe_ges)
+    local ev = H.extractGesture(ges, maybe_ges)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+    if self.mode == "setup" then
+        return self:_dispatchTouchToWidget(self.setup_view, ev, true)
+    end
+    if self.active_tab == "settings" then
+        return self:_dispatchTouchToWidget(self._embedded_settings, ev, true)
+    end
+    if self.grid and self:_dispatchTouchToWidget(self.grid, ev, true) then
+        return true
+    end
+    return false
+end
+
+function EinkShell:onHoldSelect(arg, ges)
+    return self:onHold(H.extractGesture(arg, ges))
 end
 
 -- ============================================================================
@@ -1941,6 +2651,25 @@ function EinkShell:loadLibraries(cb)
             else
                 self.libraries = data
             end
+            -- If a restored selected_library_id no longer exists on server, fall back to "all" (nil) cleanly.
+            if self.selected_library_id ~= nil and self.selected_library_id ~= "" then
+                local found = false
+                for i = 1, #self.libraries do
+                    local lib = self.libraries[i]
+                    if type(lib) == "table" and tostring(lib.id) == tostring(self.selected_library_id) then
+                        found = true
+                        break
+                    end
+                end
+                if not found then
+                    self.selected_library_id = nil
+                    self:_persistShelfState()
+                    if self.mode == "shelf" and self.active_tab == "library" then
+                        self.ui_page = 1
+                        self:loadCurrentTab()
+                    end
+                end
+            end
         end
         if type(cb) == "function" then
             cb(ok, self.libraries)
@@ -1985,6 +2714,13 @@ end
 
 function EinkShell:loadCurrentTab()
     if self.mode ~= "shelf" or self._closed then
+        return nil
+    end
+    if self.active_tab == "settings" then
+        self:cancelInFlightRequests()
+        self:_freeAllCovers()
+        self:_rebuildShelfUI()
+        self:_setDirty(self:_consumeRefreshMode("ui"))
         return nil
     end
     if self.is_offline then
@@ -2372,19 +3108,22 @@ function EinkShell:setHomeMode(mode)
     self.active_tab = "home"
     self.home_mode = next_mode
     self.ui_page = 1
+    self:_persistShelfState()
     self:_recordPageTurn()
     self:loadCurrentTab()
     return true
 end
 
 function EinkShell:setLibraryFilter(library_id)
-    local norm_id = (library_id ~= nil and tostring(library_id) ~= "") and tostring(library_id) or nil
+    local norm_id = (library_id ~= nil and tostring(library_id) ~= "" and tostring(library_id) ~= "all")
+        and tostring(library_id) or nil
     if self.selected_library_id == norm_id and self.active_tab == "library" then
         return false
     end
     self.active_tab = "library"
     self.selected_library_id = norm_id
     self.ui_page = 1
+    self:_persistShelfState()
     self:_recordPageTurn()
     self:loadCurrentTab()
     return true
@@ -2407,6 +3146,7 @@ function EinkShell:setSortKey(sort_key)
     self.active_tab = "library"
     self.sort_key = sort_key
     self.ui_page = 1
+    self:_persistShelfState()
     self:_recordPageTurn()
     self:loadCurrentTab()
     return true
@@ -2422,6 +3162,7 @@ function EinkShell:toggleMergeBangumi(enabled)
     self.active_tab = "library"
     self.merge_bangumi = next_val
     self.ui_page = 1
+    self:_persistShelfState()
     self:_recordPageTurn()
     self:loadCurrentTab()
     return self.merge_bangumi
@@ -2797,68 +3538,37 @@ function EinkShell:openBook(book, ctx)
 end
 
 function EinkShell:openSettings()
-    local SettingsView = self.settings_view or H.safeRequire("ui/settings_view")
-    if type(SettingsView) == "table" and type(SettingsView.new) == "function" then
-        local view = SettingsView:new{
-            plugin = self.plugin,
-            plugin_dir = self.plugin_dir,
-            api_client = self.api_client,
-            storage = self._storage,
-            storage_opts = self.storage_opts,
-            usb_auth = self._usb_auth,
-            launcher = self._launcher,
-            diag = self._diag,
-            device_id = self.device_id,
-            direct_launch = self.direct_launch,
-            theme = self._raw_theme,
-            widgets = self._raw_widgets,
-            modal_sheet = self._raw_modal_sheet,
-            ui_manager = self.ui_manager,
-            on_auth_changed = function(reason_or_auth, maybe_auth)
-                local auth_tbl = type(maybe_auth) == "table" and maybe_auth or reason_or_auth
-                self:_handleSettingsAuthChanged(auth_tbl)
-            end,
-            on_display_changed = function(prefs)
-                self:_handleSettingsDisplayChanged(prefs)
-            end,
-            on_prefs_changed = function(key, _val, prefs)
-                if key == "grid_density"
-                    or key == "text_scale"
-                    or key == "auto_full_refresh_pages"
-                    or key == "shelf_full_refresh_every"
-                then
-                    self:_handleSettingsDisplayChanged(prefs)
-                end
-            end,
-            on_cache_cleared = function()
-                self:_handleSettingsCacheCleared()
-            end,
-            on_switch_server = function()
-                self:showSetupView({ initial_server_url = self.auth and self.auth.server_url or "" })
-            end,
-            on_exit_to_koreader = function()
-                self:exitBookshelf({ switch_to_koreader = true })
-            end,
-            on_back = function()
-                self:_setDirty("ui")
-            end,
-        }
-        local ui_mgr = self:_getUIManager()
-        if ui_mgr and type(ui_mgr.show) == "function" then
-            ui_mgr:show(view)
-        end
-        return view
+    if self.mode ~= "shelf" then
+        return nil
     end
+    if self.active_tab ~= "settings" then
+        self:switchTab("settings")
+    else
+        self:_rebuildShelfUI()
+        self:_setDirty("ui")
+    end
+    return self._embedded_settings
+end
 
-    local InfoMessage = H.safeRequire("ui/widget/infomessage")
-    local ui_mgr = self:_getUIManager()
-    if InfoMessage and type(InfoMessage.new) == "function" and ui_mgr and type(ui_mgr.show) == "function" then
-        ui_mgr:show(InfoMessage:new{
-            text = _("设置页面模块暂不可用。"),
-            timeout = 2,
-        })
+function EinkShell:_handleLockscreenCoverToggled(enabled)
+    self.lockscreen_manga_cover = (enabled ~= false)
+    if not self.lockscreen_manga_cover
+        and type(self.plugin) == "table"
+        and type(self.plugin.restoreLockscreenCover) == "function" then
+        pcall(self.plugin.restoreLockscreenCover, self.plugin)
     end
-    return nil
+end
+
+function EinkShell:_handleKeepWifiAliveToggled(enabled)
+    self.keep_wifi_alive = (enabled ~= false)
+    if self.keep_wifi_alive then
+        self:_startWifiKeepalive()
+    else
+        if self._wifi_keepalive and type(self._wifi_keepalive.setEnabled) == "function" then
+            pcall(self._wifi_keepalive.setEnabled, self._wifi_keepalive, false)
+        end
+        self:_stopWifiKeepalive()
+    end
 end
 
 function EinkShell:_handleSettingsAuthChanged(new_auth)
@@ -2879,7 +3589,11 @@ function EinkShell:_handleSettingsAuthChanged(new_auth)
     else
         self.ui_page = 1
         self:loadLibraries()
-        self:loadCurrentTab()
+        if self.active_tab ~= "settings" then
+            self:loadCurrentTab()
+        else
+            self:_setDirty("ui")
+        end
     end
 end
 
@@ -2910,13 +3624,17 @@ function EinkShell:_handleSettingsDisplayChanged(prefs)
     self.grid = nil
     self.pager_bar = nil
     self:_rebuildShelfUI()
-    self:loadCurrentTab()
+    if self.active_tab ~= "settings" then
+        self:loadCurrentTab()
+    else
+        self:_setDirty("ui")
+    end
 end
 
 function EinkShell:_handleSettingsCacheCleared()
     local gen = self:cancelInFlightRequests()
     self:_freeAllCovers()
-    if self.mode == "shelf" and #self.items > 0 and not self.is_offline then
+    if self.mode == "shelf" and self.active_tab ~= "settings" and #self.items > 0 and not self.is_offline then
         self:_scheduleCoversForItems(self.items, gen, false)
     end
     self:_setDirty("ui")
@@ -2931,9 +3649,15 @@ function EinkShell:onShowingReader()
     if self._closed then
         return true
     end
+    self._closing_for_reader = true
     self._closed = true
+    self:_unscheduleStatusBarClock()
+    self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
+        pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
+    end
     if self.setup_view and type(self.setup_view.onCloseWidget) == "function" then
         pcall(self.setup_view.onCloseWidget, self.setup_view)
     end
@@ -2951,11 +3675,17 @@ function EinkShell:exitBookshelf(exit_opts)
     self._exited = true
     self._closed = true
 
+    self:_unscheduleStatusBarClock()
+    self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
+        pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
+    end
     if self.setup_view and type(self.setup_view.onCloseWidget) == "function" then
         pcall(self.setup_view.onCloseWidget, self.setup_view)
     end
+    self:_notifyPluginShellClosed()
 
     local ui_mgr = self:_getUIManager()
     if ui_mgr and type(ui_mgr.close) == "function" then
@@ -2991,10 +3721,18 @@ end
 
 function EinkShell:onCloseWidget()
     self._closed = true
+    self:_unscheduleStatusBarClock()
+    self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
     self:_freeAllCovers()
+    if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
+        pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
+    end
     if self.setup_view and type(self.setup_view.onCloseWidget) == "function" then
         pcall(self.setup_view.onCloseWidget, self.setup_view)
+    end
+    if not self._closing_for_reader then
+        self:_notifyPluginShellClosed()
     end
 end
 

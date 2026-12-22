@@ -8,10 +8,10 @@
 - **UD-02（AGPL-3.0 隔离）**：独立发布纯 Lua `.koplugin`（保留 `opdsforcomic`/KOReader 致谢）；与 MIT 主仓仅走 HTTP，主仓禁 `go:embed`。
 - **UD-03（零改动开发与双通道页图）**：开发期零后端改动（`v0.1.0` 依托本地优先配置与 400 静默降级先行独立发版，`v0.2.0` 协同开放服务端 `koreader.*` 云同步白名单）；日常走 `/opds/v1.2/books/{id}/pages/{n}?convert=jpeg&zero_based=false&updateProgress=false`（按魔数解码，切半/双页可附 `low_bw=0`）+ 本地低内存缩放，HD 走 `/raw`，不设省流开关。
 - **UD-04（诊断回传）**：脱敏环形日志与堆栈捕获，异常静默回传并支持手动上传 `POST /api/v1/eink/probe`。
-- **UD-05（1:1 纯在线书架、直达与 EPUB）**：纯黑白直角零动画复刻安卓底置 5-Tab 书架、详情多版本与 3 页设置（账户/显示/插件），**禁扫本地书**；支持 `MangaAlpha.mangaalpha` 与 **Kobo NickelMenu 直达**（退默认返 Kobo 原生 + 一键装卸，KUAL 同机制）；配对主推 `mangaalpha.txt`（可选 `insecure_tls=1`）导入即焚 + 手输 Key，附账密换签 Key；砍 AI/CV 气泡与连续条漫（长竖图 85% 分段）；**`v0.1.0` 不做离线下载**，仅在线 EPUB 移交 `ReaderUI`（远期离线漫画由 `MangaReader` 打开）。
-- **UD-06（1:1 阅读器、三层配置与巧思）**：复刻底部水平跳页条（RTL 镜像）、底栏 5 图标（第 4 格「看大图」）、长按 5 项菜单、零滚动 3-Tab 抽屉与 256B LUT 净底色阶（彩屏亮度等比缩放）+ 反色；采用 `koreader.reader.global` / `series.<id>` / `device.<id>` 三层正规空间（本地优先、旧服 400 静默降级）；配齐单页/切半/10 寸横屏双页（Cover First）、四象限+`/raw` 局部原图、双路径无闪扫页+`24×32` 残影全刷、原生前光及实体键/遥控。
+- **UD-05（1:1 纯在线书架、直达与 EPUB）**：纯黑白直角零动画复刻安卓电纸书在线书架、多版本详情与书架设置，**禁扫本地书**；主屏采用精简顶栏系统状态栏（电量/Wi-Fi/时间）+ 按需子栏并持久记忆浏览状态，底置 **6-Tab**（首页 / 书库 / 收藏 / 列表 / 历史 / 内嵌设置，含 `[搜索漫画]` 与 `[退出 MangaAlpha]`，收敛账户/显示/插件）；支持 `MangaAlpha.mangaalpha` 与 **Kobo NickelMenu 直达**（退默认返 Kobo 原生 + 一键装卸，KUAL 同机制）；配对主推 `mangaalpha.txt`（可选 `insecure_tls=1`）导入即焚 + 手输 Key，附账密换签 Key；砍 AI/CV 气泡与连续条漫（长竖图 85% 分段）；**`v0.1.0` 不做离线下载**，仅在线 EPUB 移交 `ReaderUI`（远期离线漫画由 `MangaReader` 打开）。
+- **UD-06（1:1 阅读器、三层配置与巧思）**：复刻底部水平跳页条（RTL 镜像）、底栏 5 图标（第 4 格「看大图」）、长按 5 项菜单、零滚动 3-Tab 抽屉与 256B LUT 净底色阶（彩屏亮度等比缩放）+ 反色；采用 `koreader.reader.global` / `series.<id>` / `device.<id>` 三层正规空间（本地优先、旧服 400 静默降级）；图像管线支持内存预算内等比放大全屏、保守贴边裁白边、单页附 `low_bw=0` 与冷门格式转 JPEG 兜底；阅读器默认隐藏页码、默认 `every_1` 每页全刷且「分段刷新」默认 `off`；配齐单页/切半/10 寸横屏双页（Cover First）、四象限+`/raw` 局部原图、双路径无闪扫页+`24×32` 残影全刷、原生前光及实体键/遥控；支持插件内休眠漫画封面锁屏（不改宿主 `lastfile`，唤醒/退出/重启自动原子还原）、亮屏 Wi-Fi 保活与断网重连/加载重试面板。
 
-## 二、 AI 工程折中透明区（AT-* · 35 常量）
+## 二、 AI 工程折中透明区（AT-* · 37 常量）
 
 | ID | 常量绑定（`file: CONST = value`） | 理由 |
 | :--- | :--- | :--- |
@@ -26,3 +26,4 @@
 | **AT-09** | `reader/quadrant_zoom.lua: QUAD_ZOOM_OVERLAP_RATIO = 0.12` | 四象限 12% 重叠带 |
 | **AT-10** | `reader/eink_swipe_governor.lua: GHOSTING_GRID_W = 24`<br>`reader/eink_swipe_governor.lua: GHOSTING_GRID_H = 32`<br>`reader/eink_swipe_governor.lua: GHOSTING_DECAY_GAMMA = 0.62`<br>`reader/eink_swipe_governor.lua: GHOSTING_DRIFT_EPSILON = 0.014`<br>`reader/eink_swipe_governor.lua: GHOSTING_MASKING_BETA = 9.0`<br>`reader/eink_swipe_governor.lua: GHOSTING_PEAK_THRESHOLD = 0.34`<br>`reader/eink_swipe_governor.lua: GHOSTING_GLOBAL_THRESHOLD = 0.14`<br>`reader/eink_swipe_governor.lua: GHOSTING_HARD_MAX_PAGES = 36`<br>`reader/eink_swipe_governor.lua: SWIPE_STRIPS_NON_MTK = 8`<br>`reader/eink_swipe_governor.lua: SWIPE_STRIP_INTERVAL_US = 24000` | `24×32` 残影 + 非 MTK 8 条 24ms 扫页 |
 | **AT-11** | `reader/native_epub_bridge.lua: EPUB_CACHE_MIN_FREE_MARGIN_BYTES = 33554432`<br>`reader/native_epub_bridge.lua: READER_PROGRESS_DEBOUNCE_SEC = 10` | EPUB 留 32M；10s 防抖回写 |
+| **AT-12** | `http_worker.lua: WIFI_KEEPALIVE_INTERVAL_SEC = 90`<br>`http_worker.lua: WIFI_KEEPALIVE_IDLE_THRESHOLD_SEC = 75` | 亮屏心跳（75s 内活跃跳过）< KOReader `150s` 空闲关 Wi-Fi 周期，休眠零唤醒 |

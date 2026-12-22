@@ -1477,6 +1477,7 @@ local MonoBottomSheet = Theme.FocusBase:extend{
     blocks = nil,
     width = nil,
     max_height = nil,
+    fixed_height = true,
     text_scale = 1.0,
     page = 1,
     block_gap = 6,
@@ -1495,9 +1496,13 @@ function MonoBottomSheet:init()
     self.radius = Theme.RADIUS
     self.top_border = Theme.BORDER_THICK
     self.has_scrim = false
+    if self.fixed_height == nil then
+        self.fixed_height = true
+    end
     self.text_scale = Theme.clampTextScale(self.text_scale)
     self.block_gap = math.max(0, math.floor(tonumber(self.block_gap) or 6))
     self._closed = false
+    self._initializing = true
 
     local metrics = Theme.getScreenMetrics(self.screen)
     self._metrics = metrics
@@ -1555,7 +1560,25 @@ function MonoBottomSheet:init()
 
     self:_repaginate(false)
     self:setPage(self.page or 1)
+    self._initializing = false
     Theme.bindTapHoldGestures(self)
+end
+
+function MonoBottomSheet:onShow()
+    self._shown_on_ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
+    return true
+end
+
+function MonoBottomSheet:_requestRepaint(full_region)
+    if self._initializing or self._closed then
+        return false
+    end
+    local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
+    if type(ui) == "table" and type(ui.setDirty) == "function" then
+        ui:setDirty(full_region and "all" or self, "ui")
+        return true
+    end
+    return false
 end
 
 function MonoBottomSheet:_computeChromeHeights()
@@ -1606,6 +1629,7 @@ function MonoBottomSheet:_repaginate(reset_page)
 end
 
 function MonoBottomSheet:_syncFooterAndSize()
+    local prev_h = self._sheet_size and self._sheet_size.h or nil
     local tp = #self.pages
     local p = math.max(1, math.min(tp, self.page or 1))
     self.page = p
@@ -1625,7 +1649,13 @@ function MonoBottomSheet:_syncFooterAndSize()
 
     local total_h = self.top_border + self._pad_y + self._title_h + self._pinned_h
         + body_h + self._pad_y + self._footer_h
-    local sheet_h = math.min(self.max_height, math.max(self._footer_h + 40, total_h))
+    local sheet_h
+    if self.fixed_height ~= false then
+        -- Lock outer height across pages/tabs so top rule & footer never jump and blank area paints solid white.
+        sheet_h = math.min(self._metrics.h, math.max(self._footer_h + 40, self.max_height))
+    else
+        sheet_h = math.min(self.max_height, math.max(self._footer_h + 40, total_h))
+    end
 
     self._sheet_size = Theme.newGeom(0, 0, self.width, sheet_h)
     self.dimen = Theme.newGeom(0, 0, self._metrics.w, self._metrics.h)
@@ -1634,6 +1664,7 @@ function MonoBottomSheet:_syncFooterAndSize()
     self.sheet_dimen = Theme.newGeom(sx, sy, self.width, sheet_h)
 
     H.syncFocusSelection(self)
+    return (prev_h ~= nil and sheet_h < prev_h)
 end
 
 function MonoBottomSheet:getSize()
@@ -1664,11 +1695,8 @@ function MonoBottomSheet:setPage(p)
     local tp = self:getPageCount()
     local target = math.max(1, math.min(tp, math.floor(tonumber(p) or 1)))
     self.page = target
-    self:_syncFooterAndSize()
-    local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
-    if type(ui) == "table" and type(ui.setDirty) == "function" and self._shown_on_ui then
-        ui:setDirty(self, "ui")
-    end
+    local shrank = self:_syncFooterAndSize()
+    self:_requestRepaint(shrank)
     return target
 end
 
@@ -1689,14 +1717,20 @@ function MonoBottomSheet:prevPage()
 end
 
 function MonoBottomSheet:setBlocks(blocks, reset_page)
+    local prev_h = self._sheet_size and self._sheet_size.h or nil
     self.blocks = type(blocks) == "table" and blocks or {}
     self:_repaginate(reset_page ~= false)
+    local cur_h = self._sheet_size and self._sheet_size.h or nil
+    self:_requestRepaint(prev_h ~= nil and cur_h ~= nil and cur_h < prev_h)
     return self:getPageCount()
 end
 
 function MonoBottomSheet:setPinnedBlocks(pinned_blocks)
+    local prev_h = self._sheet_size and self._sheet_size.h or nil
     self.pinned_blocks = type(pinned_blocks) == "table" and pinned_blocks or {}
     self:_repaginate(false)
+    local cur_h = self._sheet_size and self._sheet_size.h or nil
+    self:_requestRepaint(prev_h ~= nil and cur_h ~= nil and cur_h < prev_h)
     return self:getPageCount()
 end
 
@@ -1725,9 +1759,14 @@ function MonoBottomSheet:close()
     end
     self._closed = true
     local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
-    if type(ui) == "table" and type(ui.close) == "function" then
-        self._shown_on_ui = nil
-        ui:close(self)
+    if type(ui) == "table" then
+        if type(ui.close) == "function" then
+            self._shown_on_ui = nil
+            ui:close(self)
+        end
+        if type(ui.setDirty) == "function" then
+            ui:setDirty("all", "ui")
+        end
     end
     if type(self.on_close) == "function" then
         self.on_close(self)

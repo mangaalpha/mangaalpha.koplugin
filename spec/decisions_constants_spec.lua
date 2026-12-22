@@ -1,4 +1,4 @@
--- Verify Day-0 plugin metadata and all AT-01 ~ AT-11 constants (35 bindings) defined in docs/DECISIONS.md.
+-- Verify Day-0 plugin metadata and all AT-01 ~ AT-12 constants (37 bindings) defined in docs/DECISIONS.md.
 
 package.preload["gettext"] = function()
     return function(s)
@@ -87,5 +87,11 @@ describe("Day-0 plugin metadata and DECISIONS.md AT-* constants", function()
         local Bridge = require("reader.native_epub_bridge")
         assert.are.equal(33554432, Bridge.EPUB_CACHE_MIN_FREE_MARGIN_BYTES)
         assert.are.equal(10, Bridge.READER_PROGRESS_DEBOUNCE_SEC)
+    end)
+
+    it("matches AT-12 constants in http_worker.lua", function()
+        local HttpWorker = require("http_worker")
+        assert.are.equal(90, HttpWorker.WIFI_KEEPALIVE_INTERVAL_SEC)
+        assert.are.equal(75, HttpWorker.WIFI_KEEPALIVE_IDLE_THRESHOLD_SEC)
     end)
 end)
