@@ -103,6 +103,87 @@ def build_cover_png(width: int, height: int, accent: tuple[int, int, int]) -> by
     return build_png_rgb(width, height, row_fn)
 
 
+def build_png_gray(width: int, height: int, row_builder) -> bytes:
+    """Build a valid 8-bit non-interlaced grayscale PNG using pure stdlib zlib."""
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    comp = zlib.compressobj(level=4)
+    idat_parts: list[bytes] = []
+    for y in range(height):
+        row = row_builder(y, width, height)
+        if len(row) != width:
+            raise ValueError(f"gray row length mismatch: got {len(row)}, want {width}")
+        chunk = comp.compress(b"\x00" + row)
+        if chunk:
+            idat_parts.append(chunk)
+    tail = comp.flush()
+    if tail:
+        idat_parts.append(tail)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", b"".join(idat_parts))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def build_bw_manga_page_gray_png(width: int, height: int, page_idx: int) -> bytes:
+    """Crisp 8-bit grayscale manga panel layout for arbitrary offloaded (w, h)."""
+    black, white, dark = 12, 248, 64
+    margin = max(4, min(36, width // 24, height // 24))
+    border = max(2, min(6, width // 120))
+    inner = max(1, width - 2 * margin)
+    gutter = max(4, min(20, inner // 12))
+    half_l = max(1, (inner - gutter) // 2)
+    half_r = max(1, inner - gutter - half_l)
+
+    row_margin = bytes([white]) * width
+    row_frame = bytes([white]) * margin + bytes([black]) * inner + bytes([white]) * (width - margin - inner)
+    inner_mid = max(0, inner - 2 * border)
+    row_box = (
+        bytes([white]) * margin
+        + bytes([black]) * min(border, inner)
+        + bytes([white]) * inner_mid
+        + bytes([black]) * max(0, inner - min(border, inner) - inner_mid)
+        + bytes([white]) * (width - margin - inner)
+    )
+    left_fill = dark if (page_idx % 2 == 1) else white
+    right_fill = white if (page_idx % 2 == 1) else dark
+    l_in = max(0, half_l - 2 * border)
+    r_in = max(0, half_r - 2 * border)
+    split_parts = (
+        bytes([white]) * margin
+        + bytes([black]) * min(border, half_l)
+        + bytes([left_fill]) * l_in
+        + bytes([black]) * max(0, half_l - min(border, half_l) - l_in)
+        + bytes([white]) * gutter
+        + bytes([black]) * min(border, half_r)
+        + bytes([right_fill]) * r_in
+        + bytes([black]) * max(0, half_r - min(border, half_r) - r_in)
+    )
+    if len(split_parts) < width:
+        split_parts += bytes([white]) * (width - len(split_parts))
+    row_split = split_parts[:width]
+
+    mid = height // 2
+    band1_lo = margin + max(8, (mid - margin) // 6)
+    band1_hi = mid - max(8, (mid - margin) // 6)
+    band2_lo = mid + max(8, (height - margin - mid) // 6)
+    band2_hi = height - margin - max(8, (height - margin - mid) // 6)
+
+    def row_fn(y: int, _w: int, h: int) -> bytes:
+        if y < margin or y >= h - margin:
+            return row_margin
+        if y < margin + border or y >= h - margin - border or abs(y - mid) <= max(2, border // 2):
+            return row_frame
+        if band1_lo <= y <= band1_hi:
+            return row_split
+        if band2_lo <= y <= band2_hi and (y // 24) % 2 == 0:
+            return row_split
+        return row_box
+
+    return build_png_gray(width, height, row_fn)
+
+
 def build_bw_manga_page_png(width: int, height: int, page_idx: int) -> bytes:
     """Page 1: crisp high-contrast black & white manga panel layout."""
     black = (10, 10, 10)
@@ -628,6 +709,48 @@ MULTILANG_SUMMARY = (
 )
 
 FORBIDDEN_HEADERS = frozenset({"origin", "referer", "sec-fetch-site"})
+VALID_OFFLOAD_PRESETS = frozenset({"balanced", "crisp_bw", "fast", "custom"})
+VALID_OFFLOAD_DITHERS = frozenset({"none", "floyd16", "bayer16"})
+
+EINK_OFFLOAD_V1_CAPABILITIES: dict[str, Any] = {
+    "koreader_settings": True,
+    "eink_offload_v1": {
+        "enabled": True,
+        "version": 1,
+        "presets": ["balanced", "crisp_bw", "fast", "custom"],
+        "ops": [
+            "crop",
+            "part",
+            "subrect",
+            "rotate",
+            "descreen",
+            "resample",
+            "usm",
+            "levels",
+            "gamma",
+            "invert",
+            "grayscale",
+            "anti_rainbow",
+            "dither",
+        ],
+        "dithers": ["none", "floyd16", "bayer16"],
+        "resamplers": ["catmullrom", "mitchell", "lanczos3", "area"],
+        "formats": ["auto", "png", "jpeg"],
+        "endpoints": [
+            "/api/v1/books/{bookId}/pages/{pageNumber}",
+            "/opds/v1.2/books/{bookId}/pages/{pageNumber}",
+        ],
+        "applied_ops_tokens": [
+            "cropped",
+            "rotated",
+            "filtered",
+            "fitted",
+            "dithered",
+        ],
+        "max_edge": 3200,
+        "max_pixels": 40000000,
+    },
+}
 
 
 class SyntheticCatalog:
@@ -638,16 +761,19 @@ class SyntheticCatalog:
         *,
         api_key: str,
         client_settings_mode: str = "legacy400",
+        offload_mode: str = "disabled",
         chaos: bool = False,
         chaos_seed: int = 20261221,
         chaos_rate: float = 0.18,
     ) -> None:
         self.api_key = api_key
         self.client_settings_mode = client_settings_mode
+        self.offload_mode = offload_mode
         self.chaos = chaos
         self.chaos_rate = max(0.0, min(0.9, chaos_rate))
         self._rng = random.Random(chaos_seed)
         self._lock = threading.Lock()
+        self._offload_cache: dict[tuple[Any, ...], tuple[bytes, str]] = {}
 
         # Pre-generate binary fixtures once at startup (< 150ms total)
         self.cover_manga = build_cover_png(300, 420, (40, 40, 40))
@@ -862,6 +988,7 @@ class SyntheticCatalog:
         self.read_progress: dict[str, dict[str, Any]] = {}
         self.eink_probes: list[dict[str, Any]] = []
         self.client_settings: dict[str, Any] = {}
+        self.offload_requests: list[dict[str, Any]] = []
         self.forbidden_header_violations: list[dict[str, str]] = []
         self.session_cookie_value = "synth_sess_01"
 
@@ -909,6 +1036,160 @@ class SyntheticCatalog:
             return self.vol2_pages
         return None
 
+    def build_offload_page_response(
+        self,
+        book_id: str,
+        pnum: int,
+        orig_w: int,
+        orig_h: int,
+        query: dict[str, list[str]],
+    ) -> tuple[bytes, str, dict[str, str]]:
+        """Synthesize contract-v1.2 offloaded page bytes and X-MA-* headers for eink=1."""
+        raw_preset = (query.get("eink_preset") or ["balanced"])[0].strip()
+        preset = raw_preset if raw_preset in VALID_OFFLOAD_PRESETS else "balanced"
+
+        crop_raw = (query.get("crop") or [""])[0].strip()
+        crop_enabled = (crop_raw == "1") if crop_raw != "" else (preset != "custom")
+        part = (query.get("part") or [""])[0].strip().lower()
+        subrect_raw = (query.get("subrect") or [""])[0].strip()
+
+        rot_raw = (query.get("rotate") or ["0"])[0].strip()
+        try:
+            rot_deg = int(rot_raw) % 360
+        except ValueError:
+            rot_deg = 0
+        if rot_deg not in (90, 180, 270):
+            rot_deg = 0
+
+        gray_raw = (query.get("gray") or [""])[0].strip()
+        want_gray = (gray_raw == "1") if gray_raw != "" else (preset == "crisp_bw")
+
+        dither_raw = (query.get("dither") or [""])[0].strip().lower()
+        if dither_raw in VALID_OFFLOAD_DITHERS:
+            dither = dither_raw
+        else:
+            dither = "floyd16" if preset == "crisp_bw" else "none"
+
+        fit = (query.get("fit") or ["contain"])[0].strip().lower()
+        try:
+            req_w = int((query.get("w") or ["0"])[0].strip() or "0")
+        except ValueError:
+            req_w = 0
+        try:
+            req_h = int((query.get("h") or ["0"])[0].strip() or "0")
+        except ValueError:
+            req_h = 0
+        if req_w > 0:
+            req_w = max(64, min(3200, req_w))
+        if req_h > 0:
+            req_h = max(64, min(3200, req_h))
+
+        # Crop / subrect / half-split geometry in original coordinates.
+        cx, cy, cw, ch = 0, 0, orig_w, orig_h
+        did_crop = False
+        subrect_parsed = None
+        if subrect_raw:
+            parts = subrect_raw.split(",")
+            if len(parts) == 4:
+                try:
+                    rx, ry, rw, rh = (float(p.strip()) for p in parts)
+                    if 0.0 <= rx < 1.0 and 0.0 <= ry < 1.0 and rw > 0.0 and rh > 0.0:
+                        subrect_parsed = (rx, ry, min(rw, 1.0 - rx), min(rh, 1.0 - ry))
+                except ValueError:
+                    subrect_parsed = None
+
+        if subrect_parsed is not None:
+            rx, ry, rw, rh = subrect_parsed
+            cx = max(0, min(orig_w - 1, int(round(orig_w * rx))))
+            cy = max(0, min(orig_h - 1, int(round(orig_h * ry))))
+            cw = max(1, min(orig_w - cx, int(round(orig_w * rw))))
+            ch = max(1, min(orig_h - cy, int(round(orig_h * rh))))
+            did_crop = True
+        elif part == "left":
+            cx, cy, cw, ch = 0, 0, max(1, orig_w // 2), orig_h
+            did_crop = True
+        elif part == "right":
+            cx = orig_w // 2
+            cy, cw, ch = 0, max(1, orig_w - cx), orig_h
+            did_crop = True
+        elif crop_enabled:
+            mx = min(10, orig_w // 40)
+            my = min(10, orig_h // 40)
+            cx, cy = mx, my
+            cw, ch = max(1, orig_w - 2 * mx), max(1, orig_h - 2 * my)
+            did_crop = True
+
+        src_w, src_h = (ch, cw) if rot_deg in (90, 270) else (cw, ch)
+        did_rotate = rot_deg != 0
+
+        if req_w > 0 and req_h > 0 and fit != "original":
+            if fit == "width":
+                scale = req_w / float(max(1, src_w))
+            elif fit == "height":
+                scale = req_h / float(max(1, src_h))
+            else:
+                scale = min(req_w / float(max(1, src_w)), req_h / float(max(1, src_h)))
+            out_w = max(64, min(3200, int(round(src_w * scale))))
+            out_h = max(64, min(3200, int(round(src_h * scale))))
+            did_fit = True
+        else:
+            out_w, out_h = max(64, min(3200, src_w)), max(64, min(3200, src_h))
+            did_fit = False
+
+        did_filter = (
+            preset != "custom"
+            or want_gray
+            or bool((query.get("levels") or [""])[0].strip())
+            or ((query.get("invert") or [""])[0].strip() == "1")
+        )
+        ops: list[str] = []
+        if did_crop:
+            ops.append("cropped")
+        if did_rotate:
+            ops.append("rotated")
+        if did_filter:
+            ops.append("filtered")
+        if did_fit:
+            ops.append("fitted")
+        if dither != "none":
+            ops.append("dithered")
+
+        cache_key = (book_id, pnum, out_w, out_h, want_gray, part, bool(subrect_parsed))
+        with self._lock:
+            cached = self._offload_cache.get(cache_key)
+        if cached is not None:
+            img_bytes, img_mime = cached
+        else:
+            if pnum == 4 and not want_gray:
+                img_bytes = build_color_calibration_png(out_w, out_h)
+            elif want_gray or out_w < 160 or out_h < 200:
+                img_bytes = build_bw_manga_page_gray_png(out_w, out_h, pnum)
+            else:
+                img_bytes = build_bw_manga_page_png(out_w, out_h, pnum)
+            img_mime = "image/png"
+            with self._lock:
+                self._offload_cache[cache_key] = (img_bytes, img_mime)
+
+        headers = {
+            "X-MA-Applied-Ops": ",".join(ops) if ops else "none",
+            "X-MA-Orig-Size": f"{orig_w}x{orig_h}",
+            "X-MA-Out-Size": f"{out_w}x{out_h}",
+            "X-MA-Offload-Preset": preset,
+        }
+        if did_crop:
+            headers["X-MA-Crop-Rect"] = f"{cx},{cy},{cw},{ch}"
+
+        with self._lock:
+            self.offload_requests.append({
+                "book_id": book_id,
+                "page": pnum,
+                "preset": preset,
+                "applied_ops": headers["X-MA-Applied-Ops"],
+                "orig_size": headers["X-MA-Orig-Size"],
+                "out_size": headers["X-MA-Out-Size"],
+            })
+        return img_bytes, img_mime, headers
+
     def snapshot_state(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -920,6 +1201,8 @@ class SyntheticCatalog:
                 "eink_probes": list(self.eink_probes),
                 "client_settings": dict(self.client_settings),
                 "client_settings_mode": self.client_settings_mode,
+                "offload_mode": self.offload_mode,
+                "offload_requests": list(self.offload_requests),
                 "chaos": self.chaos,
                 "forbidden_header_violations": list(self.forbidden_header_violations),
             }
@@ -1075,7 +1358,10 @@ class SyntheticRequestHandler(BaseHTTPRequestHandler):
 
         # Unauthenticated health & test inspection endpoints
         if method == "GET" and path == "/health":
-            self._send_json(200, {"status": "ok", "upgrading": False, "synthetic": True})
+            self._send_json(
+                200,
+                {"status": "ok", "service": "mangaalpha", "upgrading": False, "synthetic": True},
+            )
             return
 
         if method == "GET" and path == "/_test/state":
@@ -1087,6 +1373,7 @@ class SyntheticRequestHandler(BaseHTTPRequestHandler):
                 self.catalog.read_progress.clear()
                 self.catalog.eink_probes.clear()
                 self.catalog.client_settings.clear()
+                self.catalog.offload_requests.clear()
                 self.catalog.forbidden_header_violations.clear()
             self._send_json(200, {"ok": True})
             return
@@ -1145,6 +1432,7 @@ class SyntheticRequestHandler(BaseHTTPRequestHandler):
 
         # --- Auth status ---
         if method == "GET" and path == "/admin/api/auth/status":
+            caps = EINK_OFFLOAD_V1_CAPABILITIES if self.catalog.offload_mode == "enabled" else {}
             self._send_json(
                 200,
                 {
@@ -1152,7 +1440,7 @@ class SyntheticRequestHandler(BaseHTTPRequestHandler):
                     "authenticated": True,
                     "username": "synth-tester",
                     "isAdmin": True,
-                    "capabilities": {},
+                    "capabilities": caps,
                 },
                 delay_ms=delay_ms,
                 drop_midstream=drop_mid,
@@ -1312,10 +1600,11 @@ class SyntheticRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, manifest, delay_ms=delay_ms, drop_midstream=drop_mid)
             return
 
-        # --- Book page bytes (OPDS & raw) ---
+        # --- Book page bytes (OPDS, v1 page, & raw) ---
         m_opds = re.fullmatch(r"/opds/v1\.2/books/([^/]+)/pages/(\d+)", path)
+        m_v1_page = re.fullmatch(r"/api/v1/books/([^/]+)/pages/(\d+)", path)
         m_raw = re.fullmatch(r"/api/v1/books/([^/]+)/pages/(\d+)/raw", path)
-        m_page = m_opds or m_raw
+        m_page = m_opds or m_v1_page or m_raw
         if method == "GET" and m_page:
             bid = m_page.group(1)
             pnum = int(m_page.group(2))
@@ -1323,7 +1612,21 @@ class SyntheticRequestHandler(BaseHTTPRequestHandler):
             if pmap is None or pnum not in pmap:
                 self._send_json(404, {"error": "PAGE_NOT_FOUND"})
                 return
-            raw, mime, _w, _h, _fname = pmap[pnum]
+            raw, mime, orig_w, orig_h, _fname = pmap[pnum]
+            eink_flag = (query.get("eink") or [""])[0].strip()
+            if (m_opds or m_v1_page) and self.catalog.offload_mode == "enabled" and eink_flag == "1":
+                off_bytes, off_mime, off_headers = self.catalog.build_offload_page_response(
+                    bid, pnum, orig_w, orig_h, query
+                )
+                self._send_bytes(
+                    200,
+                    off_bytes,
+                    content_type=off_mime,
+                    extra_headers=off_headers,
+                    delay_ms=delay_ms,
+                    drop_midstream=drop_mid,
+                )
+                return
             # Page 5 intentionally returns genuine WebP magic bytes even when ?convert=jpeg is passed
             self._send_bytes(200, raw, content_type=mime, delay_ms=delay_ms, drop_midstream=drop_mid)
             return
@@ -1492,6 +1795,15 @@ class SyntheticRequestHandler(BaseHTTPRequestHandler):
                         delay_ms=delay_ms,
                     )
                     return
+            else:
+                keys = list(payload.keys()) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+                if any(isinstance(k, str) and ".." in k for k in keys):
+                    self._send_json(
+                        400,
+                        {"error": "INVALID_CLIENT_SETTING", "message": "path traversal segment rejected"},
+                        delay_ms=delay_ms,
+                    )
+                    return
             if method == "PATCH":
                 if not isinstance(payload, dict):
                     self._send_json(400, {"error": "INVALID_PAYLOAD"})
@@ -1592,6 +1904,12 @@ def main(argv: list[str] | None = None) -> int:
         default="legacy400",
         help="Client settings response mode for koreader.* keys",
     )
+    parser.add_argument(
+        "--offload-mode",
+        choices=("disabled", "enabled"),
+        default="disabled",
+        help="E-Ink server-side offload v1 capability & eink=1 header simulation mode",
+    )
     parser.add_argument("--chaos", action="store_true", help="Enable delay/drop/5xx chaos injection")
     parser.add_argument("--chaos-seed", type=int, default=20261221, help="PRNG seed for chaos mode")
     parser.add_argument("--chaos-rate", type=float, default=0.18, help="Fault injection rate in chaos mode")
@@ -1601,6 +1919,7 @@ def main(argv: list[str] | None = None) -> int:
     catalog = SyntheticCatalog(
         api_key=args.api_key,
         client_settings_mode=args.client_settings_mode,
+        offload_mode=args.offload_mode,
         chaos=args.chaos,
         chaos_seed=args.chaos_seed,
         chaos_rate=args.chaos_rate,
@@ -1628,6 +1947,7 @@ def main(argv: list[str] | None = None) -> int:
         "url": url,
         "api_key": args.api_key,
         "client_settings_mode": args.client_settings_mode,
+        "offload_mode": args.offload_mode,
         "chaos": args.chaos,
         "pid": os.getpid(),
     }

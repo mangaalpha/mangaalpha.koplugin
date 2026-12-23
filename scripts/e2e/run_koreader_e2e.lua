@@ -70,6 +70,7 @@ local CFG = {
     special_epub_book_id = envOrNil("MA_E2E_SPECIAL_EPUB_BOOK_ID"),
     expected_ram_tier = envOrNil("MA_E2E_EXPECTED_RAM_TIER"),
     expect_swipe_path = envOrNil("MA_E2E_EXPECT_SWIPE_PATH"),
+    proxy_url = envOrNil("MA_E2E_PROXY_URL"),
 }
 
 local H = {}
@@ -379,6 +380,12 @@ local groundtruth = {
     expected_swipe_path = CFG.expect_swipe_path,
     special_geometry_checked = false,
     special_epub_checked = false,
+    night_mode_checked = false,
+    remote_control_checked = false,
+    server_capabilities = nil,
+    offload_live_verified = nil,
+    koreader_cloud_sync_verified = nil,
+    proxy_tunnel_e2e_ok = nil,
     screenshots = {},
     api_probe = {},
     crash_count = 0,
@@ -823,6 +830,332 @@ function H.runEpubHandoff(shell, epub_book)
     end
 end
 
+function H.samplePixelLuma(bb, x, y)
+    local ix = math.max(0, math.min(bb:getWidth() - 1, math.floor(x)))
+    local iy = math.max(0, math.min(bb:getHeight() - 1, math.floor(y)))
+    local px = bb:getPixel(ix, iy)
+    local ok_c8, luma = pcall(function() return px:getColor8().a end)
+    if ok_c8 and type(luma) == "number" then return luma end
+    local ok_rgb, r, g, b = pcall(function() return px:getR(), px:getG(), px:getB() end)
+    if ok_rgb and type(r) == "number" then return math.floor((77 * r + 150 * g + 29 * b) / 256) end
+    return tonumber(px) or 0
+end
+
+function H.getLoadedTheme(shell)
+    local t = package.loaded["ui.theme"] or package.loaded["ui/theme"]
+        or (type(shell) == "table" and shell._theme or nil)
+    assert(type(t) == "table" and type(t.setThemeMode) == "function", "unpacked ui.theme missing setThemeMode")
+    return t
+end
+
+function H.setThemeModeSynced(shell, mode)
+    local seen, pol = {}, nil
+    local mods = { type(shell) == "table" and shell._theme or false,
+        package.loaded["ui.theme"] or false, package.loaded["ui/theme"] or false }
+    for i = 1, #mods do
+        local m = mods[i]
+        if type(m) == "table" and not seen[m] and type(m.setThemeMode) == "function" then
+            seen[m] = true
+            pol = m.setThemeMode(mode, CTX.Screen)
+        end
+    end
+    if type(shell) == "table" then shell.theme_mode = mode end
+    return pol
+end
+
+function H.waitAuthCapabilitiesReady(plugin)
+    local api_client = type(plugin._getApiClient) == "function" and plugin:_getApiClient() or nil
+    if type(api_client) ~= "table" then return nil end
+    if plugin._cloud_sync_in_flight == true then
+        H.pumpUiLoop(function() return plugin._cloud_sync_in_flight ~= true end, 8.0)
+    end
+    if plugin._cloud_sync_done ~= true and type(api_client.checkAuthStatus) == "function" then
+        local done = false
+        api_client:checkAuthStatus(function() done = true end)
+        H.pumpUiLoop(function() return done end, 8.0)
+    end
+    return api_client.parsed_capabilities
+end
+
+function H.verifyReaderNightModePreserveStash(reader_widget)
+    local stash_before = (type(reader_widget.getDecodedStashCount) == "function")
+        and reader_widget:getDecodedStashCount() or 0
+    assert(stash_before >= 1, "expected >= 1 decoded stash entry before night-mode toggle")
+    local stash_keys = {}
+    if type(reader_widget.decoded_stash) == "table" then
+        for k, entry in pairs(reader_widget.decoded_stash) do
+            stash_keys[k] = (type(entry) == "table" and entry.bb ~= nil) and entry.bb or true
+        end
+    end
+    local ok_test, err_test = pcall(function()
+        CTX.Screen.night_mode = true
+        H.setThemeModeSynced(nil, "follow_host")
+        assert(reader_widget:onToggleNightMode() == nil, "MangaReader:onToggleNightMode() must return nil")
+        H.pumpUiLoop(function() return false end, 0.15)
+        assert(reader_widget:getDecodedStashCount() == stash_before, "MangaReader decoded_stash mutated on night toggle")
+        if type(reader_widget.decoded_stash) == "table" then
+            for k, bb_before in pairs(stash_keys) do
+                local ea = reader_widget.decoded_stash[k]
+                assert(ea ~= nil and (bb_before == true or ea.bb == bb_before), "decoded_stash entry lost")
+            end
+        end
+    end)
+    CTX.Screen.night_mode = false
+    H.setThemeModeSynced(nil, "follow_host")
+    pcall(reader_widget.onToggleNightMode, reader_widget)
+    H.pumpUiLoop(function() return false end, 0.15)
+    CTX.UIManager:forceRePaint()
+    assert(ok_test, tostring(err_test))
+    CTX._reader_night_mode_ok, CTX._reader_night_stash_count = true, stash_before
+end
+
+function H.verifyNightModeAndMediaInvert(shell)
+    H.pumpUiLoop(function()
+        local c1 = shell.grid and type(shell.grid.cards) == "table" and shell.grid.cards[1]
+        return c1 ~= nil and c1.cover_bb ~= nil and type(c1.cover_rect) == "table"
+    end, 8.0)
+    H.pumpUiLoop(function() return false end, 0.2)
+    local card1 = shell.grid and shell.grid.cards and shell.grid.cards[1]
+    assert(card1 and card1.cover_bb ~= nil and type(card1.cover_rect) == "table",
+        "night-mode check requires painted bookshelf card with cover_bb and cover_rect")
+    local Theme, stats = H.getLoadedTheme(shell), {}
+
+    local ok_test, err_test = pcall(function()
+        -- 1. Daytime baseline (theme_mode="follow_host", Screen.night_mode=false)
+        CTX.Screen.night_mode = false
+        H.setThemeModeSynced(shell, "follow_host")
+        shell:_rebuildShelfUI()
+        CTX.UIManager:setDirty(shell, "full")
+        H.pumpUiLoop(function() return false end, 0.12)
+        CTX.UIManager:forceRePaint()
+
+        local cr = card1.cover_rect
+        local bg_cands = {
+            { math.max(1, math.floor((card1.dimen.x or 4) / 2)), math.floor(cr.y + cr.h * 0.5) },
+            { CTX.sw - 2, math.floor(cr.y + cr.h * 0.5) },
+            { math.floor(CTX.sw * 0.5), math.min(CTX.sh - 2, (card1.dimen.y or 0) + (card1.dimen.h or 0) + 2) },
+        }
+        local bg_x, bg_y, day_bg_luma = bg_cands[1][1], bg_cands[1][2], 0
+        for i = 1, #bg_cands do
+            local luma = H.samplePixelLuma(CTX.Screen.bb, bg_cands[i][1], bg_cands[i][2])
+            if luma >= 192 then bg_x, bg_y, day_bg_luma = bg_cands[i][1], bg_cands[i][2], luma; break end
+        end
+        assert(day_bg_luma >= 192, string.format("expected day bg luma >= 192, got %d", day_bg_luma))
+
+        -- Pick an interior cover sample far from mid-gray (128) and clear of borders/bottom-right badge.
+        local cov_x, cov_y = math.floor(cr.x + cr.w * 0.5), math.floor(cr.y + cr.h * 0.35)
+        local day_cov_luma = H.samplePixelLuma(CTX.Screen.bb, cov_x, cov_y)
+        local best_dist = math.abs(day_cov_luma - 127.5)
+        local y_fracs, x_fracs = { 0.22, 0.30, 0.38, 0.44, 0.58 }, { 0.30, 0.50, 0.70 }
+        for yi = 1, #y_fracs do
+            for xi = 1, #x_fracs do
+                local sx, sy = math.floor(cr.x + cr.w * x_fracs[xi]), math.floor(cr.y + cr.h * y_fracs[yi])
+                local lv = H.samplePixelLuma(CTX.Screen.bb, sx, sy)
+                if math.abs(lv - 127.5) > best_dist then
+                    best_dist, cov_x, cov_y, day_cov_luma = math.abs(lv - 127.5), sx, sy, lv
+                end
+            end
+        end
+        assert(best_dist >= 24, string.format("cover lacks non-midgray pixel (best=%d)", day_cov_luma))
+
+        local cbb = card1.cover_bb
+        local cbb_w, cbb_h = cbb:getWidth(), cbb:getHeight()
+        local src_p1 = H.samplePixelLuma(cbb, math.floor(cbb_w * 0.5), math.floor(cbb_h * 0.25))
+        local src_p2 = H.samplePixelLuma(cbb, math.floor(cbb_w * 0.5), math.floor(cbb_h * 0.40))
+
+        -- 2. Software dark mode (theme_mode="dark", Screen.night_mode=false)
+        local pol_dark = H.setThemeModeSynced(shell, "dark")
+        assert(pol_dark.sw_dark_ui == true and pol_dark.compensate_media_invert == false, "invalid dark polarity")
+        shell:_rebuildShelfUI()
+        CTX.UIManager:setDirty(shell, "full")
+        H.pumpUiLoop(function() return false end, 0.12)
+        CTX.UIManager:forceRePaint()
+        local dark_bg_luma = H.samplePixelLuma(CTX.Screen.bb, bg_x, bg_y)
+        local dark_cov_luma = H.samplePixelLuma(CTX.Screen.bb, cov_x, cov_y)
+        assert(dark_bg_luma < 64, string.format("expected dark bg luma < 64, got %d", dark_bg_luma))
+        assert(math.abs(dark_cov_luma - day_cov_luma) <= 4,
+            string.format("cover inverted in software dark mode: day=%d dark=%d", day_cov_luma, dark_cov_luma))
+        if CFG.platform == "desktop" then
+            H.captureScreen("07b_bookshelf_night.png", { step = "bookshelf_night", expected_texts = {} })
+        end
+
+        -- 3. Host night mode (Screen.night_mode=true, follow_host): anti-double-invert + invertRect compensation
+        CTX.Screen.night_mode = true
+        H.setThemeModeSynced(shell, "follow_host")
+        local pol_host = Theme.getPolarity(CTX.Screen)
+        assert(pol_host.sw_dark_ui == false and pol_host.compensate_media_invert == true,
+            "anti-double-invert / media compensation polarity check failed")
+        assert(shell:onToggleNightMode() == nil, "EinkShell:onToggleNightMode() must return nil")
+        H.pumpUiLoop(function() return false end, 0.15)
+        CTX.UIManager:forceRePaint()
+        local host_bg_luma = H.samplePixelLuma(CTX.Screen.bb, bg_x, bg_y)
+        local host_cov_luma = H.samplePixelLuma(CTX.Screen.bb, cov_x, cov_y)
+        assert(host_bg_luma >= 192, string.format("double-invert detected: logical bg luma=%d", host_bg_luma))
+        local exp_inv = 255 - day_cov_luma
+        assert(math.abs(host_cov_luma - exp_inv) <= 6 and math.abs(host_cov_luma - day_cov_luma) >= 32,
+            string.format("cover invertRect mismatch: day=%d got=%d exp=%d", day_cov_luma, host_cov_luma, exp_inv))
+        assert(H.samplePixelLuma(cbb, math.floor(cbb_w * 0.5), math.floor(cbb_h * 0.25)) == src_p1
+            and H.samplePixelLuma(cbb, math.floor(cbb_w * 0.5), math.floor(cbb_h * 0.40)) == src_p2,
+            "card.cover_bb source Blitbuffer mutated during invert compensation")
+
+        stats = {
+            day_bg_luma = day_bg_luma, dark_bg_luma = dark_bg_luma, host_night_bg_luma = host_bg_luma,
+            day_cover_luma = day_cov_luma, dark_cover_luma = dark_cov_luma, host_night_cover_luma = host_cov_luma,
+            cover_source_unmodified = true, reader_stash_preserved = CTX._reader_night_mode_ok == true,
+            reader_stash_count = CTX._reader_night_stash_count or 0,
+        }
+    end)
+
+    CTX.Screen.night_mode = false
+    H.setThemeModeSynced(shell, "follow_host")
+    pcall(shell._rebuildShelfUI, shell)
+    CTX.UIManager:setDirty(shell, "full")
+    H.pumpUiLoop(function() return false end, 0.12)
+    CTX.UIManager:forceRePaint()
+    assert(ok_test, tostring(err_test))
+    assert(CTX._reader_night_mode_ok == true, "reader night-mode stash preservation check did not run")
+    groundtruth.night_mode_checked, groundtruth.night_mode_stats = true, stats
+end
+
+function H.verifyRemoteControlEvents(reader_widget)
+    assert(type(reader_widget.slots) == "table" and #reader_widget.slots >= 2, "remote check requires >= 2 slots")
+    local orig_slot, storage = reader_widget.current_slot_index, reader_widget.storage
+    local function setPersistedRemote(flag)
+        reader_widget.remote_control_enabled = flag
+        if type(storage) == "table" and type(storage.loadConfig) == "function"
+            and type(storage.saveConfig) == "function" then
+            local cfg = storage.loadConfig(reader_widget.storage_opts)
+            if type(cfg) == "table" then
+                if type(rawget(cfg, "plugin")) ~= "table" then cfg.plugin = {} end
+                cfg.plugin.remote_control_enabled = (flag == true)
+                storage.saveConfig(cfg, reader_widget.storage_opts)
+            end
+        end
+    end
+
+    local ok_test, err_test = pcall(function()
+        assert(reader_widget:_isRemoteControlEnabled() == false, "expected default remote_control_enabled == false")
+        CTX.UIManager:sendEvent(CTX.Event:new("GotoViewRel", 1))
+        H.pumpUiLoop(function() return false end, 0.1)
+        assert(reader_widget.current_slot_index == orig_slot, "GotoViewRel moved slot while disabled")
+
+        setPersistedRemote(true)
+        assert(reader_widget:_isRemoteControlEnabled() == true, "failed to enable remote_control_enabled")
+        assert(reader_widget:handleEvent(CTX.Event:new("GotoViewRel", "0")) == true, "GotoViewRel('0') not handled")
+        CTX.UIManager:sendEvent(CTX.Event:new("GotoViewRel", "0"))
+        H.pumpUiLoop(function() return false end, 0.08)
+        assert(reader_widget.current_slot_index == orig_slot, "GotoViewRel('0') mutated slot index")
+
+        CTX.UIManager:sendEvent(CTX.Event:new("GotoViewRel", 1))
+        assert(H.pumpUiLoop(function()
+            return reader_widget.current_slot_index == (orig_slot + 1) and H.isReaderReady(reader_widget)
+        end, 8.0), "GotoViewRel(1) failed to advance slot")
+        CTX.UIManager:sendEvent(CTX.Event:new("GotoViewRel", -1))
+        assert(H.pumpUiLoop(function()
+            return reader_widget.current_slot_index == orig_slot and H.isReaderReady(reader_widget)
+        end, 8.0), "GotoViewRel(-1) failed to return to orig_slot")
+        assert(reader_widget:handleEvent(CTX.Event:new("FullRefresh")) == true, "FullRefresh not handled")
+        CTX.UIManager:sendEvent(CTX.Event:new("FullRefresh"))
+        H.pumpUiLoop(function() return false end, 0.12)
+    end)
+
+    setPersistedRemote(false)
+    assert(reader_widget:_isRemoteControlEnabled() == false, "failed to restore remote_control_enabled = false")
+    assert(ok_test, tostring(err_test))
+    groundtruth.remote_control_checked = true
+end
+
+function H.verifyServerOffloadAndCloudSync(plugin, reader_widget)
+    local api_client = plugin:_getApiClient()
+    assert(type(api_client) == "table", "api_client missing during offload/cloud-sync check")
+    local caps = H.waitAuthCapabilitiesReady(plugin) or api_client.parsed_capabilities or {}
+    local has_offload, has_ko_settings = (caps.offload_enabled == true), (caps.koreader_settings == true)
+    groundtruth.server_capabilities = { koreader_settings = has_ko_settings, offload_enabled = has_offload }
+
+    if has_offload then
+        local eff = reader_widget:getEffectiveSettings()
+        assert(type(eff.server_offload) == "table" and eff.server_offload.mode == "auto",
+            "expected default server_offload.mode == 'auto'")
+        local found_meta = nil
+        if type(reader_widget.raw_cache) == "table" then
+            for key, entry in pairs(reader_widget.raw_cache) do
+                if type(key) == "string" and key:find(":eink:", 1, true)
+                    and type(entry) == "table" and type(entry.meta) == "table" then
+                    found_meta = entry.meta
+                    break
+                end
+            end
+        end
+        if not found_meta and reader_widget.page_source then
+            local slot = reader_widget:getCurrentSlot()
+            local item = slot and slot.items and slot.items[1] or { page = 1 }
+            local profile = reader_widget:_buildRenderProfile(slot, "interactive", item.page, item)
+            assert(type(profile.offload_plan) == "table" and profile.offload_plan.enabled == true,
+                "expected active offload_plan when server advertises eink_offload_v1")
+            local done, f_ok, f_meta, f_err = false, false, nil, nil
+            reader_widget.page_source:fetchSlotBytes(reader_widget:getBookId(), item, profile,
+                function(ok, _b, meta, err) f_ok, f_meta, f_err, done = ok, meta, err, true end)
+            H.pumpUiLoop(function() return done end, 10.0)
+            assert(done and f_ok and type(f_meta) == "table", "live eink=1 fetch failed: " .. tostring(f_err))
+            found_meta = f_meta
+        end
+        assert(type(found_meta) == "table" and type(found_meta.offload_preset) == "string"
+            and found_meta.offload_preset ~= "" and found_meta.offload_fallback ~= true,
+            "missing valid X-MA-Offload-Preset or unexpected fallback in live eink=1 response")
+        local aops = type(found_meta.applied_ops) == "table" and found_meta.applied_ops or {}
+        assert(aops.cropped or aops.rotated or aops.filtered or aops.fitted or aops.dithered,
+            "expected >= 1 parsed X-MA-Applied-Ops flag in live eink=1 response")
+        groundtruth.offload_live_verified, groundtruth.offload_live_preset = true, found_meta.offload_preset
+    else
+        groundtruth.offload_live_verified = false
+    end
+
+    if has_ko_settings then
+        local rs = reader_widget.reader_settings
+        assert(type(rs) == "table" and type(rs.flushSyncNow) == "function"
+            and type(rs.pullFromCloud) == "function", "reader_settings missing flushSyncNow/pullFromCloud")
+        assert(rs:setSetting("global", nil, "show_tap_guide", false))
+        assert(rs:setSetting("device", nil, "theme_mode", "follow_host"))
+        local flush_done, flush_ok, flush_data = false, false, nil
+        rs:flushSyncNow(function(ok, data) flush_ok, flush_data, flush_done = ok == true, data, true end)
+        H.pumpUiLoop(function() return flush_done end, 10.0)
+        assert(flush_done and flush_ok and not (type(flush_data) == "table" and flush_data.degraded == true),
+            "koreader.* flushSyncNow failed or degraded: " .. tostring(flush_data))
+        local pull_done, pull_ok, pull_err = false, false, nil
+        rs:pullFromCloud(function(ok, data) pull_ok, pull_err, pull_done = ok == true, data, true end)
+        H.pumpUiLoop(function() return pull_done end, 10.0)
+        assert(pull_done and pull_ok and api_client.cloud_settings_supported == true,
+            "koreader.* pullFromCloud failed: " .. tostring(pull_err))
+        groundtruth.koreader_cloud_sync_verified = true
+    else
+        groundtruth.koreader_cloud_sync_verified = false
+    end
+end
+
+function H.verifyProxyTunnelLive(plugin)
+    if not CFG.proxy_url then return end
+    local api_client = plugin:_getApiClient()
+    assert(type(api_client) == "table" and type(api_client.setProxyConfig) == "function"
+        and type(api_client.testProxyConnection) == "function", "api_client missing proxy API")
+    local done, res = false, nil
+    api_client:setProxyConfig({ mode = "always", url = CFG.proxy_url })
+    local ok_call, call_err = pcall(function()
+        api_client:testProxyConnection(CFG.server_url, {}, function(a, b)
+            res = type(a) == "table" and a or (type(b) == "table" and b or { ok = a == true })
+            done = true
+        end)
+        H.pumpUiLoop(function() return done end, 10.0)
+    end)
+    api_client:setProxyConfig({ mode = "off" })
+    assert(ok_call, "proxy tunnel probe threw: " .. tostring(call_err))
+    assert(done and type(res) == "table" and res.ok == true and res.status == 200
+        and res.service == "mangaalpha" and res.via_proxy == true,
+        string.format("proxy tunnel E2E failed: ok=%s status=%s service=%s err=%s",
+            tostring(res and res.ok), tostring(res and res.status),
+            tostring(res and res.service), tostring(res and res.error)))
+    groundtruth.proxy_tunnel_e2e_ok = true
+end
+
 local function bootstrapUnpackedPlugin()
     assert(CFG.plugin_zip ~= "", "MA_E2E_PLUGIN_ZIP is required in MA_E2E_MODE=full")
     H.unzipPackage(CFG.plugin_zip, CTX.isolated_plugins_dir)
@@ -1096,6 +1429,7 @@ end
 
 local function runFullMode()
     local plugin, shell, shelf_expected = bootstrapUnpackedPlugin()
+    H.waitAuthCapabilitiesReady(plugin)
 
     assert(type(shell.TABS) == "table" and #shell.TABS == 6 and shell.TABS[6] == "settings",
         "expected 6-Tab EinkShell with settings as 6th tab, got: " .. tostring(shell.TABS and #shell.TABS))
@@ -1175,6 +1509,10 @@ local function runFullMode()
             string.format("expected small synthetic page to upscale flush to %dx%d viewport, got painted %sx%s",
                 CTX.sw, CTX.sh, tostring(pr.w), tostring(pr.h)))
     end
+
+    H.verifyReaderNightModePreserveStash(reader_widget)
+    H.verifyRemoteControlEvents(reader_widget)
+    H.verifyServerOffloadAndCloudSync(plugin, reader_widget)
 
     local function getReaderChrome(rw)
         return rw.chrome or rw._chrome
@@ -1303,6 +1641,7 @@ local function runFullMode()
         })
         shell:switchTab("home")
         H.pumpUiLoop(function() return shell.active_tab == "home" end, 2.0)
+        H.verifyNightModeAndMediaInvert(shell)
     end
 
     -- Special geometry calibration book (4 pages) and special multilingual EPUB book
@@ -1331,6 +1670,8 @@ local function runFullMode()
         H.pumpUiLoop(function() return probe_done end, 10.0)
         groundtruth.diag_probe_uploaded = probe_ok
     end
+
+    H.verifyProxyTunnelLive(plugin)
 
     -- Only assert /_test/state when explicitly running against synthetic server (MA_E2E_IS_SYNTHETIC=1).
     if CFG.is_synthetic_env then
