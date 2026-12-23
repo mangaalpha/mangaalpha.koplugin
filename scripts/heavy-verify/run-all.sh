@@ -875,7 +875,7 @@ bash_bin = shutil.which("bash") or "/bin/bash"
 
 TIERS = (
     ("ultra_low_1c_160m", "0", 160, "ultra_low"),
-    ("low_1c_320m", "0", 320, "low"),
+    ("low_1c_384m", "0", 384, "low"),
     ("high_2c_1024m", "0-1", 1024, "high"),
 )
 
