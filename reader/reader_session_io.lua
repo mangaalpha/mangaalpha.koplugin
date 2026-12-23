@@ -359,8 +359,9 @@ function Methods:_evictRawCache(current_page)
                 victim_tick = entry.last_used
             end
         end
-        -- Retain at least 2 pages in raw_cache to avoid back-and-forth thrashing.
-        if count <= 2 or not victim_key then
+        -- Retain at least 2 pages (1 in ultra_low) in raw_cache to avoid back-and-forth thrashing.
+        local min_keep = (self.ram_tier and self.ram_tier.is_ultra_low_ram == true) and 1 or 2
+        if count <= min_keep or not victim_key then
             break
         end
         local removed = self.raw_cache[victim_key]
@@ -402,6 +403,26 @@ function Methods:_purgeStaleDecodedGen(current_gen)
         self:_freeStashEntry(stale_keys[i])
     end
     self._last_render_gen = current_gen
+    return #stale_keys
+end
+
+function Methods:_evictNonCurrentDecodedStash()
+    local cur_slot = self:getCurrentSlot()
+    local protected = cur_slot and self:_getSlotProtectedKeys(
+        self:getBookId(), cur_slot, self:getRenderProfileGen()
+    ) or {}
+    local stale_keys = {}
+    for k, entry in pairs(self.decoded_stash) do
+        local is_protected = protected[k] == true
+            or (self._zoom_active and type(self._zoom_parent_bb) ~= "nil" and type(entry.bb) ~= "nil"
+                and self._zoom_parent_bb == entry.bb)
+        if not is_protected then
+            stale_keys[#stale_keys + 1] = k
+        end
+    end
+    for i = 1, #stale_keys do
+        self:_freeStashEntry(stale_keys[i])
+    end
     return #stale_keys
 end
 
@@ -913,6 +934,10 @@ function Methods:_buildDecodeOpts(slot, item, meta)
     return RenderSlots.buildDecodeOpts(slot, item, eff, metrics, {
         is_color = IO.isColorScreen(self.device),
         is_high_ram = self.ram_tier.is_high_ram,
+        is_ultra_low_ram = self.ram_tier.is_ultra_low_ram == true,
+        ram_tier = self.ram_tier.tier,
+        lowmem_output_bytes = self.ram_tier.lowmem_output_bytes,
+        lowmem_work_max_bytes = self.ram_tier.lowmem_work_max_bytes,
         device = self.device,
         applied_ops = type(meta) == "table" and meta.applied_ops or nil,
         spread_aspect_threshold = type(sr) == "table" and sr.SPREAD_ASPECT_THRESHOLD or nil,
@@ -1066,8 +1091,10 @@ function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts
     end
 
     -- opdsforcomic 0.1.5 optimization: when split wide page is decoded, pre-stash sibling half from same bytes
-    -- if RAM tier allows, avoiding redundant decode work on the immediately adjacent turn.
-    if slot.kind == "split" and (not opts or opts.stash_sibling ~= false) then
+    -- if RAM tier allows (disabled automatically in ultra_low tier), avoiding redundant decode work.
+    local allow_sibling = (not self.ram_tier or self.ram_tier.stash_sibling ~= false)
+        and (not opts or opts.stash_sibling ~= false)
+    if slot.kind == "split" and allow_sibling then
         local sibling_idx = (item.half == "first") and (slot.slot_index + 1) or (slot.slot_index - 1)
         local sibling_slot = self.slots[sibling_idx]
         if sibling_slot and sibling_slot.kind == "split"
@@ -1183,7 +1210,17 @@ function Methods:_schedulePrefetch()
         return
     end
 
-    local ahead = self.ram_tier.is_high_ram and 2 or 1
+    local ahead = tonumber(self.ram_tier and self.ram_tier.prefetch_ahead)
+    if ahead == nil then
+        if self.ram_tier and self.ram_tier.is_ultra_low_ram == true then
+            ahead = 0
+        else
+            ahead = (self.ram_tier and self.ram_tier.is_high_ram) and 2 or 1
+        end
+    end
+    if ahead <= 0 then
+        return
+    end
     local book_id = self:getBookId()
     local seq = self._load_seq
     local seen_pages = {}

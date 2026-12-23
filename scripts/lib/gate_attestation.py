@@ -52,9 +52,10 @@ INHERITABLE_GATES: frozenset[str] = frozenset({
 })
 
 GCP_STAGE_ORDER: tuple[str, ...] = (
+    "c-shim-asan",
     "arm64-lua-fuzz",
     "arm64-lowram-soak",
-    "c-shim-asan",
+    "arm64-eink-resource-matrix",
     "arm64-android14-apk",
 )
 
@@ -94,26 +95,44 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "scripts/fuzz/**",
         "scripts/kobo-shim/**",
         "scripts/e2e/**",
+        "scripts/heavy-verify/**",
     ),
 }
 
 KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
+    "c-shim-asan": (
+        "scripts/kobo-shim/**",
+    ),
     "arm64-lua-fuzz": (
-        "*.lua",
+        "main.lua",
+        "http_worker.lua",
+        "api_client.lua",
+        "storage.lua",
+        "usb_auth.lua",
+        "launcher.lua",
+        "diag_logger.lua",
         "net/**",
-        "ui/**",
         "reader/**",
         "scripts/fuzz/**",
     ),
     "arm64-lowram-soak": (
+        "main.lua",
+        "http_worker.lua",
+        "api_client.lua",
+        "storage.lua",
+        "usb_auth.lua",
+        "launcher.lua",
+        "diag_logger.lua",
+        "net/**",
+        "reader/**",
+        "scripts/fuzz/**",
+    ),
+    "arm64-eink-resource-matrix": (
         "*.lua",
         "net/**",
         "ui/**",
         "reader/**",
-        "scripts/fuzz/**",
-    ),
-    "c-shim-asan": (
-        "scripts/kobo-shim/**",
+        "scripts/heavy-verify/**",
     ),
     "arm64-android14-apk": (
         "*.lua",
@@ -1072,9 +1091,14 @@ def verify_receipts(
     if key is None:
         if not errors:
             errors.append(f"No HMAC key / receipts found in {rdir}")
+        missing_gcp_no_key: list[str] = []
         for gate in required_gates:
             if gate == "gcp_arm64_heavy":
-                eff_stages = list(required_gcp_stages) if required_gcp_stages else list(GCP_STAGE_ORDER)
+                eff_stages = [
+                    s for s in GCP_STAGE_ORDER
+                    if s in set(required_gcp_stages)
+                ] if required_gcp_stages else list(GCP_STAGE_ORDER)
+                missing_gcp_no_key = list(eff_stages)
                 gate_results[gate] = {
                     "covered": False,
                     "source": "missing",
@@ -1101,7 +1125,8 @@ def verify_receipts(
             "head_sha": head_sha,
             "tree_oid": head_tree,
             "gates": gate_results,
-            "missing_gates": list(required_gates),
+            "missing_gates": [g for g in GATE_ORDER if g in set(required_gates)],
+            "missing_gcp_stages": missing_gcp_no_key,
             "errors": errors,
         }
 
@@ -1324,13 +1349,18 @@ def verify_receipts(
                 }
                 missing_gates.append(gate)
 
-    ok = (len(missing_gates) == 0) and (len(errors) == 0)
+    ordered_missing_gates = [g for g in GATE_ORDER if g in set(missing_gates)]
+    gcp_entry = gate_results.get("gcp_arm64_heavy")
+    raw_missing_gcp = gcp_entry.get("missing_stages", []) if isinstance(gcp_entry, dict) else []
+    ordered_missing_gcp = [s for s in GCP_STAGE_ORDER if s in set(raw_missing_gcp)]
+    ok = (len(ordered_missing_gates) == 0) and (len(errors) == 0)
     return {
         "ok": ok,
         "receipts_dir": str(rdir),
         "head_sha": head_sha,
         "tree_oid": head_tree,
         "gates": gate_results,
-        "missing_gates": missing_gates,
+        "missing_gates": ordered_missing_gates,
+        "missing_gcp_stages": ordered_missing_gcp,
         "errors": errors,
     }

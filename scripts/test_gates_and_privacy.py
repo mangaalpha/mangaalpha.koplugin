@@ -298,9 +298,108 @@ class TestComputeRequiredGates(unittest.TestCase):
         self.assertEqual(data["required_gates"], list(ga.GATE_ORDER))
         self.assertEqual(
             data["required_gcp_stages"],
-            ["arm64-lua-fuzz", "arm64-lowram-soak", "arm64-android14-apk"],
+            [
+                "arm64-lua-fuzz",
+                "arm64-lowram-soak",
+                "arm64-eink-resource-matrix",
+                "arm64-android14-apk",
+            ],
         )
         self.assertNotIn("c-shim-asan", data["required_gcp_stages"])
+
+    def test_heavy_verify_script_only_triggers_resource_matrix_stage(self) -> None:
+        _write(self.repo / "scripts" / "heavy-verify" / "run-all.sh", "#!/usr/bin/env bash\necho ok\n")
+        c2 = _commit_all(self.repo, "touch heavy-verify/run-all.sh")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["required_gates"], ["fast_ci", "gcp_arm64_heavy"])
+        self.assertEqual(data["required_gcp_stages"], ["arm64-eink-resource-matrix"])
+
+    def test_ui_theme_change_does_not_trigger_arm64_lua_fuzz_or_soak(self) -> None:
+        _write(self.repo / "ui" / "theme.lua", "local M = {}\nM.REV = 2\nreturn M\n")
+        c2 = _commit_all(self.repo, "update ui/theme.lua")
+        proc = self._run_compute("--base", self.c1, "--head", c2, "--json")
+        data = json.loads(proc.stdout)
+        self.assertEqual(
+            data["required_gcp_stages"],
+            ["arm64-eink-resource-matrix", "arm64-android14-apk"],
+        )
+        self.assertNotIn("arm64-lua-fuzz", data["required_gcp_stages"])
+        self.assertNotIn("arm64-lowram-soak", data["required_gcp_stages"])
+        self.assertNotIn("c-shim-asan", data["required_gcp_stages"])
+
+    def test_verify_receipts_json_exposes_pending_gates_and_pending_gcp_stages(self) -> None:
+        receipts = Path(self.tmp.name) / "cli_receipts"
+        # Initially missing all 5 gates and all 5 GCP stages.
+        proc0 = self._run_compute(
+            "--auto-base", "--verify-receipts", "--receipts-dir", str(receipts), "--json", check=False
+        )
+        self.assertEqual(proc0.returncode, 1)
+        d0 = json.loads(proc0.stdout)
+        self.assertEqual(d0["pending_gates"], list(ga.GATE_ORDER))
+        self.assertEqual(d0["pending_gcp_stages"], list(ga.GCP_STAGE_ORDER))
+        self.assertEqual(d0["verification"]["missing_gcp_stages"], list(ga.GCP_STAGE_ORDER))
+
+        # Record partial GCP stages (2 of 5) + fast_ci + dist_package_integrity + lua_ffi_fuzz_soak.
+        ga.record_gate_receipt(self.repo, "fast_ci", runner="scripts/verify-fast-ci.sh", receipts_dir=receipts)
+        ga.record_gate_receipt(
+            self.repo, "dist_package_integrity", runner="scripts/verify-dist-package.py", receipts_dir=receipts
+        )
+        ga.record_gate_receipt(
+            self.repo, "lua_ffi_fuzz_soak", runner="scripts/fuzz/run-fuzz-and-soak.sh", receipts_dir=receipts
+        )
+        ga.record_gate_receipt(
+            self.repo,
+            "gcp_arm64_heavy",
+            runner="run-koplugin-heavy-verify",
+            receipts_dir=receipts,
+            cleanup_verified=True,
+            stages=["c-shim-asan", "arm64-lua-fuzz"],
+        )
+        proc1 = self._run_compute(
+            "--auto-base", "--verify-receipts", "--receipts-dir", str(receipts), "--json", check=False
+        )
+        self.assertEqual(proc1.returncode, 1)
+        d1 = json.loads(proc1.stdout)
+        self.assertEqual(d1["pending_gates"], ["eink_3platform_real_visual", "gcp_arm64_heavy"])
+        self.assertEqual(
+            d1["pending_gcp_stages"],
+            ["arm64-lowram-soak", "arm64-eink-resource-matrix", "arm64-android14-apk"],
+        )
+        self.assertEqual(d1["verification"]["missing_gcp_stages"], d1["pending_gcp_stages"])
+
+        # Complete remaining 3 GCP stages + promoted visual audit -> pending_gates == [] and pending_gcp_stages == []!
+        ga.record_gate_receipt(
+            self.repo,
+            "gcp_arm64_heavy",
+            runner="run-koplugin-heavy-verify",
+            receipts_dir=receipts,
+            cleanup_verified=True,
+            stages=["arm64-lowram-soak", "arm64-eink-resource-matrix", "arm64-android14-apk"],
+        )
+        art_dir = Path(self.tmp.name) / "cli_art"
+        art_dir.mkdir(exist_ok=True)
+        mpath, shots = _make_visual_manifest(art_dir)
+        ga.record_gate_receipt(
+            self.repo,
+            "eink_3platform_real_visual",
+            status="PARTIAL",
+            runner="verify-koplugin-real-e2e",
+            receipts_dir=receipts,
+            visual_manifest_path=mpath,
+        )
+        rpath = art_dir / "audit.md"
+        rpath.write_text(_build_valid_audit_report(shots), encoding="utf-8")
+        ga.promote_visual_audit_receipt(self.repo, rpath, receipts_dir=receipts)
+
+        proc2 = self._run_compute(
+            "--auto-base", "--verify-receipts", "--receipts-dir", str(receipts), "--json", check=False
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+        d2 = json.loads(proc2.stdout)
+        self.assertEqual(d2["pending_gates"], [])
+        self.assertEqual(d2["pending_gcp_stages"], [])
+        self.assertEqual(d2["verification"]["missing_gcp_stages"], [])
 
     def test_include_release_gates_forces_all_gates_and_stages(self) -> None:
         _write(self.repo / "docs" / "NOTES.md", "# Docs only\n")
@@ -583,17 +682,21 @@ class TestVisualAuditAndGcpHeavy(unittest.TestCase):
         self.assertFalse(ver1["ok"])
         self.assertEqual(
             ver1["gates"]["gcp_arm64_heavy"]["missing_stages"],
-            ["arm64-lowram-soak", "arm64-android14-apk"],
+            ["arm64-lowram-soak", "arm64-eink-resource-matrix", "arm64-android14-apk"],
+        )
+        self.assertEqual(
+            ver1["missing_gcp_stages"],
+            ["arm64-lowram-soak", "arm64-eink-resource-matrix", "arm64-android14-apk"],
         )
 
-        # Round 2: remaining 2 stages on same commit -> auto-merged to PASS!
+        # Round 2: remaining 3 stages on same commit -> auto-merged to PASS!
         doc2 = ga.record_gate_receipt(
             self.repo,
             "gcp_arm64_heavy",
             runner="scripts/run-koplugin-heavy-verify.sh",
             receipts_dir=self.receipts,
             cleanup_verified=True,
-            stages=["arm64-lowram-soak", "arm64-android14-apk"],
+            stages=["arm64-lowram-soak", "arm64-eink-resource-matrix", "arm64-android14-apk"],
         )
         self.assertEqual(doc2["gates"]["gcp_arm64_heavy"]["status"], "PASS")
         self.assertEqual(
@@ -604,8 +707,9 @@ class TestVisualAuditAndGcpHeavy(unittest.TestCase):
             self.repo, ["gcp_arm64_heavy"], list(ga.GCP_STAGE_ORDER), receipts_dir=self.receipts
         )
         self.assertTrue(ver2["ok"])
+        self.assertEqual(ver2["missing_gcp_stages"], [])
 
-        # Child commit edits only kobo-shim -> c-shim-asan invalidates, other 3 inherit!
+        # Child commit edits only kobo-shim -> c-shim-asan invalidates, other 4 inherit!
         _write(self.repo / "scripts" / "kobo-shim" / "fb_shim.c", "int kobo_shim_stub(void) { return 2; }\n")
         c2 = _commit_all(self.repo, "edit kobo-shim")
         ver_c2_before = ga.verify_receipts(
@@ -613,8 +717,9 @@ class TestVisualAuditAndGcpHeavy(unittest.TestCase):
         )
         self.assertFalse(ver_c2_before["ok"])
         self.assertEqual(ver_c2_before["gates"]["gcp_arm64_heavy"]["missing_stages"], ["c-shim-asan"])
+        self.assertEqual(ver_c2_before["missing_gcp_stages"], ["c-shim-asan"])
 
-        # Record ONLY c-shim-asan on c2 -> mixed (head + ancestor) passes all 4 stages!
+        # Record ONLY c-shim-asan on c2 -> mixed (head + ancestor) passes all 5 stages!
         ga.record_gate_receipt(
             self.repo,
             "gcp_arm64_heavy",
@@ -628,6 +733,7 @@ class TestVisualAuditAndGcpHeavy(unittest.TestCase):
         )
         self.assertTrue(ver_c2_after["ok"])
         self.assertEqual(ver_c2_after["gates"]["gcp_arm64_heavy"]["source"], "mixed")
+        self.assertEqual(ver_c2_after["missing_gcp_stages"], [])
 
 
 class TestDistPackageAndPrivacyScan(unittest.TestCase):
@@ -1111,6 +1217,332 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
                 manifest["screenshots"][0]["expected_texts"],
                 ["Sample Title", "Line 1 summary", "Line 2 summary"],
             )
+
+    def test_visual_verifier_9_hd_sheets_dual_manifest_and_end_to_end_signoff(self) -> None:
+        verifier = REPO_ROOT / "scripts/e2e/verify-visual-groundtruth.py"
+        import struct
+        import zlib
+
+        def make_png_rgb(w: int, h: int, *, rgbk: bool = False) -> bytes:
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)
+                if rgbk:
+                    hw = w // 2
+                    if y < h // 2:
+                        raw.extend(b"\xff\x00\x00" * hw + b"\x00\xff\x00" * (w - hw))
+                    else:
+                        raw.extend(b"\x00\x00\xff" * hw + b"\x00\x00\x00" * (w - hw))
+                else:
+                    if 20 <= y < 120:
+                        raw.extend(b"\xff\xff\xff" * 20 + b"\x10\x10\x10" * 100 + b"\xff\xff\xff" * (w - 120))
+                    else:
+                        raw.extend(b"\xff\xff\xff" * w)
+
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), level=1))
+                + chunk(b"IEND", b"")
+            )
+
+        png_bw = make_png_rgb(360, 480)
+        png_land = make_png_rgb(480, 360)
+        png_rgbk = make_png_rgb(360, 360, rgbk=True)
+
+        with tempfile.TemporaryDirectory(prefix="ko-test-9sheets-") as td:
+            root = Path(td)
+            e2e_out = root / "e2e_out"
+            e2e_out.mkdir()
+
+            def add_group(
+                dirname: str,
+                platform: str,
+                profile: str,
+                shots: list[tuple[str, str, bytes, list[str], bool]],
+                *,
+                stack_id: str | None = None,
+                cgroup: dict[str, object] | None = None,
+            ) -> None:
+                d = e2e_out / dirname
+                d.mkdir(parents=True, exist_ok=True)
+                gt_shots = []
+                for fname, step, blob, texts, color_cal in shots:
+                    (d / fname).write_bytes(blob)
+                    gt_shots.append({
+                        "filename": fname,
+                        "step": step,
+                        "platform": platform,
+                        "profile": profile,
+                        "stack_id": stack_id,
+                        "expected_texts": texts,
+                        "expect_color_calibration": color_cal,
+                    })
+                gt: dict[str, object] = {
+                    "schema_version": 2,
+                    "mode": "full",
+                    "platform": platform,
+                    "profile": profile,
+                    "stack_id": stack_id,
+                    "crash_count": 0,
+                    "screenshots": gt_shots,
+                }
+                if cgroup:
+                    gt["ram_tier"] = cgroup.get("ram_tier")
+                    gt["expected_ram_tier"] = cgroup.get("expected_ram_tier")
+                    gt["swipe_path"] = cgroup.get("swipe_path")
+                    gt["expected_swipe_path"] = cgroup.get("expected_swipe_path")
+                    (d / "cgroup_metrics.json").write_text(json.dumps(cgroup, indent=2), encoding="utf-8")
+                (d / "journey_groundtruth.json").write_text(json.dumps(gt, indent=2), encoding="utf-8")
+
+            # 5 Desktop profiles (with special geometry + EPUB + settings on color-eink-7 / kobo-aura-one-78)
+            add_group("desktop_kindle-entry-6", "desktop", "kindle-entry-6", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf A"], False),
+                ("03_reader_page.png", "reader_page", png_bw, [], False),
+            ])
+            add_group("desktop_kobo-aura-one-78", "desktop", "kobo-aura-one-78", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf B"], False),
+                ("07_bookshelf_settings.png", "bookshelf_settings", png_bw, ["搜索漫画"], False),
+                ("08_epub_reader.png", "epub_reader", png_bw, ["第一章 起点"], False),
+                ("09_special_geom_p1_upscale.png", "special_geom_p1_upscale", png_bw, [], False),
+                ("10_special_geom_p2_spread.png", "special_geom_p2_spread", png_land, [], False),
+                ("11_special_geom_p3_tall_strip.png", "special_geom_p3_tall_strip", png_bw, [], False),
+            ])
+            add_group("desktop_kindle-scribe-10-portrait", "desktop", "kindle-scribe-10-portrait", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf C"], False),
+            ])
+            add_group("desktop_kindle-scribe-10-landscape", "desktop", "kindle-scribe-10-landscape", [
+                ("01_bookshelf.png", "bookshelf", png_land, ["Shelf D"], False),
+            ])
+            add_group("desktop_color-eink-7", "desktop", "color-eink-7", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf E"], False),
+                ("12_special_geom_p4_color_cal.png", "special_geom_p4_color_cal", png_rgbk, [], True),
+            ])
+
+            # 3 Closed Kobo stacks
+            for sname, tier, cap_mb in (
+                ("stack1_kobo_mxcfb", "low", 320),
+                ("stack2_kobo_mtk_color", "high", 1024),
+                ("stack3_kobo_sunxi_disp", "low", 320),
+            ):
+                add_group(
+                    sname, "kobo", sname,
+                    [
+                        ("01_bookshelf.png", "bookshelf", png_bw, [sname], False),
+                        ("03_reader_page.png", "reader_page", png_bw, [], False),
+                    ],
+                    stack_id=sname,
+                    cgroup={
+                        "oom_kill": 0,
+                        "memory_peak_bytes": 64 * 1024 * 1024,
+                        "memory_max_bytes": cap_mb * 1024 * 1024,
+                        "driver_update_count": 4,
+                        "base_us_violations": 0,
+                        "ram_tier": tier,
+                        "expected_ram_tier": tier,
+                    },
+                )
+
+            # 2 Closed Kindle stacks (stack5 expects mtk_p2sw)
+            add_group(
+                "stack4_kindle_softfp_160m", "kindle", "stack4_kindle_softfp_160m",
+                [
+                    ("01_bookshelf.png", "bookshelf", png_bw, ["stack4"], False),
+                    ("03_reader_page.png", "reader_page", png_bw, [], False),
+                ],
+                stack_id="stack4_kindle_softfp_160m",
+                cgroup={
+                    "oom_kill": 0,
+                    "memory_peak_bytes": 90 * 1024 * 1024,
+                    "memory_max_bytes": 160 * 1024 * 1024,
+                    "driver_update_count": 3,
+                    "base_us_violations": 0,
+                    "ram_tier": "ultra_low",
+                    "expected_ram_tier": "ultra_low",
+                },
+            )
+            add_group(
+                "stack5_kindle_armhf_mtk", "kindle", "stack5_kindle_armhf_mtk",
+                [
+                    ("01_bookshelf.png", "bookshelf", png_bw, ["stack5"], False),
+                    ("03_reader_page.png", "reader_page", png_bw, [], False),
+                ],
+                stack_id="stack5_kindle_armhf_mtk",
+                cgroup={
+                    "oom_kill": 0,
+                    "memory_peak_bytes": 120 * 1024 * 1024,
+                    "memory_max_bytes": 320 * 1024 * 1024,
+                    "driver_update_count": 5,
+                    "base_us_violations": 0,
+                    "ram_tier": "low",
+                    "expected_ram_tier": "low",
+                    "swipe_path": "mtk_p2sw",
+                    "expected_swipe_path": "mtk_p2sw",
+                },
+            )
+
+            # Android API 28 + API 30
+            for slot in ("android_slot-api28", "android_slot-api30"):
+                add_group(slot, "android", slot, [
+                    ("01_android_bookshelf.png", "android_bookshelf", png_bw, [slot], False),
+                    ("04_android_settings.png", "android_settings", png_bw, ["搜索漫画"], False),
+                ])
+
+            manifest_out = e2e_out / "visual_manifest.json"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(verifier),
+                    "--input-dir",
+                    str(e2e_out),
+                    "--manifest-out",
+                    str(manifest_out),
+                    "--strict",
+                    "--require-all-9-sheets",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["sheet_count"], 9)
+            self.assertEqual(len(manifest["screenshots"]), 9)
+            self.assertGreaterEqual(len(manifest["raw_screenshots"]), 24)
+            for idx, sh_entry in enumerate(manifest["screenshots"], start=1):
+                self.assertTrue(sh_entry["path"].startswith(f"sheets/0{idx}_"))
+                self.assertTrue((e2e_out / sh_entry["path"]).is_file())
+                self.assertGreaterEqual(sh_entry["tile_width"], 600)
+                self.assertGreaterEqual(sh_entry["width"], 600)
+                self.assertLessEqual(sh_entry["tile_count"], 9)
+                self.assertTrue(sh_entry["tiles"])
+
+            # End-to-end 9/9 sign-off promotion through gate_attestation!
+            repo = root / "mini_repo"
+            receipts = root / "receipts"
+            repo.mkdir()
+            _populate_mini_plugin_repo(repo, version="0.1.0", include_kobo_shim=True)
+            _commit_all(repo, "baseline 9-sheet test")
+
+            _msha, bound_shots = ga.parse_visual_manifest(manifest_out)
+            self.assertEqual(len(bound_shots), 9)
+            ga.record_gate_receipt(
+                repo,
+                "eink_3platform_real_visual",
+                status="PARTIAL",
+                runner="verify-koplugin-real-e2e",
+                receipts_dir=receipts,
+                visual_manifest_path=manifest_out,
+            )
+            audit_md = root / "audit_9sheets.md"
+            audit_md.write_text(_build_valid_audit_report(bound_shots), encoding="utf-8")
+            promoted = ga.promote_visual_audit_receipt(repo, audit_md, receipts_dir=receipts)
+            self.assertEqual(promoted["gates"]["eink_3platform_real_visual"]["status"], "PASS")
+            ver = ga.verify_receipts(repo, ["eink_3platform_real_visual"], [], receipts_dir=receipts)
+            self.assertTrue(ver["ok"])
+
+            # Removing android dir causes --require-all-9-sheets to fail closed!
+            shutil.rmtree(e2e_out / "android_slot-api28")
+            shutil.rmtree(e2e_out / "android_slot-api30")
+            shutil.rmtree(e2e_out / "sheets")
+            res_missing_sheet = subprocess.run(
+                [
+                    sys.executable,
+                    str(verifier),
+                    "--input-dir",
+                    str(e2e_out),
+                    "--manifest-out",
+                    str(manifest_out),
+                    "--strict",
+                    "--require-all-9-sheets",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_missing_sheet.returncode, 0)
+            self.assertIn("09_android_kvm_api28_api30.png", res_missing_sheet.stderr)
+
+    def test_visual_verifier_cgroup_metrics_fail_closed_guards(self) -> None:
+        verifier = REPO_ROOT / "scripts/e2e/verify-visual-groundtruth.py"
+        import struct
+        import zlib
+
+        def make_png_rgb(w: int, h: int) -> bytes:
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)
+                if 20 <= y < 120:
+                    raw.extend(b"\xff\xff\xff" * 20 + b"\x00\x00\x00" * 100 + b"\xff\xff\xff" * (w - 120))
+                else:
+                    raw.extend(b"\xff\xff\xff" * w)
+
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), level=1))
+                + chunk(b"IEND", b"")
+            )
+
+        base_cg = {
+            "oom_kill": 0,
+            "memory_peak_bytes": 100 * 1024 * 1024,
+            "memory_max_bytes": 160 * 1024 * 1024,
+            "driver_update_count": 3,
+            "base_us_violations": 0,
+            "ram_tier": "ultra_low",
+            "expected_ram_tier": "ultra_low",
+            "swipe_path": "mtk_p2sw",
+            "expected_swipe_path": "mtk_p2sw",
+        }
+        bad_cases = [
+            ("oom_kill", {"oom_kill": 1}, "oom_kill"),
+            ("peak_exceeds_max", {"memory_peak_bytes": 170 * 1024 * 1024}, "memory_peak_bytes"),
+            ("zero_updates", {"driver_update_count": 0}, "driver_update_count"),
+            ("base_us_violation", {"base_us_violations": 2}, "base_us_violations"),
+            ("ram_tier_mismatch", {"ram_tier": "high", "expected_ram_tier": "ultra_low"}, "ram_tier mismatch"),
+            ("swipe_mismatch", {"swipe_path": "standard", "expected_swipe_path": "mtk_p2sw"}, "swipe_path mismatch"),
+        ]
+
+        png_blob = make_png_rgb(360, 360)
+        for label, overrides, expect_err in bad_cases:
+            with tempfile.TemporaryDirectory(prefix=f"ko-cg-{label}-") as td:
+                root = Path(td)
+                sub = root / "stack4_kindle_softfp_160m"
+                sub.mkdir()
+                (sub / "01_bookshelf.png").write_bytes(png_blob)
+                cg = dict(base_cg)
+                cg.update(overrides)
+                gt = {
+                    "schema_version": 2,
+                    "mode": "full",
+                    "platform": "kindle",
+                    "profile": "stack4_kindle_softfp_160m",
+                    "stack_id": "stack4_kindle_softfp_160m",
+                    "crash_count": 0,
+                    "ram_tier": cg["ram_tier"],
+                    "expected_ram_tier": cg["expected_ram_tier"],
+                    "swipe_path": cg["swipe_path"],
+                    "expected_swipe_path": cg["expected_swipe_path"],
+                    "screenshots": [{"filename": "01_bookshelf.png", "step": "bookshelf"}],
+                }
+                (sub / "journey_groundtruth.json").write_text(json.dumps(gt), encoding="utf-8")
+                (sub / "cgroup_metrics.json").write_text(json.dumps(cg), encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, str(verifier), "--input-dir", str(root), "--strict"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected fail-closed for {label}")
+                self.assertIn(expect_err, res.stdout + res.stderr, f"missing error token for {label}")
 
 
 class TestVerifyInvariantsAndReleaseNotesLock(unittest.TestCase):

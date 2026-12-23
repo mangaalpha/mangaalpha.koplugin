@@ -1,0 +1,67 @@
+return {
+    auth = {
+        api_key = "fk115_testfixture0100000000000000", -- privacy-scan: allow-test-fixture
+        insecure_tls = false,
+        server_url = "http://127.0.0.1:25600",
+    },
+    dedup_bgm = true,
+    devices = {
+        ["dev-fixture-01"] = {
+            device_prefs = {
+                auto_full_refresh_pages = 5,
+                exit_to_native = true,
+                grid_density = "standard",
+                home_mode = "continue",
+                keep_wifi_alive = true,
+                lockscreen_manga_cover = true,
+                merge_bangumi = true,
+                refresh_policy = "every_1",
+                selected_library_id = "lib-fixture-01",
+                shelf_full_refresh_every = 5,
+                sort_key = "recent",
+                swipe_mode = "off",
+                text_scale = 1,
+            },
+            hardware_profile = {
+                dpi = 300,
+                is_color = false,
+                model = "FixtureEink6",
+                ram_mb = 512,
+            },
+            server_offload = {},
+        },
+    },
+    global = {
+        always_show_chapter_transition = true,
+        auto_crop = true,
+        cover_first = true,
+        dual_page_mode = "landscape_auto",
+        grayscale_mode = false,
+        invert_colors = false,
+        invert_hw_keys = false,
+        level_black = 12,
+        level_center = 46,
+        level_enabled = true,
+        level_white = 88,
+        reading_mode = "default_rtl",
+        rotation_mode = "follow",
+        scale_type = "fit_screen",
+        show_page_number = false,
+        split_wide_pages = false,
+        tap_zone_invert = "none",
+        tap_zone_scheme = "default_lr",
+    },
+    last_browse_state = {
+        active_tab = "library",
+        home_mode = "continue",
+        selected_library_id = "lib-fixture-01",
+        sort_key = "recent",
+    },
+    series = {
+        ["01HZY00000010"] = {
+            auto_crop = false,
+            reading_mode = "ltr",
+            split_wide_pages = true,
+        },
+    },
+}

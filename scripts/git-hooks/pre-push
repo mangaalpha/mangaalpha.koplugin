@@ -170,8 +170,8 @@ print(m.group(1).strip() if m else "")
       echo "[pre-push BLOCKED] [Lock 4] GitHub CLI 'gh' is required to verify CI Attempt-1 status." >&2
       exit 1
     fi
-    echo "[pre-push] [Lock 4] Verifying GitHub Actions ci.yml Attempt-1 green for ${TAG_COMMIT_SHA}..."
-    CI_JSON="$(gh api "repos/mangaalpha/mangaalpha.koplugin/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT_SHA}")"
+    echo "[pre-push] [Lock 4] Verifying GitHub Actions ci.yml Attempt-1 green on main for ${TAG_COMMIT_SHA}..."
+    CI_JSON="$(gh api "repos/mangaalpha/mangaalpha.koplugin/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT_SHA}&branch=main")"
     CI_JSON="${CI_JSON}" python3 - "${TAG_COMMIT_SHA}" <<'PY'
 import json
 import os
@@ -189,36 +189,65 @@ if not isinstance(runs, list):
     print("[pre-push BLOCKED] [Lock 4] Missing workflow_runs array in GitHub Actions API response.", file=sys.stderr)
     raise SystemExit(1)
 
-attempt1_ok = [
+sha_runs = [
     r for r in runs
     if isinstance(r, dict)
     and str(r.get("head_sha", "")).lower() == expected_sha
-    and r.get("status") == "completed"
-    and r.get("conclusion") == "success"
-    and r.get("run_attempt") == 1
 ]
-if attempt1_ok:
-    run_id = attempt1_ok[0].get("id")
-    print(f"[pre-push] [Lock 4] CI Attempt-1 green verified (run_id={run_id}).")
+
+# Real GitHub Actions API responses always include "head_branch" (and we query &branch=main);
+# only treat omitted head_branch keys as main-filtered when every matching run omits the key
+# (preserves compatibility with minimal legacy mock payloads).
+has_branch_field = any("head_branch" in r for r in sha_runs)
+if has_branch_field:
+    main_runs = [r for r in sha_runs if str(r.get("head_branch", "")) == "main"]
+else:
+    main_runs = sha_runs
+
+if not main_runs:
+    if sha_runs:
+        branches = sorted({str(r.get("head_branch")) for r in sha_runs})
+        print(
+            f"[pre-push BLOCKED] [Lock 4] No main-branch ci.yml run found for commit {expected_sha} "
+            f"(only found head_branch={branches}); non-main runs cannot satisfy Lock 4.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"[pre-push BLOCKED] [Lock 4] No completed+success Attempt-1 main ci.yml run found for commit {expected_sha}.",
+            file=sys.stderr,
+        )
+    raise SystemExit(1)
+
+
+def _is_attempt1_green(run: dict) -> bool:
+    return (
+        run.get("status") == "completed"
+        and run.get("conclusion") == "success"
+        and type(run.get("run_attempt")) is int
+        and run.get("run_attempt") == 1
+    )
+
+
+bad_runs = [r for r in main_runs if not _is_attempt1_green(r)]
+if not bad_runs:
+    run_ids = [r.get("id") for r in main_runs]
+    print(f"[pre-push] [Lock 4] CI Attempt-1 green verified on main (runs={run_ids}).")
     raise SystemExit(0)
 
-rerun_ok = [
-    r for r in runs
-    if isinstance(r, dict)
-    and str(r.get("head_sha", "")).lower() == expected_sha
-    and r.get("status") == "completed"
-    and r.get("conclusion") == "success"
-    and isinstance(r.get("run_attempt"), int)
-    and r.get("run_attempt") > 1
-]
-if rerun_ok:
+rerun_bad = [r for r in bad_runs if type(r.get("run_attempt")) is int and r.get("run_attempt") > 1]
+if rerun_bad:
     print(
-        f"[pre-push BLOCKED] [Lock 4] Only rerun (run_attempt={rerun_ok[0].get('run_attempt')}) passed for {expected_sha}; Attempt-1 green is mandatory.",
+        f"[pre-push BLOCKED] [Lock 4] Found rerun on main (id={rerun_bad[0].get('id')}, "
+        f"run_attempt={rerun_bad[0].get('run_attempt')}) for {expected_sha}; Attempt-1 green on all main runs is mandatory.",
         file=sys.stderr,
     )
 else:
+    first = bad_runs[0]
     print(
-        f"[pre-push BLOCKED] [Lock 4] No completed+success Attempt-1 ci.yml run found for commit {expected_sha}.",
+        f"[pre-push BLOCKED] [Lock 4] Not all main ci.yml runs are completed+success Attempt-1 for {expected_sha} "
+        f"(id={first.get('id')}, status={first.get('status')}, conclusion={first.get('conclusion')}, "
+        f"run_attempt={first.get('run_attempt')}).",
         file=sys.stderr,
     )
 raise SystemExit(1)

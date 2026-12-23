@@ -2,6 +2,7 @@
 # Zero-mock LuaJIT FFI/IPC/FSM Fuzz & 512MB Low-RAM Chaos Soak runner.
 # Starts synthetic_ma_server.py --chaos on an ephemeral loopback port, runs
 # scripts/fuzz/run_lua_fuzz_suite.lua inside real KOReader runtime (cwd == $KOREADER_ROOT),
+# optionally runs 32-bit ARMv7 (armhf + softfp) FFI/magic fuzzing (--with-32bit-ffi-fuzz),
 # cleans up all background processes & temp dirs on exit, and optionally issues a
 # Schema v2 HMAC lua_ffi_fuzz_soak=PASS receipt via scripts/lib/gate_attestation.py.
 
@@ -17,12 +18,15 @@ SERVER_PY="$REPO_ROOT/scripts/e2e/synthetic_ma_server.py"
 readonly FUZZ_TARGETS_DEFAULT="fuzz_ffi_ipc,fuzz_image_magic,fuzz_redaction_auth,fuzz_render_slot_fsm,fuzz_outbox_storage"
 readonly SOAK_TARGET_DEFAULT="soak_lowram_chaos"
 readonly ALL_TARGETS_DEFAULT="${FUZZ_TARGETS_DEFAULT},${SOAK_TARGET_DEFAULT}"
+readonly FUZZ_32BIT_TARGETS="fuzz_ffi_ipc,fuzz_image_magic"
 
 ONLY_FUZZ=0
 ONLY_SOAK=0
 EXPLICIT_TARGETS=""
 FUZZ_SECONDS=5
 SOAK_SECONDS=10
+WITH_32BIT_FFI_FUZZ=0
+FUZZ_32BIT_SECONDS=15
 HARNESS_SELFTEST=0
 INJECT_FAIL=0
 REPORT_JSON=""
@@ -35,21 +39,31 @@ usage() {
 Usage: run-fuzz-and-soak.sh [options]
 
 Options:
-  --only-fuzz             Run only the 5 fuzz targets (exclude soak_lowram_chaos)
-  --only-soak             Run only soak_lowram_chaos
-  --targets <csv>         Comma-separated subset of targets:
-                            fuzz_ffi_ipc,fuzz_image_magic,fuzz_redaction_auth,
-                            fuzz_render_slot_fsm,fuzz_outbox_storage,soak_lowram_chaos
-  --fuzz-seconds <n>      Total wall-clock seconds for fuzz targets (default: 5)
-  --soak-seconds <n>      Wall-clock seconds for soak_lowram_chaos (default: 10)
-  --harness-selftest      Stage-A harness self-test mode (never loads business modules
-                          and never records gate receipts)
-  --inject-fail           Fault injection mode (must fail and exit non-zero)
-  --report-json <path>    Write structured JSON report to <path>
-  --receipts-dir <dir>    Override gate receipts directory for --record-receipt
-  --record-receipt        Issue Schema v2 HMAC lua_ffi_fuzz_soak=PASS receipt on pass
-                          (ignored/disallowed under --harness-selftest)
-  -h, --help              Show this help message
+  --only-fuzz                 Run only the 5 fuzz targets (exclude soak_lowram_chaos)
+  --only-soak                 Run only soak_lowram_chaos
+  --targets <csv>             Comma-separated subset of targets:
+                                fuzz_ffi_ipc,fuzz_image_magic,fuzz_redaction_auth,
+                                fuzz_render_slot_fsm,fuzz_outbox_storage,soak_lowram_chaos
+  --fuzz-seconds <n>          Total wall-clock seconds for fuzz targets (default: 5)
+  --soak-seconds <n>          Wall-clock seconds for soak_lowram_chaos (default: 10)
+  --with-32bit-ffi-fuzz       After native run, execute 32-bit armhf & softfp FFI/magic
+                              fuzzing (fuzz_ffi_ipc,fuzz_image_magic); fail-closed if no
+                              32-bit runtime is available
+  --32bit-fuzz-seconds <n>    Wall-clock seconds per 32-bit ABI run (default: 15)
+  --harness-selftest          Stage-A harness self-test mode (never loads business modules
+                              and never records gate receipts)
+  --inject-fail               Fault injection mode (must fail and exit non-zero)
+  --report-json <path>        Write structured JSON report to <path>
+  --receipts-dir <dir>        Override gate receipts directory for --record-receipt
+  --record-receipt            Issue Schema v2 HMAC lua_ffi_fuzz_soak=PASS receipt on pass
+                              (ignored/disallowed under --harness-selftest)
+  -h, --help                  Show this help message
+
+Environment overrides (32-bit FFI fuzz):
+  KO_32BIT_ARMHF_RUNNER       Explicit runner executable for 32-bit armhf LuaJIT runtime
+  KO_32BIT_SOFTFP_RUNNER      Explicit runner executable for 32-bit softfp LuaJIT runtime
+  KO_32BIT_ENV_DIR            Override base dir for 32-bit runtime discovery
+                              (default: $HOME/.local/share/kobo-armv7-env)
 EOF
 }
 
@@ -98,6 +112,22 @@ while [[ $# -gt 0 ]]; do
             val="${1#*=}"
             is_pos_int "$val" || { echo "ERROR: --soak-seconds must be a positive integer" >&2; exit 2; }
             SOAK_SECONDS="$val"
+            shift
+            ;;
+        --with-32bit-ffi-fuzz)
+            WITH_32BIT_FFI_FUZZ=1
+            shift
+            ;;
+        --32bit-fuzz-seconds)
+            [[ $# -ge 2 ]] || { echo "ERROR: --32bit-fuzz-seconds requires a value" >&2; exit 2; }
+            is_pos_int "$2" || { echo "ERROR: --32bit-fuzz-seconds must be a positive integer" >&2; exit 2; }
+            FUZZ_32BIT_SECONDS="$2"
+            shift 2
+            ;;
+        --32bit-fuzz-seconds=*)
+            val="${1#*=}"
+            is_pos_int "$val" || { echo "ERROR: --32bit-fuzz-seconds must be a positive integer" >&2; exit 2; }
+            FUZZ_32BIT_SECONDS="$val"
             shift
             ;;
         --harness-selftest)
@@ -345,14 +375,307 @@ run_in_koreader_runtime() {
     )
 }
 
+# ---- 32-bit ARMv7 (armhf / softfp) FFI & Image Magic Fuzz Discovery & Runner ----
+
+discover_32bit_runtime() {
+    local abi="$1" # armhf or softfp
+    local env_var="KO_32BIT_${abi^^}_RUNNER"
+    local explicit="${!env_var:-}"
+    if [[ -n "$explicit" ]]; then
+        if [[ -x "$explicit" ]] || command -v "$explicit" >/dev/null 2>&1; then
+            printf 'exec:%s\n' "$explicit"
+            return 0
+        fi
+        echo "ERROR: $env_var is set to '$explicit' but is not executable" >&2
+        return 2
+    fi
+
+    if command -v koreader-closed-eink-stack >/dev/null 2>&1; then
+        printf 'stack-cli:%s\n' "$(command -v koreader-closed-eink-stack)"
+        return 0
+    fi
+
+    local base_env="${KO_32BIT_ENV_DIR:-$HOME/.local/share/kobo-armv7-env}"
+    local -a candidates=()
+    if [[ "$abi" == "armhf" ]]; then
+        candidates=(
+            "$base_env/kobo-armhf/koreader"
+            "$base_env/armhf/koreader"
+            "$base_env/koreader"
+            "$HOME/.local/share/koreader-closed-eink-stack/kobo-armhf/koreader"
+        )
+    else
+        candidates=(
+            "$base_env/kindle-softfp/koreader"
+            "$base_env/softfp/koreader"
+            "$HOME/.local/share/kindle-softfp-env/koreader"
+            "$HOME/.local/share/koreader-closed-eink-stack/kindle-softfp/koreader"
+        )
+    fi
+
+    local cand
+    for cand in "${candidates[@]}"; do
+        if [[ -x "$cand/luajit" ]]; then
+            printf 'ko-dir:%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+run_single_32bit_abi() {
+    local abi="$1"
+    local spec="$2"
+    local sub_report="$3"
+    local sub_data="$WORK_DIR/fuzz_data_${abi}_32bit"
+    mkdir -p "$sub_data"
+
+    local mode="${spec%%:*}"
+    local target="${spec#*:}"
+
+    echo "[run-fuzz-and-soak] Running 32-bit ${abi} FFI/magic fuzz (${FUZZ_32BIT_SECONDS}s): targets=${FUZZ_32BIT_TARGETS}"
+
+    case "$mode" in
+        exec)
+            (
+                export MA_FUZZ_TARGETS="$FUZZ_32BIT_TARGETS"
+                export MA_FUZZ_SECONDS="$FUZZ_32BIT_SECONDS"
+                export MA_SOAK_SECONDS="1"
+                export MA_FUZZ_REPORT_JSON="$sub_report"
+                export MA_FUZZ_DATA_ROOT="$sub_data"
+                export MA_FUZZ_32BIT_ABI="$abi"
+                exec "$target" "$SUITE_LUA"
+            )
+            ;;
+        stack-cli)
+            local stack_name="stack1_kobo_mxcfb"
+            if [[ "$abi" == "softfp" ]]; then
+                stack_name="stack4_kindle_softfp_160m"
+            fi
+            (
+                export MA_FUZZ_TARGETS="$FUZZ_32BIT_TARGETS"
+                export MA_FUZZ_SECONDS="$FUZZ_32BIT_SECONDS"
+                export MA_SOAK_SECONDS="1"
+                export MA_FUZZ_REPORT_JSON="$sub_report"
+                export MA_FUZZ_DATA_ROOT="$sub_data"
+                export MA_FUZZ_32BIT_ABI="$abi"
+                exec "$target" --stack "$stack_name" --run-lua "$SUITE_LUA"
+            )
+            ;;
+        ko-dir)
+            local ko_dir="$target"
+            local parent_dir
+            parent_dir="$(cd "$ko_dir/.." && pwd -P)"
+            local sysroot=""
+            local s_cand
+            for s_cand in "$parent_dir/sysroot" "$HOME/.local/share/kobo-armv7-env/sysroot" "/usr/arm-linux-gnueabihf"; do
+                if [[ -d "$s_cand" ]]; then
+                    sysroot="$s_cand"
+                    break
+                fi
+            done
+            local shim_so=""
+            local sh_cand
+            for sh_cand in "$parent_dir/libkobo_mxcfb_shim.so" "$HOME/.local/share/kobo-armv7-env/libkobo_mxcfb_shim.so"; do
+                if [[ -f "$sh_cand" ]]; then
+                    shim_so="$sh_cand"
+                    break
+                fi
+            done
+            local -a cmd=()
+            local host_arch
+            host_arch="$(uname -m)"
+            if [[ "$host_arch" != armv7* && "$host_arch" != armv6* ]]; then
+                if ! command -v qemu-arm >/dev/null 2>&1; then
+                    echo "ERROR: qemu-arm is required to execute 32-bit ARM runtime $ko_dir on $host_arch" >&2
+                    return 1
+                fi
+                cmd=(qemu-arm)
+                if [[ -n "$sysroot" ]]; then
+                    cmd+=(-L "$sysroot")
+                fi
+            fi
+            (
+                cd "$ko_dir"
+                export KOREADER_ROOT="$ko_dir"
+                export MA_FUZZ_TARGETS="$FUZZ_32BIT_TARGETS"
+                export MA_FUZZ_SECONDS="$FUZZ_32BIT_SECONDS"
+                export MA_SOAK_SECONDS="1"
+                export MA_FUZZ_REPORT_JSON="$sub_report"
+                export MA_FUZZ_DATA_ROOT="$sub_data"
+                export MA_FUZZ_32BIT_ABI="$abi"
+                export KO_SHIM_FB_FILE="$sub_data/fb0.raw"
+                export KO_SHIM_LOG_JSON="$sub_data/updates.jsonl"
+                export LD_LIBRARY_PATH="$ko_dir/libs:$ko_dir/common:$ko_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+                if [[ -n "$shim_so" ]]; then
+                    export LD_PRELOAD="$shim_so${LD_PRELOAD:+:$LD_PRELOAD}"
+                fi
+                exec "${cmd[@]}" "$ko_dir/luajit" "$SUITE_LUA"
+            )
+            ;;
+        *)
+            echo "ERROR: unknown 32-bit runner mode: $mode" >&2
+            return 1
+            ;;
+    esac
+}
+
+run_32bit_ffi_fuzz_phase() {
+    local armhf_spec="" softfp_spec=""
+    local rc_armhf=0 rc_softfp=0
+
+    armhf_spec="$(discover_32bit_runtime armhf)" || rc_armhf=$?
+    if [[ "$rc_armhf" -eq 2 ]]; then
+        return 1
+    fi
+    softfp_spec="$(discover_32bit_runtime softfp)" || rc_softfp=$?
+    if [[ "$rc_softfp" -eq 2 ]]; then
+        return 1
+    fi
+
+    if [[ -z "$armhf_spec" && -z "$softfp_spec" ]]; then
+        echo "ERROR: --with-32bit-ffi-fuzz requested, but NO 32-bit armhf or softfp runtime was found (fail-closed)." >&2
+        echo "Hint: install koreader-closed-eink-stack / ~/.local/share/kobo-armv7-env, or set KO_32BIT_ARMHF_RUNNER / KO_32BIT_SOFTFP_RUNNER." >&2
+        return 1
+    fi
+
+    local armhf_report="$WORK_DIR/armhf_32bit_report.json"
+    local softfp_report="$WORK_DIR/softfp_32bit_report.json"
+    local armhf_status="not_installed"
+    local softfp_status="not_installed"
+    local armhf_elapsed="0"
+    local softfp_elapsed="0"
+    local any_fail=0
+
+    if [[ -n "$armhf_spec" ]]; then
+        local t0 t1
+        t0="$(python3 -c 'import time; print(time.monotonic())')"
+        if run_single_32bit_abi "armhf" "$armhf_spec" "$armhf_report"; then
+            armhf_status="PASS"
+        else
+            armhf_status="FAIL"
+            any_fail=1
+        fi
+        t1="$(python3 -c 'import time; print(time.monotonic())')"
+        armhf_elapsed="$(python3 -c "print(round($t1 - $t0, 3))")"
+    fi
+
+    if [[ -n "$softfp_spec" && "$any_fail" -eq 0 ]]; then
+        local t0 t1
+        t0="$(python3 -c 'import time; print(time.monotonic())')"
+        if run_single_32bit_abi "softfp" "$softfp_spec" "$softfp_report"; then
+            softfp_status="PASS"
+        else
+            softfp_status="FAIL"
+            any_fail=1
+        fi
+        t1="$(python3 -c 'import time; print(time.monotonic())')"
+        softfp_elapsed="$(python3 -c "print(round($t1 - $t0, 3))")"
+    fi
+
+    python3 - "$REPORT_JSON" "$FUZZ_32BIT_SECONDS" "$FUZZ_32BIT_TARGETS" \
+        "$armhf_status" "$armhf_elapsed" "$armhf_spec" "$armhf_report" \
+        "$softfp_status" "$softfp_elapsed" "$softfp_spec" "$softfp_report" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+(
+    report_path_s,
+    sec_s,
+    targets_csv,
+    armhf_status,
+    armhf_elapsed,
+    armhf_spec,
+    armhf_rep_s,
+    softfp_status,
+    softfp_elapsed,
+    softfp_spec,
+    softfp_rep_s,
+) = sys.argv[1:12]
+
+report_path = Path(report_path_s)
+if report_path.is_file():
+    doc = json.loads(report_path.read_text(encoding="utf-8"))
+else:
+    doc = {"schema_version": 2, "ok": True, "results": {}}
+
+
+def summarize_abi(status: str, elapsed_s: str, spec: str, sub_path_s: str) -> dict:
+    entry = {
+        "status": status,
+        "elapsed_sec": float(elapsed_s),
+        "runner": spec or None,
+        "iterations": 0,
+        "targets": {},
+    }
+    p = Path(sub_path_s)
+    if p.is_file():
+        try:
+            sub = json.loads(p.read_text(encoding="utf-8"))
+            res = sub.get("results") or {}
+            total_iters = 0
+            for tname, tres in res.items():
+                if isinstance(tres, dict):
+                    it = int(tres.get("iterations") or 0)
+                    total_iters += it
+                    entry["targets"][tname] = {
+                        "ok": bool(tres.get("ok")),
+                        "iterations": it,
+                        "elapsed_sec": tres.get("elapsed_sec"),
+                    }
+            entry["iterations"] = total_iters
+            if isinstance(sub.get("elapsed_sec"), (int, float)):
+                entry["elapsed_sec"] = round(float(sub["elapsed_sec"]), 3)
+            if sub.get("ok") is False:
+                entry["status"] = "FAIL"
+                entry["error"] = sub.get("error")
+        except Exception as exc:
+            entry["parse_error"] = str(exc)
+    return entry
+
+
+armhf_info = summarize_abi(armhf_status, armhf_elapsed, armhf_spec, armhf_rep_s)
+softfp_info = summarize_abi(softfp_status, softfp_elapsed, softfp_spec, softfp_rep_s)
+
+doc["armhf_32bit"] = armhf_info
+doc["softfp_32bit"] = softfp_info
+doc["fuzz_32bit"] = {
+    "enabled": True,
+    "seconds": int(sec_s),
+    "targets": [t.strip() for t in targets_csv.split(",") if t.strip()],
+    "armhf_32bit": armhf_info,
+    "softfp_32bit": softfp_info,
+}
+if armhf_info["status"] == "FAIL" or softfp_info["status"] == "FAIL":
+    doc["ok"] = False
+
+tmp = report_path.with_suffix(report_path.suffix + ".tmp")
+tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+os.replace(tmp, report_path)
+PY
+
+    if [[ "$any_fail" -ne 0 ]]; then
+        echo "ERROR: 32-bit FFI/magic fuzzing failed (armhf=$armhf_status softfp=$softfp_status)" >&2
+        return 1
+    fi
+    return 0
+}
+
 run_in_koreader_runtime
+
+if [[ "$WITH_32BIT_FFI_FUZZ" -eq 1 ]]; then
+    run_32bit_ffi_fuzz_phase
+fi
 
 if [[ "$RECORD_RECEIPT" -eq 1 ]]; then
     if [[ "$HARNESS_SELFTEST" -eq 1 || "$INJECT_FAIL" -eq 1 ]]; then
         echo "[run-fuzz-and-soak] Skipping gate receipt issuance under --harness-selftest/--inject-fail." >&2
     else
         echo "[run-fuzz-and-soak] Issuing Schema v2 HMAC receipt for lua_ffi_fuzz_soak..."
-        python3 - "$REPO_ROOT" "$RECEIPTS_DIR" "$TARGETS" "$FUZZ_SECONDS" "$SOAK_SECONDS" "$REPORT_JSON" <<'PY'
+        python3 - "$REPO_ROOT" "$RECEIPTS_DIR" "$TARGETS" "$FUZZ_SECONDS" "$SOAK_SECONDS" "$REPORT_JSON" "$WITH_32BIT_FFI_FUZZ" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -363,6 +686,7 @@ targets = [t.strip() for t in sys.argv[3].split(",") if t.strip()]
 fuzz_seconds = int(sys.argv[4])
 soak_seconds = int(sys.argv[5])
 report_path = Path(sys.argv[6])
+with_32bit = sys.argv[7] == "1"
 
 sys.path.insert(0, str(repo / "scripts"))
 from lib import gate_attestation as ga
@@ -371,6 +695,7 @@ details = {
     "targets": targets,
     "fuzz_seconds": fuzz_seconds,
     "soak_seconds": soak_seconds,
+    "with_32bit_ffi_fuzz": with_32bit,
 }
 if report_path.is_file():
     try:
@@ -381,6 +706,10 @@ if report_path.is_file():
         details["fd_suite_end"] = rep.get("fd_suite_end")
         details["rss_suite_base_kb"] = rep.get("rss_suite_base_kb")
         details["rss_suite_end_kb"] = rep.get("rss_suite_end_kb")
+        if "armhf_32bit" in rep:
+            details["armhf_32bit"] = rep["armhf_32bit"]
+        if "softfp_32bit" in rep:
+            details["softfp_32bit"] = rep["softfp_32bit"]
     except Exception:
         pass
 

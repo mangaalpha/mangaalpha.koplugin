@@ -90,7 +90,7 @@ end
 -- @treturn int dst_h
 -- @treturn boolean needs_lowmem
 -- @treturn number est_bytes
-local function computeBudgetedTarget(deps, src_w, src_h, target_bpp, is_high_ram, max_w, max_h)
+local function computeBudgetedTarget(deps, src_w, src_h, target_bpp, is_high_ram, max_w, max_h, budget_opts)
     local sw = math.floor(tonumber(src_w) or 0)
     local sh = math.floor(tonumber(src_h) or 0)
     if sw <= 0 or sh <= 0 then
@@ -104,14 +104,15 @@ local function computeBudgetedTarget(deps, src_w, src_h, target_bpp, is_high_ram
 
     local budgets = deps.pipeline
     local est_bytes = sw * sh * bpp
-    local output_budget = is_high_ram and budgets.LOWMEM_OUTPUT_BYTES_HIGH_RAM
-        or budgets.LOWMEM_OUTPUT_BYTES_LOW_RAM
+    local output_budget, work_budget = budgets.resolveMemoryBudgets(
+        type(budget_opts) == "table" and budget_opts or is_high_ram
+    )
     local work_bpp = math.max(bpp, 4)
     local est_work_bytes = sw * sh * work_bpp
-    local needs_lowmem = (est_bytes > output_budget) or (est_work_bytes > budgets.LOWMEM_WORK_MAX_BYTES)
+    local needs_lowmem = (est_bytes > output_budget) or (est_work_bytes > work_budget)
 
     local max_pixels_out = math.max(1, math.floor(output_budget / bpp))
-    local max_pixels_work = math.max(1, math.floor(budgets.LOWMEM_WORK_MAX_BYTES / work_bpp))
+    local max_pixels_work = math.max(1, math.floor(work_budget / work_bpp))
     local max_pixels = math.min(max_pixels_out, max_pixels_work)
 
     local scale = 1.0
@@ -165,7 +166,9 @@ end
 -- @treturn int out_w
 -- @treturn int out_h
 -- @treturn number scale
-local function computeDisplayTarget(deps, cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type)
+local function computeDisplayTarget(
+    deps, cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type, budget_opts
+)
     local sw = math.floor(tonumber(cur_bw) or 0)
     local sh = math.floor(tonumber(cur_bh) or 0)
     if sw <= 0 or sh <= 0 then
@@ -221,11 +224,12 @@ local function computeDisplayTarget(deps, cur_bw, cur_bh, target_bpp, is_high_ra
 
     -- Hard AT-03 byte-budget cap across both output bytes and 4bpp working memory.
     local budgets = deps.pipeline
-    local output_budget = is_high_ram and budgets.LOWMEM_OUTPUT_BYTES_HIGH_RAM
-        or budgets.LOWMEM_OUTPUT_BYTES_LOW_RAM
+    local output_budget, work_budget = budgets.resolveMemoryBudgets(
+        type(budget_opts) == "table" and budget_opts or is_high_ram
+    )
     local work_bpp = math.max(bpp, 4)
     local max_pixels_out = math.max(1, math.floor(output_budget / bpp))
-    local max_pixels_work = math.max(1, math.floor(budgets.LOWMEM_WORK_MAX_BYTES / work_bpp))
+    local max_pixels_work = math.max(1, math.floor(work_budget / work_bpp))
     local max_pixels = math.min(max_pixels_out, max_pixels_work)
     local budget_bytes = max_pixels * bpp
 
@@ -1262,11 +1266,13 @@ function ImageTransforms.create(deps)
         inspectBlitbuffer = function(bb)
             return inspectBlitbuffer(deps, bb)
         end,
-        computeBudgetedTarget = function(src_w, src_h, target_bpp, is_high_ram, max_w, max_h)
-            return computeBudgetedTarget(deps, src_w, src_h, target_bpp, is_high_ram, max_w, max_h)
+        computeBudgetedTarget = function(src_w, src_h, target_bpp, is_high_ram, max_w, max_h, budget_opts)
+            return computeBudgetedTarget(deps, src_w, src_h, target_bpp, is_high_ram, max_w, max_h, budget_opts)
         end,
-        computeDisplayTarget = function(cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type)
-            return computeDisplayTarget(deps, cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type)
+        computeDisplayTarget = function(cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type, budget_opts)
+            return computeDisplayTarget(
+                deps, cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type, budget_opts
+            )
         end,
         buildLevelsLut = function(opts)
             return buildLevelsLut(deps, opts)

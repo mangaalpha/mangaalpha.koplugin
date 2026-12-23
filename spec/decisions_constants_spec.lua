@@ -1,4 +1,4 @@
--- Verify Day-0 plugin metadata and all AT-01 ~ AT-12 constants (37 bindings) defined in docs/DECISIONS.md.
+-- Verify Day-0 plugin metadata and all AT-01 ~ AT-12 constants (42 bindings) defined in docs/DECISIONS.md.
 
 package.preload["gettext"] = function()
     return function(s)
@@ -19,6 +19,7 @@ describe("Day-0 plugin metadata and DECISIONS.md AT-* constants", function()
 
     it("matches AT-01 and AT-02 constants in http_worker.lua", function()
         local HttpWorker = require("http_worker")
+        assert.are.equal(1, HttpWorker.MAX_WORKERS_ULTRA_LOW_RAM)
         assert.are.equal(2, HttpWorker.MAX_WORKERS_LOW_RAM)
         assert.are.equal(3, HttpWorker.MAX_WORKERS_HIGH_RAM)
         assert.are.equal(1, HttpWorker.MAX_DOWNLOAD_WORKERS)
@@ -28,15 +29,19 @@ describe("Day-0 plugin metadata and DECISIONS.md AT-* constants", function()
 
     it("matches AT-03 constants in reader/image_pipeline.lua", function()
         local ImagePipeline = require("reader.image_pipeline")
+        assert.are.equal(4194304, ImagePipeline.LOWMEM_OUTPUT_BYTES_ULTRA_LOW_RAM)
         assert.are.equal(8388608, ImagePipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM)
         assert.are.equal(16777216, ImagePipeline.LOWMEM_OUTPUT_BYTES_HIGH_RAM)
+        assert.are.equal(25165824, ImagePipeline.LOWMEM_WORK_MAX_BYTES_ULTRA_LOW_RAM)
         assert.are.equal(67108864, ImagePipeline.LOWMEM_WORK_MAX_BYTES)
     end)
 
     it("matches AT-04 and AT-05 constants in reader/stream_reader.lua", function()
         local StreamReader = require("reader.stream_reader")
+        assert.are.equal(3, StreamReader.RAW_CACHE_MB_ULTRA_LOW_RAM)
         assert.are.equal(8, StreamReader.RAW_CACHE_MB_LOW_RAM)
         assert.are.equal(24, StreamReader.RAW_CACHE_MB_HIGH_RAM)
+        assert.are.equal(384, StreamReader.ULTRA_LOW_RAM_TIER_THRESHOLD_MB)
         assert.are.equal(768, StreamReader.RAM_TIER_THRESHOLD_MB)
         assert.are.equal(1.15, StreamReader.SPREAD_ASPECT_THRESHOLD)
         assert.are.equal(2.1, StreamReader.SPREAD_MAX_ASPECT)

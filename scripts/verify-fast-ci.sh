@@ -96,8 +96,12 @@ echo "[verify-fast-ci] [5/7] Running LuaJIT loadfile check (60-upvalue & syntax 
 echo "[verify-fast-ci] [6/7] Running busted (LuaJIT 2.1)..."
 (cd "${REPO_ROOT}" && busted --lua=luajit -v)
 
-echo "[verify-fast-ci] [7/7] Running Python gate & privacy contract unit tests..."
-(cd "${REPO_ROOT}" && python3 -m unittest scripts/test_gates_and_privacy.py)
+echo "[verify-fast-ci] [7/7] Running Python gate, CI & privacy contract unit tests..."
+UNITTEST_TARGETS=("scripts/test_gates_and_privacy.py")
+if [[ -f "${REPO_ROOT}/scripts/test_ci_and_lock4.py" ]]; then
+  UNITTEST_TARGETS+=("scripts/test_ci_and_lock4.py")
+fi
+(cd "${REPO_ROOT}" && python3 -m unittest "${UNITTEST_TARGETS[@]}")
 
 if [[ "$NO_RECEIPT" -eq 0 ]]; then
   if [[ -z "$(git -C "${REPO_ROOT}" status --porcelain)" ]]; then

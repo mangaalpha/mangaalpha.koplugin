@@ -38,8 +38,10 @@ end
 local StreamReader = {}
 
 -- Locked by docs/DECISIONS.md (AT-04, AT-05): RAM-only prefetch budgets, tiering & spread/tall-strip ratios.
+StreamReader.RAW_CACHE_MB_ULTRA_LOW_RAM = 3
 StreamReader.RAW_CACHE_MB_LOW_RAM = 8
 StreamReader.RAW_CACHE_MB_HIGH_RAM = 24
+StreamReader.ULTRA_LOW_RAM_TIER_THRESHOLD_MB = 384
 StreamReader.RAM_TIER_THRESHOLD_MB = 768
 StreamReader.SPREAD_ASPECT_THRESHOLD = 1.15
 StreamReader.SPREAD_MAX_ASPECT = 2.1
@@ -54,12 +56,20 @@ StreamReader.findSlotForPage = RenderSlots.findSlotForPage
 StreamReader.resolveTapAction = RenderSlots.resolveTapAction
 StreamReader.getTapZoneRects = RenderSlots.getTapZoneRects
 
-function StreamReader.detectRamTier(meminfo_content_or_ram_mb)
-    return RenderSlots.detectRamTier(meminfo_content_or_ram_mb, {
+function StreamReader.detectRamTier(meminfo_content_or_ram_mb, opts)
+    local merged = {
+        ultra_low_ram_tier_threshold_mb = StreamReader.ULTRA_LOW_RAM_TIER_THRESHOLD_MB,
         ram_tier_threshold_mb = StreamReader.RAM_TIER_THRESHOLD_MB,
+        raw_cache_mb_ultra_low_ram = StreamReader.RAW_CACHE_MB_ULTRA_LOW_RAM,
         raw_cache_mb_low_ram = StreamReader.RAW_CACHE_MB_LOW_RAM,
         raw_cache_mb_high_ram = StreamReader.RAW_CACHE_MB_HIGH_RAM,
-    })
+    }
+    if type(opts) == "table" then
+        for k, v in pairs(opts) do
+            merged[k] = v
+        end
+    end
+    return RenderSlots.detectRamTier(meminfo_content_or_ram_mb, merged)
 end
 
 function StreamReader.buildRenderSlots(pages, settings, screen_metrics)
@@ -614,6 +624,9 @@ function MangaReader:goToSlot(slot_idx, opts)
     local dir = (target >= self.current_slot_index) and 1 or -1
     self._last_nav_dir = dir
     self.current_slot_index = target
+    if self.ram_tier and self.ram_tier.is_ultra_low_ram == true then
+        self:_evictNonCurrentDecodedStash()
+    end
     self._slot_reconnect_attempted = {}
     self._error_panel_buttons = nil
     self._error_panel_dimen = nil
@@ -923,6 +936,10 @@ function MangaReader:upgradeZoomToRaw(cb)
             rotate_deg = rotate_deg,
             source_meta = source_meta,
             is_high_ram = self.ram_tier.is_high_ram,
+            is_ultra_low_ram = self.ram_tier.is_ultra_low_ram == true,
+            ram_tier = self.ram_tier.tier,
+            lowmem_output_bytes = self.ram_tier.lowmem_output_bytes,
+            lowmem_work_max_bytes = self.ram_tier.lowmem_work_max_bytes,
             want_color = want_color,
             device = self.device,
         })

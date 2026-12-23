@@ -21,6 +21,7 @@ local HttpWorker = {}
 
 -- Locked by docs/DECISIONS.md (AT-01, AT-02, AT-12): concurrency, download lane cap, pipe drain budget,
 -- streaming chunk, and foreground Wi-Fi keepalive cadence (< KOReader 150s idle Wi-Fi timeout).
+HttpWorker.MAX_WORKERS_ULTRA_LOW_RAM = 1
 HttpWorker.MAX_WORKERS_LOW_RAM = 2
 HttpWorker.MAX_WORKERS_HIGH_RAM = 3
 HttpWorker.MAX_DOWNLOAD_WORKERS = 1
@@ -141,14 +142,55 @@ local Pool = {}
 Pool.__index = Pool
 HttpWorker.Pool = Pool
 
+local function resolvePoolMaxWorkers(opts)
+    local explicit = tonumber(opts.max_workers)
+    if explicit and explicit >= 1 then
+        return math.floor(explicit)
+    end
+    local ram_info = type(opts.ram_info) == "table" and opts.ram_info
+        or (type(opts.ram_tier) == "table" and opts.ram_tier or nil)
+    if ram_info then
+        if ram_info.is_ultra_low_ram == true or ram_info.tier == "ultra_low" then
+            return HttpWorker.MAX_WORKERS_ULTRA_LOW_RAM
+        end
+        if ram_info.is_high_ram == true or ram_info.tier == "high" then
+            return HttpWorker.MAX_WORKERS_HIGH_RAM
+        end
+        local info_workers = tonumber(ram_info.max_workers)
+        if info_workers and info_workers >= 1 then
+            return math.floor(info_workers)
+        end
+        return HttpWorker.MAX_WORKERS_LOW_RAM
+    end
+    if opts.is_ultra_low_ram == true or opts.ram_tier == "ultra_low" then
+        return HttpWorker.MAX_WORKERS_ULTRA_LOW_RAM
+    end
+    if opts.ram_tier == "high" or opts.is_high_ram == true then
+        return HttpWorker.MAX_WORKERS_HIGH_RAM
+    end
+    if opts.ram_tier == "low" or opts.is_high_ram == false then
+        return HttpWorker.MAX_WORKERS_LOW_RAM
+    end
+    if opts.auto_detect_ram ~= false then
+        local rs = Util.tryRequire("reader.render_slots") or Util.tryRequire("reader/render_slots")
+        if type(rs) == "table" and type(rs.detectRamTier) == "function" then
+            local ok_dt, detected = pcall(rs.detectRamTier)
+            if ok_dt and type(detected) == "table" then
+                if detected.is_ultra_low_ram == true or detected.tier == "ultra_low" then
+                    return HttpWorker.MAX_WORKERS_ULTRA_LOW_RAM
+                elseif detected.is_high_ram == true or detected.tier == "high" then
+                    return HttpWorker.MAX_WORKERS_HIGH_RAM
+                end
+                return HttpWorker.MAX_WORKERS_LOW_RAM
+            end
+        end
+    end
+    return HttpWorker.MAX_WORKERS_LOW_RAM
+end
+
 function Pool.new(opts)
     opts = type(opts) == "table" and opts or {}
-    local max_workers = tonumber(opts.max_workers)
-    if not max_workers or max_workers < 1 then
-        max_workers = opts.is_high_ram and HttpWorker.MAX_WORKERS_HIGH_RAM or HttpWorker.MAX_WORKERS_LOW_RAM
-    else
-        max_workers = math.floor(max_workers)
-    end
+    local max_workers = resolvePoolMaxWorkers(opts)
     local max_download_workers = tonumber(opts.max_download_workers)
     if not max_download_workers or max_download_workers < 1 then
         max_download_workers = HttpWorker.MAX_DOWNLOAD_WORKERS

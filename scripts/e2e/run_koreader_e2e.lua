@@ -1,7 +1,8 @@
 -- MangaAlpha KOReader Zero-Mock Runtime E2E Journey Driver (AGPL-3.0)
 -- Bootstraps real KOReader (setupkoenv, Device, CanvasContext, Screen, UIManager, PluginLoader)
--- and runs either Stage-A harness selftest (selftest_canary.koplugin) or Stage-B full package E2E
--- (unpacked mangaalpha.koplugin.zip) against a real HTTP server over real OS sockets/subprocesses.
+-- and runs Stage-A harness selftest (selftest_canary.koplugin), Stage-B full package E2E
+-- (unpacked mangaalpha.koplugin.zip), or lightweight cage E2E (MA_E2E_JOURNEY_PROFILE=cage)
+-- against a real MangaAlpha / fake-komga-115 HTTP server over real OS sockets/subprocesses.
 --
 -- Anti-Mock Hard Law:
 --   * NEVER require plugin modules from the source repository directory.
@@ -42,11 +43,38 @@ ffi.log = function() end
 require("setupkoenv")
 
 local ffi_util = require("ffi/util")
-local http
-local ltn12
-local socketutil
 
-local function dirname(path)
+-- Group environment config and runtime handles in tables to keep closure upvalue counts minimal (§1.6).
+local function envOrNil(name)
+    local v = os.getenv(name)
+    if type(v) == "string" and v ~= "" then
+        return v
+    end
+    return nil
+end
+
+local CFG = {
+    mode = os.getenv("MA_E2E_MODE") or "selftest",
+    journey_profile = os.getenv("MA_E2E_JOURNEY_PROFILE") or "full",
+    server_url = assert(os.getenv("MA_E2E_SERVER_URL"), "MA_E2E_SERVER_URL is required"):gsub("/+$", ""),
+    api_key = os.getenv("MA_E2E_API_KEY") or "fk115_synth_01",
+    out_dir = assert(os.getenv("MA_E2E_OUT_DIR"), "MA_E2E_OUT_DIR is required"):gsub("/+$", ""),
+    profile = os.getenv("MA_E2E_PROFILE") or os.getenv("KOREADER_HEADLESS_PROFILE") or "unknown",
+    platform = os.getenv("MA_E2E_PLATFORM") or "desktop",
+    plugin_zip = os.getenv("MA_E2E_PLUGIN_ZIP") or "",
+    inject_missing_char = os.getenv("MA_SELFTEST_INJECT_MISSING_CHAR") or "",
+    is_synthetic_env = os.getenv("MA_E2E_IS_SYNTHETIC") == "1",
+    stack_id = envOrNil("MA_E2E_STACK_ID"),
+    special_series_id = envOrNil("MA_E2E_SPECIAL_SERIES_ID"),
+    special_geom_book_id = envOrNil("MA_E2E_SPECIAL_GEOM_BOOK_ID"),
+    special_epub_book_id = envOrNil("MA_E2E_SPECIAL_EPUB_BOOK_ID"),
+    expected_ram_tier = envOrNil("MA_E2E_EXPECTED_RAM_TIER"),
+    expect_swipe_path = envOrNil("MA_E2E_EXPECT_SWIPE_PATH"),
+}
+
+local H = {}
+
+function H.dirname(path)
     if type(path) ~= "string" then
         return "."
     end
@@ -54,7 +82,7 @@ local function dirname(path)
     return clean:match("^(.*)/[^/]+$") or "."
 end
 
-local function mkdirRecursive(dir)
+function H.mkdirRecursive(dir)
     if type(dir) ~= "string" or dir == "" or dir == "." or dir == "/" then
         return true
     end
@@ -63,11 +91,11 @@ local function mkdirRecursive(dir)
     if attr then
         return attr.mode == "directory"
     end
-    mkdirRecursive(dirname(clean))
+    H.mkdirRecursive(H.dirname(clean))
     return lfs.mkdir(clean) ~= nil or lfs.attributes(clean, "mode") == "directory"
 end
 
-local function removeRecursive(path)
+function H.removeRecursive(path)
     local attr = lfs.symlinkattributes(path)
     if not attr then
         return
@@ -75,7 +103,7 @@ local function removeRecursive(path)
     if attr.mode == "directory" then
         for entry in lfs.dir(path) do
             if entry ~= "." and entry ~= ".." then
-                removeRecursive(path .. "/" .. entry)
+                H.removeRecursive(path .. "/" .. entry)
             end
         end
         lfs.rmdir(path)
@@ -84,56 +112,55 @@ local function removeRecursive(path)
     end
 end
 
-local function copyFile(src, dst)
+function H.copyFile(src, dst)
     local rf = assert(io.open(src, "rb"), "failed to open source file: " .. tostring(src))
     local data = rf:read("*a")
     rf:close()
-    assert(mkdirRecursive(dirname(dst)), "failed to create parent dir for: " .. tostring(dst))
+    assert(H.mkdirRecursive(H.dirname(dst)), "failed to create parent dir for: " .. tostring(dst))
     local wf = assert(io.open(dst, "wb"), "failed to open dest file: " .. tostring(dst))
     assert(wf:write(data))
     wf:close()
 end
 
-local function copyDirRecursive(src_dir, dst_dir)
-    assert(mkdirRecursive(dst_dir), "failed to create dir: " .. tostring(dst_dir))
+function H.copyDirRecursive(src_dir, dst_dir)
+    assert(H.mkdirRecursive(dst_dir), "failed to create dir: " .. tostring(dst_dir))
     for entry in lfs.dir(src_dir) do
         if entry ~= "." and entry ~= ".." then
             local s = src_dir .. "/" .. entry
             local d = dst_dir .. "/" .. entry
             local mode = lfs.attributes(s, "mode")
             if mode == "directory" then
-                copyDirRecursive(s, d)
+                H.copyDirRecursive(s, d)
             elseif mode == "file" then
-                copyFile(s, d)
+                H.copyFile(s, d)
             end
         end
     end
 end
 
-local function shellQuote(str)
+function H.shellQuote(str)
     return "'" .. tostring(str):gsub("'", "'\\''") .. "'"
 end
 
-local function unzipPackage(zip_path, dest_dir)
+function H.unzipPackage(zip_path, dest_dir)
     assert(lfs.attributes(zip_path, "mode") == "file", "plugin zip not found: " .. tostring(zip_path))
-    assert(mkdirRecursive(dest_dir), "failed to create unzip target dir: " .. tostring(dest_dir))
-    local cmd = string.format("unzip -q -o %s -d %s", shellQuote(zip_path), shellQuote(dest_dir))
+    assert(H.mkdirRecursive(dest_dir), "failed to create unzip target dir: " .. tostring(dest_dir))
+    local cmd = string.format("unzip -q -o %s -d %s", H.shellQuote(zip_path), H.shellQuote(dest_dir))
     local rc = os.execute(cmd)
     if rc == 0 or rc == true then
         return true
     end
-    -- Fallback to python3 stdlib zipfile if unzip binary is unavailable.
     local py_cmd = string.format(
         "python3 -c \"import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])\" %s %s",
-        shellQuote(zip_path),
-        shellQuote(dest_dir)
+        H.shellQuote(zip_path),
+        H.shellQuote(dest_dir)
     )
     local py_rc = os.execute(py_cmd)
     assert(py_rc == 0 or py_rc == true, "failed to unzip plugin archive: " .. tostring(zip_path))
     return true
 end
 
-local function jsonEscape(str)
+function H.jsonEscape(str)
     return (tostring(str):gsub('[\\"\b\f\n\r\t%z\001-\031]', function(ch)
         local map = {
             ["\\"] = "\\\\",
@@ -148,7 +175,7 @@ local function jsonEscape(str)
     end))
 end
 
-local function encodeJson(val)
+function H.encodeJson(val)
     local t = type(val)
     if val == nil then
         return "null"
@@ -160,7 +187,7 @@ local function encodeJson(val)
         end
         return tostring(val)
     elseif t == "string" then
-        return '"' .. jsonEscape(val) .. '"'
+        return '"' .. H.jsonEscape(val) .. '"'
     elseif t == "table" then
         local count = 0
         local max_idx = 0
@@ -176,7 +203,7 @@ local function encodeJson(val)
         if is_array and max_idx == count then
             local parts = {}
             for i = 1, max_idx do
-                parts[i] = encodeJson(val[i])
+                parts[i] = H.encodeJson(val[i])
             end
             return "[" .. table.concat(parts, ",") .. "]"
         end
@@ -188,267 +215,23 @@ local function encodeJson(val)
         local parts = {}
         for i = 1, #keys do
             local k = keys[i]
-            parts[i] = '"' .. jsonEscape(k) .. '":' .. encodeJson(val[k])
+            parts[i] = '"' .. H.jsonEscape(k) .. '":' .. H.encodeJson(val[k])
         end
         return "{" .. table.concat(parts, ",") .. "}"
     end
     return "null"
 end
 
-local function writeJsonFile(path, tbl)
-    assert(mkdirRecursive(dirname(path)))
+function H.writeJsonFile(path, tbl)
+    assert(H.mkdirRecursive(H.dirname(path)))
     local tmp = path .. ".tmp"
     local fh = assert(io.open(tmp, "wb"))
-    assert(fh:write(encodeJson(tbl) .. "\n"))
+    assert(fh:write(H.encodeJson(tbl) .. "\n"))
     fh:close()
     assert(os.rename(tmp, path))
 end
 
-local function realHttpGet(url, extra_headers)
-    local chunks = {}
-    local headers = {}
-    if type(extra_headers) == "table" then
-        for k, v in pairs(extra_headers) do
-            headers[k] = v
-        end
-    end
-    socketutil:set_timeout(5, 10)
-    local ok, _res, code, resp_headers = pcall(http.request, {
-        url = url,
-        method = "GET",
-        headers = headers,
-        sink = ltn12.sink.table(chunks),
-    })
-    -- INVARIANT(§1.3): Always reset socketutil timeout outside pcall.
-    socketutil:reset_timeout()
-    if not ok then
-        return false, 0, tostring(_res), {}
-    end
-    return true, tonumber(code) or 0, table.concat(chunks), resp_headers or {}
-end
-
-local function resolveCanaryDir()
-    local env_dir = os.getenv("MA_E2E_CANARY_DIR")
-    if env_dir and env_dir ~= "" then
-        return env_dir
-    end
-    if ABS_SCRIPT_PATH ~= "" then
-        local candidate = dirname(ABS_SCRIPT_PATH) .. "/fixtures/selftest_canary.koplugin"
-        if lfs.attributes(candidate, "mode") == "directory" then
-            return candidate
-        end
-    end
-    error("MA_E2E_CANARY_DIR not set and could not auto-detect selftest_canary.koplugin")
-end
-
--- Read E2E runtime configuration from environment
-local E2E_MODE = os.getenv("MA_E2E_MODE") or "selftest"
-local SERVER_URL = assert(os.getenv("MA_E2E_SERVER_URL"), "MA_E2E_SERVER_URL is required"):gsub("/+$", "")
-local API_KEY = os.getenv("MA_E2E_API_KEY") or "fk115_synth_01"
-local OUT_DIR = assert(os.getenv("MA_E2E_OUT_DIR"), "MA_E2E_OUT_DIR is required"):gsub("/+$", "")
-local PROFILE = os.getenv("MA_E2E_PROFILE") or os.getenv("KOREADER_HEADLESS_PROFILE") or "unknown"
-local PLATFORM = os.getenv("MA_E2E_PLATFORM") or "desktop"
-local PLUGIN_ZIP = os.getenv("MA_E2E_PLUGIN_ZIP") or ""
-local INJECT_MISSING_CHAR = os.getenv("MA_SELFTEST_INJECT_MISSING_CHAR") or ""
-
-assert(mkdirRecursive(OUT_DIR), "failed to create MA_E2E_OUT_DIR: " .. OUT_DIR)
-local isolated_plugins_dir = OUT_DIR .. "/_isolated_plugins"
-local isolated_settings_path = OUT_DIR .. "/_ko_settings.reader.lua"
-removeRecursive(isolated_plugins_dir)
-assert(mkdirRecursive(isolated_plugins_dir))
-
--- Bootstrap real KOReader subsystems
-_G.G_defaults = require("luadefaults"):open()
-_G.G_reader_settings = require("luasettings"):open(isolated_settings_path)
-
-http = require("socket.http")
-ltn12 = require("ltn12")
-socketutil = require("socketutil")
-
-local Device = require("device")
-local CanvasContext = require("document/canvascontext")
-CanvasContext:init(Device)
-local Screen = Device.screen
-local UIManager = require("ui/uimanager")
-UIManager:init()
-local Event = require("ui/event")
-local Geom = require("ui/geometry")
-local PluginLoader = require("pluginloader")
-
-local sw, sh = Screen:getWidth(), Screen:getHeight()
-local has_color = Device:hasColorScreen()
-local has_bgr = (type(Device.hasBGRFrameBuffer) == "function" and Device:hasBGRFrameBuffer()) or false
-local IS_SYNTHETIC_ENV = os.getenv("MA_E2E_IS_SYNTHETIC") == "1"
-local is_synthetic_server = IS_SYNTHETIC_ENV
-
-local groundtruth = {
-    schema_version = 2,
-    mode = E2E_MODE,
-    platform = PLATFORM,
-    profile = PROFILE,
-    screen_w = sw,
-    screen_h = sh,
-    screen_dpi = Screen:getDPI(),
-    has_color_screen = has_color,
-    expect_color_calibration = false,
-    expected_texts = {},
-    rendered_text_mismatch = false,
-    fault_injected = (INJECT_MISSING_CHAR == "1") and "missing_char" or nil,
-    screenshots = {},
-    api_probe = {},
-    crash_count = 0,
-    crash_error = nil,
-}
-
-local function makeTapEvent(x, y)
-    return Event:new("Gesture", {
-        ges = "tap",
-        pos = Geom:new{ x = math.floor(x), y = math.floor(y), w = 0, h = 0 },
-    })
-end
-
-local function pumpUiLoop(predicate_fn, timeout_sec)
-    local deadline = os.clock() + (timeout_sec or 8.0)
-    local wall_deadline = os.time() + math.ceil(timeout_sec or 8) + 2
-    while true do
-        UIManager:_checkTasks()
-        UIManager:forceRePaint()
-        if type(predicate_fn) == "function" and predicate_fn() then
-            return true
-        end
-        if os.clock() >= deadline or os.time() >= wall_deadline then
-            return false
-        end
-        if type(ffi_util.usleep) == "function" then
-            ffi_util.usleep(15000)
-        end
-    end
-end
-
-local function captureScreen(filename, step_meta)
-    UIManager:forceRePaint()
-    if type(Screen.refreshFull) == "function" then
-        Screen:refreshFull(0, 0, sw, sh)
-    end
-    local full_path = OUT_DIR .. "/" .. filename
-    -- P1-1: Pass Device:hasBGRFrameBuffer() so Kobo 32bpp BGRA screenshots match true RGB channels.
-    Screen.bb:writePNG(full_path, has_bgr)
-    assert(lfs.attributes(full_path, "mode") == "file", "screenshot write failed: " .. full_path)
-    local entry = {
-        filename = filename,
-        step = step_meta.step or filename,
-        platform = PLATFORM,
-        profile = PROFILE,
-        expected_texts = step_meta.expected_texts or {},
-        expect_color_calibration = step_meta.expect_color_calibration == true,
-        calibration_blocks = step_meta.calibration_blocks,
-        rendered_text_mismatch = step_meta.rendered_text_mismatch == true,
-    }
-    groundtruth.screenshots[#groundtruth.screenshots + 1] = entry
-    return full_path
-end
-
-local function findLoadedPlugin(plugins, plugin_name, expected_root_prefix)
-    for i = 1, #plugins do
-        local p = plugins[i]
-        if p and p.name == plugin_name then
-            assert(
-                type(p.path) == "string" and p.path:sub(1, #expected_root_prefix) == expected_root_prefix,
-                string.format("anti-mock violation: plugin %s loaded from %s instead of %s",
-                    plugin_name, tostring(p.path), expected_root_prefix)
-            )
-            return p
-        end
-    end
-    return nil
-end
-
-local function runRealApiProbe()
-    local ok_h, st_h, body_h = realHttpGet(SERVER_URL .. "/health")
-    assert(ok_h and st_h == 200 and body_h:find('"ok"', 1, true),
-        "real /health probe failed: status=" .. tostring(st_h) .. " body=" .. tostring(body_h))
-    if body_h:find('"synthetic"%s*:%s*true') then
-        is_synthetic_server = true
-    end
-
-    local ok_u, st_u = realHttpGet(SERVER_URL .. "/api/v1/series?size=5")
-    assert(ok_u and (st_u == 401 or st_u == 403),
-        "expected 401/403 on unauthenticated /api/v1/series, got: " .. tostring(st_u))
-
-    local ok_s, st_s, body_s = realHttpGet(SERVER_URL .. "/api/v1/series?size=5", { ["X-API-Key"] = API_KEY })
-    assert(ok_s and st_s == 200 and #body_s > 20
-        and (body_s:find('"content"', 1, true) or body_s:find('"id"', 1, true)),
-        "real /api/v1/series dynamic selection probe failed: status=" .. tostring(st_s))
-
-    groundtruth.is_synthetic_server = is_synthetic_server
-    groundtruth.api_probe = {
-        health_status = st_h,
-        unauth_rejected_status = st_u,
-        series_status = st_s,
-        series_bytes = #body_s,
-    }
-end
-
-local function appendNonEmptyText(dst, val)
-    if type(val) ~= "string" then
-        return
-    end
-    local trimmed = val:match("^%s*(.-)%s*$")
-    if trimmed and trimmed ~= "" then
-        for i = 1, #dst do
-            if dst[i] == trimmed then
-                return
-            end
-        end
-        dst[#dst + 1] = trimmed
-    end
-end
-
-local function extractDynamicTextsFromSeries(series_obj)
-    local out = {}
-    if type(series_obj) ~= "table" then
-        return out
-    end
-    appendNonEmptyText(out, series_obj.title)
-    appendNonEmptyText(out, series_obj.name)
-    local meta = series_obj.metadata
-    if type(meta) == "table" then
-        appendNonEmptyText(out, meta.title)
-        if type(meta.summary) == "string" and meta.summary ~= "" then
-            appendNonEmptyText(out, meta.summary)
-            for line in (meta.summary .. "\n"):gmatch("([^\n]*)\n") do
-                appendNonEmptyText(out, line)
-            end
-        end
-    end
-    if type(series_obj.summary) == "string" and series_obj.summary ~= "" then
-        appendNonEmptyText(out, series_obj.summary)
-        for line in (series_obj.summary .. "\n"):gmatch("([^\n]*)\n") do
-            appendNonEmptyText(out, line)
-        end
-    end
-    return out
-end
-
-local function isEpubBookItem(book)
-    if type(book) ~= "table" then
-        return false
-    end
-    local media = book.media
-    local mt = ""
-    if type(media) == "table" and type(media.mediaType) == "string" then
-        mt = media.mediaType:lower()
-    elseif type(book.mediaType) == "string" then
-        mt = book.mediaType:lower()
-    end
-    if mt:find("epub", 1, true) then
-        return true
-    end
-    local url = tostring(book.url or book.name or ""):lower()
-    return url:match("%.epub$") ~= nil
-end
-
-local function decodeJsonSafe(raw)
+function H.decodeJsonSafe(raw)
     local ok_r, rj = pcall(require, "rapidjson")
     if ok_r and type(rj) == "table" and type(rj.decode) == "function" then
         local ok_d, parsed = pcall(rj.decode, raw)
@@ -467,32 +250,671 @@ local function decodeJsonSafe(raw)
     return nil
 end
 
-local function findDynamicEpubBook()
-    local ok_b, st_b, body_b = realHttpGet(SERVER_URL .. "/api/v1/books?size=50", { ["X-API-Key"] = API_KEY })
-    if not (ok_b and st_b == 200 and type(body_b) == "string" and #body_b > 2) then
-        return nil
+function H.appendNonEmptyText(dst, val)
+    if type(val) ~= "string" then
+        return
     end
-    local parsed = decodeJsonSafe(body_b)
-    local list = (type(parsed) == "table" and type(parsed.content) == "table") and parsed.content or parsed
-    if type(list) ~= "table" then
-        return nil
+    local trimmed = val:match("^%s*(.-)%s*$")
+    if trimmed and trimmed ~= "" then
+        for i = 1, #dst do
+            if dst[i] == trimmed then
+                return
+            end
+        end
+        dst[#dst + 1] = trimmed
     end
-    for i = 1, #list do
-        if isEpubBookItem(list[i]) then
-            return list[i]
+end
+
+function H.extractDynamicTextsFromSeries(series_obj)
+    local out = {}
+    if type(series_obj) ~= "table" then
+        return out
+    end
+    H.appendNonEmptyText(out, series_obj.title)
+    H.appendNonEmptyText(out, series_obj.name)
+    local meta = series_obj.metadata
+    if type(meta) == "table" then
+        H.appendNonEmptyText(out, meta.title)
+        if type(meta.summary) == "string" and meta.summary ~= "" then
+            H.appendNonEmptyText(out, meta.summary)
+            for line in (meta.summary .. "\n"):gmatch("([^\n]*)\n") do
+                H.appendNonEmptyText(out, line)
+            end
+        end
+    end
+    if type(series_obj.summary) == "string" and series_obj.summary ~= "" then
+        H.appendNonEmptyText(out, series_obj.summary)
+        for line in (series_obj.summary .. "\n"):gmatch("([^\n]*)\n") do
+            H.appendNonEmptyText(out, line)
+        end
+    end
+    return out
+end
+
+function H.isEpubBookItem(book)
+    if type(book) ~= "table" then
+        return false
+    end
+    local media = book.media
+    local mt = ""
+    if type(media) == "table" and type(media.mediaType) == "string" then
+        mt = media.mediaType:lower()
+    elseif type(book.mediaType) == "string" then
+        mt = book.mediaType:lower()
+    end
+    if mt:find("epub", 1, true) then
+        return true
+    end
+    local url = tostring(book.url or book.name or ""):lower()
+    return url:match("%.epub$") ~= nil
+end
+
+function H.resolveCanaryDir()
+    local env_dir = os.getenv("MA_E2E_CANARY_DIR")
+    if env_dir and env_dir ~= "" then
+        return env_dir
+    end
+    if ABS_SCRIPT_PATH ~= "" then
+        local candidate = H.dirname(ABS_SCRIPT_PATH) .. "/fixtures/selftest_canary.koplugin"
+        if lfs.attributes(candidate, "mode") == "directory" then
+            return candidate
+        end
+    end
+    error("MA_E2E_CANARY_DIR not set and could not auto-detect selftest_canary.koplugin")
+end
+
+assert(H.mkdirRecursive(CFG.out_dir), "failed to create MA_E2E_OUT_DIR: " .. CFG.out_dir)
+local isolated_plugins_dir = CFG.out_dir .. "/_isolated_plugins"
+local isolated_settings_path = CFG.out_dir .. "/_ko_settings.reader.lua"
+H.removeRecursive(isolated_plugins_dir)
+assert(H.mkdirRecursive(isolated_plugins_dir))
+
+-- Bootstrap real KOReader subsystems
+_G.G_defaults = require("luadefaults"):open()
+_G.G_reader_settings = require("luasettings"):open(isolated_settings_path)
+
+local CTX = {
+    http = require("socket.http"),
+    ltn12 = require("ltn12"),
+    socketutil = require("socketutil"),
+    Device = require("device"),
+    CanvasContext = require("document/canvascontext"),
+    UIManager = require("ui/uimanager"),
+    Event = require("ui/event"),
+    Geom = require("ui/geometry"),
+    PluginLoader = require("pluginloader"),
+    isolated_plugins_dir = isolated_plugins_dir,
+    is_synthetic_server = CFG.is_synthetic_env,
+}
+
+CTX.CanvasContext:init(CTX.Device)
+CTX.Screen = CTX.Device.screen
+CTX.UIManager:init()
+CTX.sw = CTX.Screen:getWidth()
+CTX.sh = CTX.Screen:getHeight()
+CTX.has_color = CTX.Device:hasColorScreen()
+CTX.has_bgr = (type(CTX.Device.hasBGRFrameBuffer) == "function" and CTX.Device:hasBGRFrameBuffer()) or false
+
+local groundtruth = {
+    schema_version = 2,
+    mode = CFG.mode,
+    journey_profile = CFG.journey_profile,
+    stack_id = CFG.stack_id,
+    platform = CFG.platform,
+    profile = CFG.profile,
+    screen_w = CTX.sw,
+    screen_h = CTX.sh,
+    screen_dpi = CTX.Screen:getDPI(),
+    has_color_screen = CTX.has_color,
+    expect_color_calibration = false,
+    expected_texts = {},
+    rendered_text_mismatch = false,
+    fault_injected = (CFG.inject_missing_char == "1") and "missing_char" or nil,
+    ram_tier = nil,
+    effective_ram_mb = nil,
+    expected_ram_tier = CFG.expected_ram_tier,
+    swipe_path = nil,
+    expected_swipe_path = CFG.expect_swipe_path,
+    special_geometry_checked = false,
+    special_epub_checked = false,
+    screenshots = {},
+    api_probe = {},
+    crash_count = 0,
+    crash_error = nil,
+}
+
+function H.realHttpGet(url, extra_headers)
+    local chunks = {}
+    local headers = {}
+    if type(extra_headers) == "table" then
+        for k, v in pairs(extra_headers) do
+            headers[k] = v
+        end
+    end
+    CTX.socketutil:set_timeout(5, 10)
+    local ok, res, code, resp_headers = pcall(CTX.http.request, {
+        url = url,
+        method = "GET",
+        headers = headers,
+        sink = CTX.ltn12.sink.table(chunks),
+    })
+    -- INVARIANT(§1.3): Always reset socketutil timeout outside pcall.
+    CTX.socketutil:reset_timeout()
+    if not ok then
+        return false, 0, tostring(res), {}
+    end
+    return true, tonumber(code) or 0, table.concat(chunks), resp_headers or {}
+end
+
+function H.makeTapEvent(x, y)
+    return CTX.Event:new("Gesture", {
+        ges = "tap",
+        pos = CTX.Geom:new{ x = math.floor(x), y = math.floor(y), w = 0, h = 0 },
+    })
+end
+
+function H.pumpUiLoop(predicate_fn, timeout_sec)
+    local deadline = os.clock() + (timeout_sec or 8.0)
+    local wall_deadline = os.time() + math.ceil(timeout_sec or 8) + 2
+    while true do
+        CTX.UIManager:_checkTasks()
+        CTX.UIManager:forceRePaint()
+        if type(predicate_fn) == "function" and predicate_fn() then
+            return true
+        end
+        if os.clock() >= deadline or os.time() >= wall_deadline then
+            return false
+        end
+        if type(ffi_util.usleep) == "function" then
+            ffi_util.usleep(15000)
+        end
+    end
+end
+
+function H.captureScreen(filename, step_meta)
+    CTX.UIManager:forceRePaint()
+    if type(CTX.Screen.refreshFull) == "function" then
+        CTX.Screen:refreshFull(0, 0, CTX.sw, CTX.sh)
+    end
+    local full_path = CFG.out_dir .. "/" .. filename
+    CTX.Screen.bb:writePNG(full_path, CTX.has_bgr)
+    assert(lfs.attributes(full_path, "mode") == "file", "screenshot write failed: " .. full_path)
+    local entry = {
+        filename = filename,
+        step = step_meta.step or filename,
+        platform = CFG.platform,
+        profile = CFG.profile,
+        stack_id = CFG.stack_id,
+        expected_texts = step_meta.expected_texts or {},
+        expect_color_calibration = step_meta.expect_color_calibration == true,
+        calibration_blocks = step_meta.calibration_blocks,
+        rendered_text_mismatch = step_meta.rendered_text_mismatch == true,
+    }
+    groundtruth.screenshots[#groundtruth.screenshots + 1] = entry
+    return full_path
+end
+
+function H.findLoadedPlugin(plugins, plugin_name, expected_root_prefix)
+    for i = 1, #plugins do
+        local p = plugins[i]
+        if p and p.name == plugin_name then
+            assert(
+                type(p.path) == "string" and p.path:sub(1, #expected_root_prefix) == expected_root_prefix,
+                string.format("anti-mock violation: plugin %s loaded from %s instead of %s",
+                    plugin_name, tostring(p.path), expected_root_prefix)
+            )
+            return p
         end
     end
     return nil
 end
 
-local function runSelfTestMode()
-    local canary_src = resolveCanaryDir()
-    local canary_dst = isolated_plugins_dir .. "/selftest_canary.koplugin"
-    copyDirRecursive(canary_src, canary_dst)
+function H.runRealApiProbe()
+    local ok_h, st_h, body_h = H.realHttpGet(CFG.server_url .. "/health")
+    assert(ok_h and st_h == 200 and body_h:find('"ok"', 1, true),
+        "real /health probe failed: status=" .. tostring(st_h) .. " body=" .. tostring(body_h))
+    if CFG.is_synthetic_env then
+        CTX.is_synthetic_server = true
+    end
 
-    G_reader_settings:saveSetting("extra_plugin_paths", { isolated_plugins_dir })
-    local enabled = PluginLoader:loadPlugins()
-    local canary_mod = findLoadedPlugin(enabled, "selftest_canary", isolated_plugins_dir)
+    local ok_u, st_u = H.realHttpGet(CFG.server_url .. "/api/v1/series?size=5")
+    assert(ok_u and (st_u == 401 or st_u == 403),
+        "expected 401/403 on unauthenticated /api/v1/series, got: " .. tostring(st_u))
+
+    local ok_s, st_s, body_s = H.realHttpGet(CFG.server_url .. "/api/v1/series?size=5", { ["X-API-Key"] = CFG.api_key })
+    assert(ok_s and st_s == 200 and #body_s > 20
+        and (body_s:find('"content"', 1, true) or body_s:find('"id"', 1, true)),
+        "real /api/v1/series dynamic selection probe failed: status=" .. tostring(st_s))
+
+    groundtruth.is_synthetic_server = CTX.is_synthetic_server
+    groundtruth.api_probe = {
+        health_status = st_h,
+        unauth_rejected_status = st_u,
+        series_status = st_s,
+        series_bytes = #body_s,
+    }
+end
+
+function H.fetchJsonApi(path)
+    local ok_r, st_r, body_r = H.realHttpGet(CFG.server_url .. path, { ["X-API-Key"] = CFG.api_key })
+    if not (ok_r and st_r == 200 and type(body_r) == "string" and #body_r > 2) then
+        return nil
+    end
+    return H.decodeJsonSafe(body_r)
+end
+
+function H.fetchSeriesBooks(series_id)
+    if type(series_id) ~= "string" or series_id == "" then
+        return {}
+    end
+    local parsed = H.fetchJsonApi("/api/v1/series/" .. series_id .. "/books?size=50")
+    local list = (type(parsed) == "table" and type(parsed.content) == "table") and parsed.content or parsed
+    if type(list) == "table" then
+        return list
+    end
+    return {}
+end
+
+function H.findSpecialBooks()
+    local geom_book = nil
+    local epub_book = nil
+
+    if CFG.special_geom_book_id then
+        local b = H.fetchJsonApi("/api/v1/books/" .. CFG.special_geom_book_id)
+        if type(b) == "table" and b.id then
+            geom_book = b
+        end
+    end
+    if CFG.special_epub_book_id then
+        local b = H.fetchJsonApi("/api/v1/books/" .. CFG.special_epub_book_id)
+        if type(b) == "table" and b.id then
+            epub_book = b
+        end
+    end
+
+    if (not geom_book or not epub_book) and CFG.special_series_id then
+        local sbooks = H.fetchSeriesBooks(CFG.special_series_id)
+        for i = 1, #sbooks do
+            local b = sbooks[i]
+            if type(b) == "table" then
+                if H.isEpubBookItem(b) then
+                    if not epub_book then
+                        epub_book = b
+                    end
+                else
+                    if not geom_book then
+                        geom_book = b
+                    end
+                end
+            end
+        end
+    end
+
+    if not geom_book or not epub_book then
+        local parsed = H.fetchJsonApi("/api/v1/books?size=100")
+        local list = (type(parsed) == "table" and type(parsed.content) == "table") and parsed.content or parsed
+        if type(list) == "table" then
+            for i = 1, #list do
+                local b = list[i]
+                if type(b) == "table" then
+                    local nm = tostring(b.name or b.url or ""):lower()
+                    if not geom_book and not H.isEpubBookItem(b)
+                        and (nm:find("geometry_cal", 1, true) or nm:find("koplugin_geometry", 1, true)) then
+                        geom_book = b
+                    end
+                    if not epub_book and H.isEpubBookItem(b) then
+                        if nm:find("multilang", 1, true) or nm:find("koplugin", 1, true) then
+                            epub_book = b
+                        end
+                    end
+                end
+            end
+            if not epub_book then
+                for i = 1, #list do
+                    if H.isEpubBookItem(list[i]) then
+                        epub_book = list[i]
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    return geom_book, epub_book
+end
+
+function H.measurePluginTelemetry(reader_widget)
+    local rs = package.loaded["reader.render_slots"] or package.loaded["reader/render_slots"]
+    local sr = package.loaded["reader.stream_reader"] or package.loaded["reader/stream_reader"]
+    local gov_mod = package.loaded["reader.eink_swipe_governor"] or package.loaded["reader/eink_swipe_governor"]
+
+    local tier_info = nil
+    if type(reader_widget) == "table" and type(reader_widget.ram_tier) == "table" then
+        tier_info = reader_widget.ram_tier
+    end
+    if tier_info == nil and type(sr) == "table" and type(sr.detectRamTier) == "function" then
+        local ok_t, res = pcall(sr.detectRamTier)
+        if ok_t and type(res) == "table" then
+            tier_info = res
+        end
+    end
+    if tier_info == nil and type(rs) == "table" and type(rs.detectRamTier) == "function" then
+        local ok_t, res = pcall(rs.detectRamTier)
+        if ok_t and type(res) == "table" then
+            tier_info = res
+        end
+    end
+    if type(tier_info) == "table" then
+        groundtruth.ram_tier = tier_info.tier
+        groundtruth.effective_ram_mb = tonumber(tier_info.effective_ram_mb or tier_info.ram_mb)
+    elseif type(tier_info) == "string" then
+        groundtruth.ram_tier = tier_info
+    end
+
+    local swipe_path = nil
+    if type(reader_widget) == "table" and type(reader_widget.swipe_governor) == "table" then
+        local g = reader_widget.swipe_governor
+        if type(g.getSwipePath) == "function" then
+            local ok_s, sp = pcall(g.getSwipePath, g)
+            if ok_s and type(sp) == "string" then
+                swipe_path = sp
+            end
+        end
+        if not swipe_path and type(g.swipe_path) == "string" then
+            swipe_path = g.swipe_path
+        end
+    end
+    if not swipe_path and type(gov_mod) == "table" and type(gov_mod.detectSwipePath) == "function" then
+        local ok_s, sp = pcall(gov_mod.detectSwipePath, CTX.Device, CTX.Screen)
+        if ok_s and type(sp) == "string" then
+            swipe_path = sp
+        end
+    end
+    groundtruth.swipe_path = swipe_path
+
+    if CFG.expect_swipe_path then
+        assert(
+            swipe_path == CFG.expect_swipe_path,
+            string.format("expected swipe_path=%s, measured=%s", tostring(CFG.expect_swipe_path), tostring(swipe_path))
+        )
+    end
+    if CFG.expected_ram_tier then
+        assert(
+            groundtruth.ram_tier == CFG.expected_ram_tier,
+            string.format("expected ram_tier=%s, measured=%s (effective_ram_mb=%s)",
+                tostring(CFG.expected_ram_tier), tostring(groundtruth.ram_tier), tostring(groundtruth.effective_ram_mb))
+        )
+    end
+end
+
+function H.isReaderReady(rw)
+    if type(rw) ~= "table" then
+        return false
+    end
+    if type(rw.isCurrentSlotReady) == "function" then
+        return rw:isCurrentSlotReady()
+    end
+    if type(rw.getDecodedStashCount) == "function" then
+        return rw:getDecodedStashCount() >= 1
+    end
+    return rw._current_bb ~= nil
+end
+
+function H.closeWidget(w)
+    if not w then
+        return
+    end
+    if type(w.close) == "function" then
+        pcall(w.close, w)
+    elseif type(w.onClose) == "function" then
+        pcall(w.onClose, w)
+    else
+        CTX.UIManager:close(w)
+    end
+    H.pumpUiLoop(function()
+        return CTX.UIManager:getTopmostVisibleWidget() ~= w
+    end, 2.5)
+end
+
+function H.navigateReaderToPage(rw, target_page)
+    if type(rw.goToPage) == "function" then
+        pcall(rw.goToPage, rw, target_page)
+    elseif type(rw.jumpToPage) == "function" then
+        pcall(rw.jumpToPage, rw, target_page)
+    else
+        local guard = 0
+        while guard < 12 do
+            local cur = tonumber(rw.current_page)
+                or (type(rw.getCurrentPage) == "function" and tonumber(rw:getCurrentPage()))
+                or 1
+            if cur >= target_page then
+                break
+            end
+            if type(rw.nextSlot) == "function" then
+                pcall(rw.nextSlot, rw)
+            else
+                break
+            end
+            guard = guard + 1
+            H.pumpUiLoop(function() return H.isReaderReady(rw) end, 5.0)
+        end
+    end
+    H.pumpUiLoop(function() return H.isReaderReady(rw) end, 10.0)
+    H.pumpUiLoop(function() return false end, 0.3)
+end
+
+function H.runSpecialGeometryJourney(shell, geom_book)
+    if type(geom_book) ~= "table" then
+        return
+    end
+    groundtruth.special_geom_book_id = geom_book.id
+    shell:openBook(geom_book, { books = { geom_book }, index = 1 })
+    local ready = H.pumpUiLoop(function()
+        local top = CTX.UIManager:getTopmostVisibleWidget()
+        return top ~= nil and top ~= shell and H.isReaderReady(top)
+    end, 15.0)
+    assert(ready, "special geometry book failed to open page 1")
+    H.pumpUiLoop(function() return false end, 0.25)
+
+    local rw = CTX.UIManager:getTopmostVisibleWidget()
+    -- Page 1: small page upscale + auto-crop
+    H.captureScreen("09_special_geom_p1_upscale.png", {
+        step = "special_geom_p1_upscale",
+        expected_texts = {},
+    })
+    assert(rw._last_paint_layout ~= nil, "special geometry page 1 did not paint")
+
+    -- Page 2: wide spread split / dual page
+    if type(rw.applySettings) == "function" and CTX.sh > CTX.sw then
+        pcall(rw.applySettings, rw, { split_wide_pages = true })
+    end
+    H.navigateReaderToPage(rw, 2)
+    H.captureScreen("10_special_geom_p2_spread.png", {
+        step = "special_geom_p2_spread",
+        expected_texts = {},
+    })
+
+    -- Page 3: 85% tall vertical strip slice
+    H.navigateReaderToPage(rw, 3)
+    H.captureScreen("11_special_geom_p3_tall_strip.png", {
+        step = "special_geom_p3_tall_strip",
+        expected_texts = {},
+    })
+
+    -- Page 4: 4-color RGBK calibration page
+    H.navigateReaderToPage(rw, 4)
+    local check_cal = CTX.has_color or (CFG.platform == "kobo")
+    H.captureScreen("12_special_geom_p4_color_cal.png", {
+        step = "special_geom_p4_color_cal",
+        expected_texts = {},
+        expect_color_calibration = check_cal,
+    })
+
+    H.closeWidget(rw)
+    groundtruth.special_geometry_checked = true
+end
+
+function H.runEpubHandoff(shell, epub_book)
+    if type(epub_book) ~= "table" then
+        groundtruth.epub_handoff_ok = nil
+        return
+    end
+    groundtruth.epub_book_id = epub_book.id
+    local ok_ep, ep_err = pcall(function()
+        shell:openBook(epub_book, { books = { epub_book }, index = 1 })
+        local ReaderUI = require("apps/reader/readerui")
+        local epub_ready = H.pumpUiLoop(function()
+            return ReaderUI.instance ~= nil and ReaderUI.instance.document ~= nil
+        end, 20.0)
+        assert(epub_ready, "native ReaderUI did not open streaming EPUB")
+        local epub_texts = {}
+        if CTX.is_synthetic_server then
+            H.appendNonEmptyText(epub_texts, "第一章 起点 — Chapter 1: Beginning")
+            H.appendNonEmptyText(epub_texts, "English words, 12345 & 日本語テスト。")
+        else
+            H.appendNonEmptyText(epub_texts, epub_book.name)
+            if type(epub_book.metadata) == "table" then
+                H.appendNonEmptyText(epub_texts, epub_book.metadata.title)
+            end
+        end
+        H.captureScreen("08_epub_reader.png", {
+            step = "epub_reader",
+            expected_texts = epub_texts,
+        })
+        CTX.UIManager:close(ReaderUI.instance)
+        H.pumpUiLoop(function() return ReaderUI.instance == nil end, 5.0)
+        groundtruth.epub_handoff_ok = true
+        groundtruth.special_epub_checked = true
+    end)
+    if not ok_ep then
+        groundtruth.epub_handoff_ok = false
+        groundtruth.epub_handoff_error = tostring(ep_err)
+        error("EPUB native ReaderUI handoff failed: " .. tostring(ep_err))
+    end
+end
+
+local function bootstrapUnpackedPlugin()
+    assert(CFG.plugin_zip ~= "", "MA_E2E_PLUGIN_ZIP is required in MA_E2E_MODE=full")
+    H.unzipPackage(CFG.plugin_zip, CTX.isolated_plugins_dir)
+
+    local unpacked_root = CTX.isolated_plugins_dir .. "/mangaalpha.koplugin"
+    assert(lfs.attributes(unpacked_root .. "/main.lua", "mode") == "file",
+        "unpacked zip missing mangaalpha.koplugin/main.lua")
+
+    local auth_txt = unpacked_root .. "/mangaalpha.txt"
+    local af = assert(io.open(auth_txt, "wb"))
+    assert(af:write(CFG.server_url .. "\n" .. CFG.api_key .. "\n"))
+    af:close()
+
+    _G.G_reader_settings:saveSetting("extra_plugin_paths", { CTX.isolated_plugins_dir })
+    local enabled = CTX.PluginLoader:loadPlugins()
+    local ma_mod = H.findLoadedPlugin(enabled, "mangaalpha", CTX.isolated_plugins_dir)
+    assert(ma_mod ~= nil, "PluginLoader failed to discover unpacked mangaalpha.koplugin")
+
+    H.runRealApiProbe()
+
+    local fm_stub = {
+        menu = {
+            registerToMainMenu = function() end,
+        },
+    }
+    local ok_inst, plugin = CTX.PluginLoader:createPluginInstance(ma_mod, { ui = fm_stub })
+    assert(ok_inst and type(plugin) == "table", "PluginLoader failed to instantiate mangaalpha: " .. tostring(plugin))
+
+    local auth_burned = lfs.attributes(auth_txt) == nil
+    groundtruth.auth_txt_burned = auth_burned
+    assert(auth_burned, "expected mangaalpha.txt to be burned after automatic import")
+
+    local shell = plugin:openBookshelf()
+    assert(type(shell) == "table", "plugin:openBookshelf() returned nil")
+
+    local shelf_ready = H.pumpUiLoop(function()
+        return shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1
+    end, 15.0)
+    assert(shelf_ready, "bookshelf grid failed to load items over real HTTP")
+    H.pumpUiLoop(function()
+        if not (shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1) then
+            return false
+        end
+        local loaded = 0
+        for i = 1, #shell.grid.cards do
+            if shell.grid.cards[i].cover_bb ~= nil then
+                loaded = loaded + 1
+            end
+        end
+        return loaded == #shell.grid.cards
+    end, 6.0)
+    H.pumpUiLoop(function() return false end, 0.35)
+
+    local shelf_expected = {}
+    local shelf_items = (type(shell.items) == "table" and shell.items) or {}
+    for i = 1, math.min(6, #shelf_items) do
+        local it = shelf_items[i]
+        if type(it) == "table" then
+            H.appendNonEmptyText(shelf_expected, it.title or it.name)
+        end
+    end
+    for i = 1, math.min(6, #shell.grid.cards) do
+        local card = shell.grid.cards[i]
+        if type(card) == "table" and type(card.item) == "table" then
+            H.appendNonEmptyText(shelf_expected, card.item.title or card.item.name)
+        end
+    end
+
+    return plugin, shell, shelf_expected
+end
+
+local function openFirstSeriesDetail(shell)
+    local card1 = shell.grid.cards[1]
+    assert(card1 and card1.dimen and card1.dimen.w > 0, "first bookshelf card lacks painted dimen")
+    CTX.UIManager:sendEvent(H.makeTapEvent(
+        card1.dimen.x + card1.dimen.w / 2,
+        card1.dimen.y + card1.dimen.h / 2
+    ))
+
+    local detail_ready = H.pumpUiLoop(function()
+        local top = CTX.UIManager:getTopmostVisibleWidget()
+        return top ~= nil and top ~= shell and type(top.books) == "table" and #top.books >= 1
+    end, 15.0)
+    assert(detail_ready, "series detail view failed to open and load books over real HTTP")
+
+    local detail_widget = CTX.UIManager:getTopmostVisibleWidget()
+    H.pumpUiLoop(function()
+        if not (detail_widget.grid and type(detail_widget.grid.cards) == "table" and #detail_widget.grid.cards >= 1) then
+            return false
+        end
+        local loaded = 0
+        for i = 1, #detail_widget.grid.cards do
+            if detail_widget.grid.cards[i].cover_bb ~= nil then
+                loaded = loaded + 1
+            end
+        end
+        return loaded == #detail_widget.grid.cards
+    end, 6.0)
+    H.pumpUiLoop(function() return false end, 0.35)
+
+    local detail_expected = H.extractDynamicTextsFromSeries(detail_widget.series or detail_widget.item)
+    local sid = (type(detail_widget.series) == "table" and detail_widget.series.id)
+        or (type(detail_widget.item) == "table" and detail_widget.item.id)
+        or detail_widget.series_id
+    if type(sid) == "string" and sid ~= "" then
+        local parsed_sd = H.fetchJsonApi("/api/v1/series/" .. sid)
+        local api_texts = H.extractDynamicTextsFromSeries(parsed_sd)
+        for i = 1, #api_texts do
+            H.appendNonEmptyText(detail_expected, api_texts[i])
+        end
+    end
+    return detail_widget, detail_expected
+end
+
+local function runSelfTestMode()
+    local canary_src = H.resolveCanaryDir()
+    local canary_dst = CTX.isolated_plugins_dir .. "/selftest_canary.koplugin"
+    H.copyDirRecursive(canary_src, canary_dst)
+
+    _G.G_reader_settings:saveSetting("extra_plugin_paths", { CTX.isolated_plugins_dir })
+    local enabled = CTX.PluginLoader:loadPlugins()
+    local canary_mod = H.findLoadedPlugin(enabled, "selftest_canary", CTX.isolated_plugins_dir)
     assert(canary_mod ~= nil, "PluginLoader failed to discover selftest_canary.koplugin")
 
     local fm_stub = {
@@ -500,18 +922,17 @@ local function runSelfTestMode()
             registerToMainMenu = function() end,
         },
     }
-    local ok_inst, canary = PluginLoader:createPluginInstance(canary_mod, { ui = fm_stub })
+    local ok_inst, canary = CTX.PluginLoader:createPluginInstance(canary_mod, { ui = fm_stub })
     assert(ok_inst and type(canary) == "table", "PluginLoader failed to instantiate selftest_canary: " .. tostring(canary))
 
-    runRealApiProbe()
+    H.runRealApiProbe()
 
     local widget = canary:showCanary()
     assert(type(widget) == "table", "canary:showCanary() returned nil")
 
-    -- P1-1: Verify corner RGB calibration on BOTH color e-ink AND Kobo 32bpp BGRA framebuffer.
-    local check_cal = has_color or (PLATFORM == "kobo")
+    local check_cal = CTX.has_color or (CFG.platform == "kobo")
 
-    captureScreen("01_canary_boot.png", {
+    H.captureScreen("01_canary_boot.png", {
         step = "canary_boot",
         expected_texts = widget.expected_texts,
         expect_color_calibration = check_cal,
@@ -519,12 +940,11 @@ local function runSelfTestMode()
         rendered_text_mismatch = widget.rendered_text_mismatch == true,
     })
 
-    -- Inject real KOReader Gesture tap event through UIManager window stack.
-    UIManager:sendEvent(makeTapEvent(sw / 2, sh / 2))
+    CTX.UIManager:sendEvent(H.makeTapEvent(CTX.sw / 2, CTX.sh / 2))
     assert(widget.tap_count == 1, "expected canary tap_count == 1 after real Gesture tap, got: " .. tostring(widget.tap_count))
     assert(widget.health_ok == true, "expected real HTTP /health probe to succeed on canary tap")
 
-    captureScreen("02_canary_after_tap.png", {
+    H.captureScreen("02_canary_after_tap.png", {
         step = "canary_after_tap",
         expected_texts = widget.expected_texts,
         expect_color_calibration = check_cal,
@@ -538,84 +958,100 @@ local function runSelfTestMode()
     groundtruth.rendered_text_mismatch = widget.rendered_text_mismatch == true
     groundtruth.tap_count = widget.tap_count
 
-    UIManager:close(widget)
-    PluginLoader:finalize()
+    CTX.UIManager:close(widget)
+    CTX.PluginLoader:finalize()
+end
+
+local function runCageMode()
+    local plugin, shell, shelf_expected = bootstrapUnpackedPlugin()
+
+    H.captureScreen("01_bookshelf.png", {
+        step = "bookshelf",
+        expected_texts = shelf_expected,
+    })
+
+    local detail_widget, detail_expected = openFirstSeriesDetail(shell)
+    H.captureScreen("02_detail.png", {
+        step = "series_detail",
+        expected_texts = detail_expected,
+    })
+
+    local geom_book = nil
+    if CFG.special_geom_book_id then
+        geom_book = H.fetchJsonApi("/api/v1/books/" .. CFG.special_geom_book_id)
+    end
+    local target_book = geom_book
+    local target_books = detail_widget.books
+    local target_idx = 1
+    if not target_book then
+        for i = 1, #detail_widget.books do
+            if not H.isEpubBookItem(detail_widget.books[i]) then
+                target_idx = i
+                break
+            end
+        end
+        target_book = detail_widget.books[target_idx]
+    else
+        target_books = { target_book }
+        target_idx = 1
+    end
+    assert(target_book ~= nil, "cage mode has no readable comic book")
+
+    shell:openBook(target_book, { books = target_books, index = target_idx })
+    local reader_ready = H.pumpUiLoop(function()
+        local top = CTX.UIManager:getTopmostVisibleWidget()
+        return top ~= nil and top ~= detail_widget and top ~= shell and H.isReaderReady(top)
+    end, 15.0)
+    assert(reader_ready, "cage mode StreamReader failed to fetch and decode page 1")
+    H.pumpUiLoop(function() return false end, 0.25)
+
+    local reader_widget = CTX.UIManager:getTopmostVisibleWidget()
+    H.measurePluginTelemetry(reader_widget)
+
+    H.captureScreen("03_reader_page.png", {
+        step = "reader_page",
+        expected_texts = {},
+    })
+
+    -- Turn 1~2 pages to exercise hardware refresh & swipe governor
+    if type(reader_widget.nextSlot) == "function" then
+        pcall(reader_widget.nextSlot, reader_widget)
+        H.pumpUiLoop(function() return H.isReaderReady(reader_widget) end, 8.0)
+        H.pumpUiLoop(function() return false end, 0.25)
+    end
+    if type(reader_widget.nextSlot) == "function" then
+        pcall(reader_widget.nextSlot, reader_widget)
+        H.pumpUiLoop(function() return H.isReaderReady(reader_widget) end, 8.0)
+        H.pumpUiLoop(function() return false end, 0.25)
+    end
+
+    H.captureScreen("04_reader_page_turn.png", {
+        step = "reader_page_turn",
+        expected_texts = {},
+    })
+
+    H.closeWidget(reader_widget)
+    H.closeWidget(detail_widget)
+
+    if type(shell.switchTab) == "function" then
+        shell:switchTab("settings")
+        H.pumpUiLoop(function() return shell.active_tab == "settings" end, 2.0)
+        H.pumpUiLoop(function() return false end, 0.25)
+        H.captureScreen("05_bookshelf_settings.png", {
+            step = "bookshelf_settings",
+            expected_texts = { "搜索漫画", "退出 MangaAlpha", "账户", "显示", "插件" },
+        })
+    end
+
+    if type(plugin.onExit) == "function" then
+        plugin:onExit()
+    end
+    CTX.PluginLoader:finalize()
 end
 
 local function runFullMode()
-    assert(PLUGIN_ZIP ~= "", "MA_E2E_PLUGIN_ZIP is required in MA_E2E_MODE=full")
-    unzipPackage(PLUGIN_ZIP, isolated_plugins_dir)
+    local plugin, shell, shelf_expected = bootstrapUnpackedPlugin()
 
-    local unpacked_root = isolated_plugins_dir .. "/mangaalpha.koplugin"
-    assert(lfs.attributes(unpacked_root .. "/main.lua", "mode") == "file",
-        "unpacked zip missing mangaalpha.koplugin/main.lua")
-
-    -- Stage real mangaalpha.txt for zero-typing import-and-burn verification.
-    local auth_txt = unpacked_root .. "/mangaalpha.txt"
-    local af = assert(io.open(auth_txt, "wb"))
-    assert(af:write(SERVER_URL .. "\n" .. API_KEY .. "\n"))
-    af:close()
-
-    G_reader_settings:saveSetting("extra_plugin_paths", { isolated_plugins_dir })
-    local enabled = PluginLoader:loadPlugins()
-    local ma_mod = findLoadedPlugin(enabled, "mangaalpha", isolated_plugins_dir)
-    assert(ma_mod ~= nil, "PluginLoader failed to discover unpacked mangaalpha.koplugin")
-
-    runRealApiProbe()
-
-    local fm_stub = {
-        menu = {
-            registerToMainMenu = function() end,
-        },
-    }
-    local ok_inst, plugin = PluginLoader:createPluginInstance(ma_mod, { ui = fm_stub })
-    assert(ok_inst and type(plugin) == "table", "PluginLoader failed to instantiate mangaalpha: " .. tostring(plugin))
-
-    -- Verify mangaalpha.txt was imported and burned on init.
-    local auth_burned = lfs.attributes(auth_txt) == nil
-    groundtruth.auth_txt_burned = auth_burned
-    assert(auth_burned, "expected mangaalpha.txt to be burned after automatic import")
-
-    local shell = plugin:openBookshelf()
-    assert(type(shell) == "table", "plugin:openBookshelf() returned nil")
-
-    -- Wait for real subprocess HTTP requests to populate the bookshelf grid AND decode covers.
-    local shelf_ready = pumpUiLoop(function()
-        return shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1
-    end, 12.0)
-    assert(shelf_ready, "bookshelf grid failed to load items over real HTTP")
-    -- Allow async cover thumbnails to arrive, decode, and flush coalesced dirty rects.
-    pumpUiLoop(function()
-        if not (shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1) then
-            return false
-        end
-        local loaded = 0
-        for i = 1, #shell.grid.cards do
-            if shell.grid.cards[i].cover_bb ~= nil then
-                loaded = loaded + 1
-            end
-        end
-        return loaded == #shell.grid.cards
-    end, 5.0)
-    pumpUiLoop(function() return false end, 0.35)
-
-    -- P0-2: Dynamically extract real displayed shelf titles (never hardcode synthetic strings on real DB!).
-    local shelf_expected = {}
-    local shelf_items = (type(shell.items) == "table" and shell.items) or {}
-    for i = 1, math.min(6, #shelf_items) do
-        local it = shelf_items[i]
-        if type(it) == "table" then
-            appendNonEmptyText(shelf_expected, it.title or it.name)
-        end
-    end
-    for i = 1, math.min(6, #shell.grid.cards) do
-        local card = shell.grid.cards[i]
-        if type(card) == "table" and type(card.item) == "table" then
-            appendNonEmptyText(shelf_expected, card.item.title or card.item.name)
-        end
-    end
-
-    -- Verify 6-Tab main shell + top system status bar contract (UD-05) + portrait >= 2 balanced rows
     assert(type(shell.TABS) == "table" and #shell.TABS == 6 and shell.TABS[6] == "settings",
         "expected 6-Tab EinkShell with settings as 6th tab, got: " .. tostring(shell.TABS and #shell.TABS))
     assert(type(shell._status_bar) == "table", "expected top system status bar widget on EinkShell")
@@ -623,85 +1059,39 @@ local function runFullMode()
     local st_right = type(shell._formatStatusRight) == "function" and shell:_formatStatusRight() or ""
     assert(type(st_left) == "string" and st_left ~= "", "expected top system status bar time text")
     assert(type(st_right) == "string" and st_right ~= "", "expected top system status bar Wi-Fi/battery text")
-    if sh > sw and sh >= 1200 and type(shell.grid_layout) == "table" then
+    if CTX.sh > CTX.sw and CTX.sh >= 1200 and type(shell.grid_layout) == "table" then
         assert((tonumber(shell.grid_layout.rows) or 0) >= 2,
             string.format("expected >=7\" portrait bookshelf >= 2 rows (avoid half-blank shelf), got %sx%s",
                 tostring(shell.grid_layout.rows), tostring(shell.grid_layout.cols)))
     end
 
-    captureScreen("01_bookshelf.png", {
+    H.captureScreen("01_bookshelf.png", {
         step = "bookshelf",
         expected_texts = shelf_expected,
     })
 
-    -- Tap first card via real KOReader Gesture event to open Series Detail view.
-    local card1 = shell.grid.cards[1]
-    assert(card1 and card1.dimen and card1.dimen.w > 0, "first bookshelf card lacks painted dimen")
-    UIManager:sendEvent(makeTapEvent(
-        card1.dimen.x + card1.dimen.w / 2,
-        card1.dimen.y + card1.dimen.h / 2
-    ))
-
-    local detail_ready = pumpUiLoop(function()
-        local top = UIManager:getTopmostVisibleWidget()
-        return top ~= nil and top ~= shell and type(top.books) == "table" and #top.books >= 1
-    end, 12.0)
-    assert(detail_ready, "series detail view failed to open and load books over real HTTP")
-
-    local detail_widget = UIManager:getTopmostVisibleWidget()
-    -- Allow async book cover thumbnails and series detail/versions metadata to finish loading.
-    pumpUiLoop(function()
-        if not (detail_widget.grid and type(detail_widget.grid.cards) == "table" and #detail_widget.grid.cards >= 1) then
-            return false
-        end
-        local loaded = 0
-        for i = 1, #detail_widget.grid.cards do
-            if detail_widget.grid.cards[i].cover_bb ~= nil then
-                loaded = loaded + 1
-            end
-        end
-        return loaded == #detail_widget.grid.cards
-    end, 5.0)
-    pumpUiLoop(function() return false end, 0.35)
-    -- P0-2: Dynamically extract real series title + full multi-line summary from live detail/API payload.
-    local detail_expected = extractDynamicTextsFromSeries(detail_widget.series or detail_widget.item)
-    local sid = (type(detail_widget.series) == "table" and detail_widget.series.id)
-        or (type(detail_widget.item) == "table" and detail_widget.item.id)
-        or detail_widget.series_id
-    if type(sid) == "string" and sid ~= "" then
-        local ok_sd, st_sd, body_sd = realHttpGet(SERVER_URL .. "/api/v1/series/" .. sid, { ["X-API-Key"] = API_KEY })
-        if ok_sd and st_sd == 200 then
-            local parsed_sd = decodeJsonSafe(body_sd)
-            local api_texts = extractDynamicTextsFromSeries(parsed_sd)
-            for i = 1, #api_texts do
-                appendNonEmptyText(detail_expected, api_texts[i])
-            end
-        end
-    end
-
-    -- Verify DetailView pagination invariant (never traps hidden volumes at 1/1) & 7.8" 2x3=6 layout
+    local detail_widget, detail_expected = openFirstSeriesDetail(shell)
     local d_ps = math.max(1, (detail_widget.grid_layout and detail_widget.grid_layout.page_size) or 1)
     local d_total = tonumber(detail_widget.total_elements) or #(detail_widget.books or {})
     local expected_pages = math.max(1, math.ceil(d_total / d_ps))
     assert(detail_widget.total_pages == expected_pages,
         string.format("DetailView total_pages mismatch: got %s expected %d (total=%d page_size=%d)",
             tostring(detail_widget.total_pages), expected_pages, d_total, d_ps))
-    if sw == 1404 and sh == 1872 and detail_widget.grid_layout then
+    if CTX.sw == 1404 and CTX.sh == 1872 and detail_widget.grid_layout then
         assert(detail_widget.grid_layout.rows >= 2 and detail_widget.grid_layout.cols >= 3,
             string.format("expected 7.8\" DetailView >= 2x3 grid, got %dx%d",
                 tonumber(detail_widget.grid_layout.rows) or 0,
                 tonumber(detail_widget.grid_layout.cols) or 0))
     end
 
-    captureScreen("02_detail.png", {
+    H.captureScreen("02_detail.png", {
         step = "series_detail",
         expected_texts = detail_expected,
     })
 
-    -- Pick a comic (non-EPUB) volume first for StreamReader verification.
     local comic_idx = 1
     for i = 1, #detail_widget.books do
-        if not isEpubBookItem(detail_widget.books[i]) then
+        if not H.isEpubBookItem(detail_widget.books[i]) then
             comic_idx = i
             break
         end
@@ -710,60 +1100,50 @@ local function runFullMode()
     assert(first_book ~= nil, "detail view has no books")
     shell:openBook(first_book, { books = detail_widget.books, index = comic_idx })
 
-    local reader_ready = pumpUiLoop(function()
-        local top = UIManager:getTopmostVisibleWidget()
-        if top == nil or top == detail_widget or top == shell then
-            return false
-        end
-        if type(top.isCurrentSlotReady) == "function" then
-            return top:isCurrentSlotReady()
-        end
-        if type(top.getDecodedStashCount) == "function" then
-            return top:getDecodedStashCount() >= 1
-        end
-        return top._current_bb ~= nil
+    local reader_ready = H.pumpUiLoop(function()
+        local top = CTX.UIManager:getTopmostVisibleWidget()
+        return top ~= nil and top ~= detail_widget and top ~= shell and H.isReaderReady(top)
     end, 15.0)
     assert(reader_ready, "StreamReader failed to fetch and decode page 1 over real HTTP")
-    pumpUiLoop(function() return false end, 0.25)
+    H.pumpUiLoop(function() return false end, 0.25)
 
-    local reader_widget = UIManager:getTopmostVisibleWidget()
-    captureScreen("03_reader_page.png", {
+    local reader_widget = CTX.UIManager:getTopmostVisibleWidget()
+    H.measurePluginTelemetry(reader_widget)
+
+    H.captureScreen("03_reader_page.png", {
         step = "reader_page",
         expected_texts = {},
     })
     assert(reader_widget._last_paint_layout ~= nil, "StreamReader did not paint decoded page onto Screen.bb")
-    -- Verify default hidden page number (2B) & full-screen upscaling of <1100x1500 comic pages (1B)
     local eff_r = (type(reader_widget.getEffectiveSettings) == "function" and reader_widget:getEffectiveSettings())
         or reader_widget.settings or {}
     assert(eff_r.show_page_number == false,
         "expected default show_page_number == false, got: " .. tostring(eff_r.show_page_number))
-    if is_synthetic_server and sw >= 1000 and sh > sw
+    if CTX.is_synthetic_server and CTX.sw >= 1000 and CTX.sh > CTX.sw
         and type(reader_widget._last_paint_layout.rect) == "table" then
         local pr = reader_widget._last_paint_layout.rect
-        local filled_w = (tonumber(pr.w) or 0) >= math.floor(sw * 0.90)
-        local filled_h = (tonumber(pr.h) or 0) >= math.floor(sh * 0.90)
+        local filled_w = (tonumber(pr.w) or 0) >= math.floor(CTX.sw * 0.90)
+        local filled_h = (tonumber(pr.h) or 0) >= math.floor(CTX.sh * 0.90)
         assert(filled_w or filled_h,
             string.format("expected small synthetic page to upscale flush to %dx%d viewport, got painted %sx%s",
-                sw, sh, tostring(pr.w), tostring(pr.h)))
+                CTX.sw, CTX.sh, tostring(pr.w), tostring(pr.h)))
     end
 
     local function getReaderChrome(rw)
         return rw.chrome or rw._chrome
     end
 
-    -- Center tap opens reader chrome overlay.
-    UIManager:sendEvent(makeTapEvent(sw / 2, sh / 2))
-    pumpUiLoop(function()
+    CTX.UIManager:sendEvent(H.makeTapEvent(CTX.sw / 2, CTX.sh / 2))
+    H.pumpUiLoop(function()
         local ch = getReaderChrome(reader_widget)
         return reader_widget.chrome_visible == true
             or (ch and type(ch.isBarsVisible) == "function" and ch:isBarsVisible())
     end, 2.0)
-    captureScreen("04_reader_chrome.png", {
+    H.captureScreen("04_reader_chrome.png", {
         step = "reader_chrome",
         expected_texts = {},
     })
 
-    -- P0-3: Advance to next page/slot & open 3-Tab reader settings drawer.
     local ch_now = getReaderChrome(reader_widget)
     if ch_now and type(ch_now.hideBars) == "function" then
         ch_now:hideBars()
@@ -772,25 +1152,18 @@ local function runFullMode()
     end
     if type(reader_widget.nextSlot) == "function" then
         pcall(reader_widget.nextSlot, reader_widget)
-        pumpUiLoop(function()
-            if type(reader_widget.isCurrentSlotReady) == "function" then
-                return reader_widget:isCurrentSlotReady()
-            end
-            return (type(reader_widget.getDecodedStashCount) == "function" and reader_widget:getDecodedStashCount() >= 1)
-                or reader_widget._current_bb ~= nil
-        end, 6.0)
-        pumpUiLoop(function() return false end, 0.35)
+        H.pumpUiLoop(function() return H.isReaderReady(reader_widget) end, 6.0)
+        H.pumpUiLoop(function() return false end, 0.35)
     end
 
     ch_now = getReaderChrome(reader_widget)
     if ch_now and type(ch_now.openSettingsDrawer) == "function" then
         pcall(ch_now.openSettingsDrawer, ch_now)
-        pumpUiLoop(function() return false end, 0.3)
-        captureScreen("05_reader_settings_drawer.png", {
+        H.pumpUiLoop(function() return false end, 0.3)
+        H.captureScreen("05_reader_settings_drawer.png", {
             step = "reader_settings_drawer",
             expected_texts = {},
         })
-        -- Verify fixed drawer height on page 3/3 (zero stacked-page ghosting) & live Tab switch repaint
         local sheet = ch_now.active_settings_sheet
         if type(sheet) == "table" and type(sheet.sheet_dimen) == "table" then
             local orig_y = sheet.sheet_dimen.y
@@ -800,27 +1173,27 @@ local function runFullMode()
                 or 1
             if total_p > 1 and type(sheet.setPage) == "function" then
                 sheet:setPage(total_p)
-                pumpUiLoop(function() return false end, 0.25)
+                H.pumpUiLoop(function() return false end, 0.25)
                 assert(sheet.page == total_p, "settings sheet failed to turn to last page")
                 assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
                     string.format("MonoBottomSheet height jumped on page %d: (%d,%d) -> (%d,%d)",
                         sheet.page, orig_y, orig_h, sheet.sheet_dimen.y, sheet.sheet_dimen.h))
-                captureScreen("05b_reader_settings_page3.png", {
+                H.captureScreen("05b_reader_settings_page3.png", {
                     step = "reader_settings_page3",
                     expected_texts = {},
                 })
             end
             if type(ch_now.selectSettingsTab) == "function" then
-                ch_now:selectSettingsTab(1) -- Tab 常规
-                pumpUiLoop(function() return false end, 0.25)
+                ch_now:selectSettingsTab(1)
+                H.pumpUiLoop(function() return false end, 0.25)
                 assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
                     "MonoBottomSheet height jumped switching to 常规 tab")
-                captureScreen("05c_reader_settings_general.png", {
+                H.captureScreen("05c_reader_settings_general.png", {
                     step = "reader_settings_general",
                     expected_texts = { "分段刷新", "每1页", "显示底部页码" },
                 })
-                ch_now:selectSettingsTab(2) -- Tab 色彩滤镜
-                pumpUiLoop(function() return false end, 0.25)
+                ch_now:selectSettingsTab(2)
+                H.pumpUiLoop(function() return false end, 0.25)
                 assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
                     "MonoBottomSheet height jumped switching to 色彩滤镜 tab")
             end
@@ -830,103 +1203,62 @@ local function runFullMode()
         end
     end
 
-    -- Enter quadrant zoom (and apply LUT if supported) to verify rendering.
     if type(reader_widget.enterQuadrantZoom) == "function" then
         pcall(reader_widget.enterQuadrantZoom, reader_widget)
     end
-    pumpUiLoop(function() return false end, 0.25)
-    captureScreen("06_reader_lut_zoom.png", {
+    H.pumpUiLoop(function() return false end, 0.25)
+    H.captureScreen("06_reader_lut_zoom.png", {
         step = "reader_lut_zoom",
         expected_texts = {},
     })
 
-    -- Close manga reader AND detail view back to 6-Tab EinkShell before opening embedded Settings tab.
-    if type(reader_widget.close) == "function" then
-        pcall(reader_widget.close, reader_widget)
-    elseif type(reader_widget.onClose) == "function" then
-        pcall(reader_widget.onClose, reader_widget)
-    else
-        UIManager:close(reader_widget)
-    end
-    pumpUiLoop(function() return UIManager:getTopmostVisibleWidget() ~= reader_widget end, 2.0)
-
+    H.closeWidget(reader_widget)
     if detail_widget and detail_widget ~= shell then
-        if type(detail_widget.onClose) == "function" then
-            pcall(detail_widget.onClose, detail_widget)
-        else
-            UIManager:close(detail_widget)
-        end
-        pumpUiLoop(function() return UIManager:getTopmostVisibleWidget() == shell end, 2.0)
+        H.closeWidget(detail_widget)
     end
 
-    -- Verify 6th Tab embedded Settings page (top status bar + [搜索漫画]/[退出 MangaAlpha] + 账户|显示|插件 + 6-Tab).
     if type(shell.switchTab) == "function" then
         shell:switchTab("settings")
-        pumpUiLoop(function() return shell.active_tab == "settings" end, 2.0)
-        pumpUiLoop(function() return false end, 0.25)
-        captureScreen("07_bookshelf_settings.png", {
+        H.pumpUiLoop(function() return shell.active_tab == "settings" end, 2.0)
+        H.pumpUiLoop(function() return false end, 0.25)
+        H.captureScreen("07_bookshelf_settings.png", {
             step = "bookshelf_settings",
             expected_texts = { "搜索漫画", "退出 MangaAlpha", "账户", "显示", "插件" },
         })
         shell:switchTab("home")
-        pumpUiLoop(function() return shell.active_tab == "home" end, 2.0)
+        H.pumpUiLoop(function() return shell.active_tab == "home" end, 2.0)
     end
 
-    -- P0-3: Online streaming EPUB handoff to native KOReader ReaderUI + return progress check.
-    local epub_book = findDynamicEpubBook()
-    if epub_book ~= nil then
-        groundtruth.epub_book_id = epub_book.id
-        local ok_ep, ep_err = pcall(function()
-            shell:openBook(epub_book, { books = { epub_book }, index = 1 })
-            local ReaderUI = require("apps/reader/readerui")
-            local epub_ready = pumpUiLoop(function()
-                return ReaderUI.instance ~= nil and ReaderUI.instance.document ~= nil
-            end, 20.0)
-            assert(epub_ready, "native ReaderUI did not open streaming EPUB")
-            local epub_texts = {}
-            if is_synthetic_server then
-                appendNonEmptyText(epub_texts, "第一章 起点 — Chapter 1: Beginning")
-                appendNonEmptyText(epub_texts, "English words, 12345 & 日本語テスト。")
-            else
-                appendNonEmptyText(epub_texts, epub_book.name)
-                if type(epub_book.metadata) == "table" then
-                    appendNonEmptyText(epub_texts, epub_book.metadata.title)
-                end
-            end
-            captureScreen("08_epub_reader.png", {
-                step = "epub_reader",
-                expected_texts = epub_texts,
-            })
-            UIManager:close(ReaderUI.instance)
-            pumpUiLoop(function() return ReaderUI.instance == nil end, 5.0)
-            groundtruth.epub_handoff_ok = true
-        end)
-        if not ok_ep then
-            groundtruth.epub_handoff_ok = false
-            groundtruth.epub_handoff_error = tostring(ep_err)
-            error("EPUB native ReaderUI handoff failed: " .. tostring(ep_err))
-        end
-    else
-        groundtruth.epub_handoff_ok = nil
+    -- Special geometry calibration book (4 pages) and special multilingual EPUB book
+    local special_geom_book, special_epub_book = H.findSpecialBooks()
+    if special_geom_book ~= nil then
+        H.runSpecialGeometryJourney(shell, special_geom_book)
+    elseif CFG.special_geom_book_id then
+        error("MA_E2E_SPECIAL_GEOM_BOOK_ID specified (" .. CFG.special_geom_book_id .. ") but book not found")
     end
 
-    -- Trigger diagnostic probe upload over real HTTP.
+    if special_epub_book ~= nil then
+        H.runEpubHandoff(shell, special_epub_book)
+    elseif CFG.special_epub_book_id then
+        error("MA_E2E_SPECIAL_EPUB_BOOK_ID specified (" .. CFG.special_epub_book_id .. ") but book not found")
+    end
+
     local diag = plugin:_getDiag()
     local api_client = plugin:_getApiClient()
     if diag and api_client and type(diag.uploadNow) == "function" then
         local probe_done = false
         local probe_ok = false
-        diag:uploadNow(api_client, "e2e-full-" .. PROFILE, nil, function(ok)
+        diag:uploadNow(api_client, "e2e-full-" .. CFG.profile, nil, function(ok)
             probe_ok = ok == true
             probe_done = true
         end)
-        pumpUiLoop(function() return probe_done end, 10.0)
+        H.pumpUiLoop(function() return probe_done end, 10.0)
         groundtruth.diag_probe_uploaded = probe_ok
     end
 
-    -- P0-2: Only assert /_test/state on synthetic target server (real MangaAlpha server has no /_test/state).
-    if is_synthetic_server then
-        local ok_st, code_st, body_st = realHttpGet(SERVER_URL .. "/_test/state")
+    -- Only assert /_test/state when explicitly running against synthetic server (MA_E2E_IS_SYNTHETIC=1).
+    if CFG.is_synthetic_env then
+        local ok_st, code_st, body_st = H.realHttpGet(CFG.server_url .. "/_test/state")
         assert(ok_st and code_st == 200, "failed to query synthetic /_test/state")
         assert(body_st:find('"forbidden_header_violations":[]', 1, true)
             or body_st:find('"forbidden_header_violations": []', 1, true),
@@ -936,38 +1268,51 @@ local function runFullMode()
     if type(plugin.onExit) == "function" then
         plugin:onExit()
     end
-    PluginLoader:finalize()
+    CTX.PluginLoader:finalize()
 end
 
 local ok_all, err_all = xpcall(function()
-    if E2E_MODE == "selftest" then
+    if CFG.mode == "selftest" then
         runSelfTestMode()
-    elseif E2E_MODE == "full" then
-        runFullMode()
+    elseif CFG.mode == "full" then
+        if CFG.journey_profile == "cage" then
+            runCageMode()
+        else
+            runFullMode()
+        end
     else
-        error("unsupported MA_E2E_MODE: " .. tostring(E2E_MODE))
+        error("unsupported MA_E2E_MODE: " .. tostring(CFG.mode))
     end
 end, debug.traceback)
 
 if not ok_all then
     groundtruth.crash_count = 1
     groundtruth.crash_error = tostring(err_all)
-    pcall(writeJsonFile, OUT_DIR .. "/journey_groundtruth.json", groundtruth)
-    if type(Device.exit) == "function" then
-        pcall(Device.exit, Device)
+    pcall(H.writeJsonFile, CFG.out_dir .. "/journey_groundtruth.json", groundtruth)
+    if type(CTX.Device.exit) == "function" then
+        pcall(CTX.Device.exit, CTX.Device)
     end
-    io.stderr:write("KOREADER E2E FAILED (" .. E2E_MODE .. "):\n" .. tostring(err_all) .. "\n")
+    io.stderr:write("KOREADER E2E FAILED (" .. CFG.mode .. "/" .. CFG.journey_profile .. "):\n" .. tostring(err_all) .. "\n")
     os.exit(1)
 end
 
--- P0-1: Always persist journey_groundtruth.json and flush stdout BEFORE Device:exit() / os.exit(0, false)!
-writeJsonFile(OUT_DIR .. "/journey_groundtruth.json", groundtruth)
+-- Always persist journey_groundtruth.json and flush stdout BEFORE Device:exit() / os.exit(0, false)!
+H.writeJsonFile(CFG.out_dir .. "/journey_groundtruth.json", groundtruth)
 print(string.format(
-    "KOREADER_E2E_OK mode=%s platform=%s profile=%s screen=%dx%d screenshots=%d",
-    E2E_MODE, PLATFORM, PROFILE, sw, sh, #groundtruth.screenshots
+    "KOREADER_E2E_OK mode=%s journey=%s platform=%s profile=%s stack=%s ram_tier=%s swipe=%s screen=%dx%d screenshots=%d",
+    CFG.mode,
+    CFG.journey_profile,
+    CFG.platform,
+    CFG.profile,
+    tostring(CFG.stack_id or "none"),
+    tostring(groundtruth.ram_tier or "unknown"),
+    tostring(groundtruth.swipe_path or "unknown"),
+    CTX.sw,
+    CTX.sh,
+    #groundtruth.screenshots
 ))
-if type(Device.exit) == "function" then
-    pcall(Device.exit, Device)
+if type(CTX.Device.exit) == "function" then
+    pcall(CTX.Device.exit, CTX.Device)
 end
 io.stdout:flush()
 io.stderr:flush()

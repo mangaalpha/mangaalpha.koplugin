@@ -819,6 +819,8 @@ function Storage.saveAuth(auth_fields, opts)
             cfg.auth.insecure_tls = v == true
         elseif k == "server_url" or k == "api_key" then
             cfg.auth[k] = tostring(v)
+        elseif type(v) == "table" then
+            cfg.auth[k] = shallowCopyTable(v)
         elseif type(v) == "string" or type(v) == "boolean" or type(v) == "number" then
             cfg.auth[k] = v
         end
@@ -994,6 +996,18 @@ function Storage.clearTempCache(opts)
         removed_dirs = removed_dirs,
         freed_bytes = freed_bytes,
     }
+end
+
+function Storage.loadOfflineIndex(opts)
+    local path = Storage.getOfflineIndexPath(opts)
+    local data, err = Storage.readLuaTable(path)
+    if not data then
+        if err == "not_found" then
+            return { schema_version = 1, books = {} }, nil
+        end
+        return { schema_version = 1, books = {} }, err
+    end
+    return data, nil
 end
 
 function Storage.loadProgressOutbox(opts)

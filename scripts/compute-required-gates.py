@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--include-release-gates",
         action="store_true",
-        help="Force all 5 release gates and all 4 GCP stages regardless of path diff",
+        help="Force all 5 release gates and all 5 GCP stages regardless of path diff",
     )
     return parser
 
@@ -112,6 +112,16 @@ def compute_report(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             receipts_dir=args.receipts_dir,
             head_ref=head_sha,
         )
+        pending_gates = [
+            g for g in ga.GATE_ORDER
+            if g in set(verification.get("missing_gates") or [])
+        ]
+        pending_gcp_stages = [
+            s for s in ga.GCP_STAGE_ORDER
+            if s in set(verification.get("missing_gcp_stages") or [])
+        ]
+        result["pending_gates"] = pending_gates
+        result["pending_gcp_stages"] = pending_gcp_stages
         result["verification"] = verification
         if not verification["ok"]:
             exit_code = 1
@@ -182,6 +192,9 @@ def format_human(report: dict[str, Any]) -> str:
                 lines.append("  missing gates & authoritative commands:")
                 for gate in missing:
                     lines.append(f"    - {gate}: {report['commands'][gate]}")
+            missing_gcp = verification.get("missing_gcp_stages", [])
+            if missing_gcp:
+                lines.append("  missing GCP stages: " + ", ".join(missing_gcp))
     return "\n".join(lines)
 
 

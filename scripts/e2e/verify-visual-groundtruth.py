@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Zero-dependency pure-stdlib visual groundtruth verifier & manifest builder.
+"""Zero-dependency pure-stdlib visual groundtruth verifier & 9-sheet HD manifest builder.
 
-Recursively scans an E2E screenshot directory for *.png files and
-journey_groundtruth.json / android_groundtruth.json records, decodes every PNG
-using pure Python 3 stdlib (IHDR + CRC32 + concatenated IDAT zlib decompression
-+ exact PNG filter reconstruction for None/Sub/Up/Average/Paeth + Adam7),
-enforces non-blank / color-calibration / fault-injection / selftest-text gates,
-optionally emits a pure-stdlib PNG contact sheet, and writes visual_manifest.json
-compatible with scripts/lib/gate_attestation.py.
+Two-layer verification architecture:
+  1. Machine per-frame layer (`raw_screenshots` + `cgroup_metrics`):
+     - Recursively scans 100% of raw *.png files, journey_groundtruth.json,
+       android_groundtruth.json, and cgroup_metrics.json (skipping generated sheets/).
+     - Decodes every PNG strictly using Python 3 stdlib (IHDR + CRC32 + zlib IDAT
+       + None/Sub/Up/Average/Paeth + Adam7).
+     - Enforces non-blank / non-black / color-calibration (anti-R/B swap) /
+       selftest-text ink / zero-crash / strict per-dir groundtruth.
+     - Enforces cgroup v2 iron-cage metrics when cgroup_metrics.json is present:
+       oom_kill == 0, memory_peak_bytes <= memory_max_bytes, driver_update_count >= 1,
+       base_us_violations == 0, ram_tier == expected_ram_tier, swipe_path == expected_swipe_path.
+  2. AI visual sign-off layer (9 fixed HD <=9-tile contact sheets under <input_dir>/sheets/):
+     - Each tile is >=600px wide (640px) with crisp 2x bitmap font dark header bar.
+     - Full mode records ONLY generated sheets/01..09_*.png in top-level `screenshots`
+       (compatible with scripts/lib/gate_attestation.py) and full raw details in `raw_screenshots`.
+     - Selftest canary mode stays backward-compatible and emits canary_contact_sheet.png.
 """
 
 from __future__ import annotations
@@ -16,6 +25,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+from operator import itemgetter
 import os
 from pathlib import Path
 import struct
@@ -30,6 +40,23 @@ MIN_HEIGHT = 320
 MAX_DIMENSION = 16384
 MIN_NON_WHITE_RATIO = 0.002
 MIN_NON_BLACK_RATIO = 0.002
+
+HD_TILE_WIDTH = 640
+HD_HEADER_HEIGHT = 36
+HD_TILE_PAD = 16
+HD_TILE_BORDER = 2
+
+FIXED_9_SHEET_NAMES: tuple[str, ...] = (
+    "sheets/01_desktop_kindle_entry_6.png",
+    "sheets/02_desktop_kobo_aura_one_78.png",
+    "sheets/03_desktop_scribe_10_portrait.png",
+    "sheets/04_desktop_scribe_10_landscape.png",
+    "sheets/05_desktop_color_eink_7.png",
+    "sheets/06_closed_kobo_3stacks_cage.png",
+    "sheets/07_closed_kindle_2stacks_cage.png",
+    "sheets/08_special_geometry_and_epub.png",
+    "sheets/09_android_kvm_api28_api30.png",
+)
 
 # Fast C-speed 256-byte lookup tables for 8-bit luminance thresholds.
 _NON_WHITE_LUT = bytes(1 if v < 245 else 0 for v in range(256))
@@ -61,6 +88,64 @@ _ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
     (1, 0, 2, 2),
     (0, 1, 1, 2),
 )
+
+# Compact built-in 5x7 ASCII bitmap font (each tuple has 7 rows of 5-bit patterns).
+_FONT_5X7: dict[str, tuple[int, ...]] = {
+    " ": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+    "!": (0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04),
+    "#": (0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00),
+    "%": (0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13),
+    "(": (0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02),
+    ")": (0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08),
+    "+": (0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00),
+    ",": (0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08),
+    "-": (0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00),
+    ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C),
+    "/": (0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10),
+    "0": (0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E),
+    "1": (0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "2": (0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F),
+    "3": (0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E),
+    "4": (0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02),
+    "5": (0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E),
+    "6": (0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E),
+    "7": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08),
+    "8": (0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E),
+    "9": (0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C),
+    ":": (0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00),
+    "=": (0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00),
+    "?": (0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04),
+    "A": (0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "B": (0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E),
+    "C": (0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E),
+    "D": (0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C),
+    "E": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F),
+    "F": (0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10),
+    "G": (0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F),
+    "H": (0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11),
+    "I": (0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E),
+    "J": (0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C),
+    "K": (0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11),
+    "L": (0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F),
+    "M": (0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11),
+    "N": (0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11),
+    "O": (0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "P": (0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10),
+    "Q": (0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D),
+    "R": (0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11),
+    "S": (0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E),
+    "T": (0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+    "U": (0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E),
+    "V": (0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04),
+    "W": (0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11),
+    "X": (0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11),
+    "Y": (0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04),
+    "Z": (0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F),
+    "[": (0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E),
+    "]": (0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E),
+    "_": (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F),
+    "|": (0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+}
 
 
 class PngDecodeError(ValueError):
@@ -129,7 +214,6 @@ class DecodedPng:
             if ct == 4:
                 v = row[x * 4]
                 return v, v, v
-        # Sub-byte bit depths (1, 2, 4) for grayscale (0) or indexed (3)
         ppb = 8 // bd
         byte_val = row[x // ppb]
         shift = 8 - bd - (x % ppb) * bd
@@ -142,6 +226,59 @@ class DecodedPng:
             return self.palette[sample]
         scaled = (sample * 255) // mask
         return scaled, scaled, scaled
+
+    def sample_row_rgb24(self, sy: int, sx_list: list[int], getter: Any) -> bytes:
+        """Fast C-level horizontal nearest-neighbor row sampler returning dw*3 RGB24 bytes."""
+        row = self.rows[sy]
+        ct = self.color_type
+        bd = self.bit_depth
+        dw = len(sx_list)
+        if dw == 0:
+            return b""
+        if bd == 8:
+            if ct == 2:
+                out = bytearray(dw * 3)
+                if dw == 1:
+                    ix = sx_list[0] * 3
+                    out[0:3] = row[ix : ix + 3]
+                else:
+                    out[0::3] = bytes(getter(row[0::3]))
+                    out[1::3] = bytes(getter(row[1::3]))
+                    out[2::3] = bytes(getter(row[2::3]))
+                return bytes(out)
+            if ct == 6:
+                out = bytearray(dw * 3)
+                if dw == 1:
+                    ix = sx_list[0] * 4
+                    out[0:3] = row[ix : ix + 3]
+                else:
+                    out[0::3] = bytes(getter(row[0::4]))
+                    out[1::3] = bytes(getter(row[1::4]))
+                    out[2::3] = bytes(getter(row[2::4]))
+                return bytes(out)
+            if ct == 0:
+                out = bytearray(dw * 3)
+                vals = bytes((row[sx_list[0]],)) if dw == 1 else bytes(getter(row))
+                out[0::3] = vals
+                out[1::3] = vals
+                out[2::3] = vals
+                return bytes(out)
+            if ct == 4:
+                out = bytearray(dw * 3)
+                gray = row[0::2]
+                vals = bytes((gray[sx_list[0]],)) if dw == 1 else bytes(getter(gray))
+                out[0::3] = vals
+                out[1::3] = vals
+                out[2::3] = vals
+                return bytes(out)
+        out = bytearray(dw * 3)
+        for dx, sx in enumerate(sx_list):
+            r, g, b = self.get_rgb(sx, sy)
+            p = dx * 3
+            out[p] = r
+            out[p + 1] = g
+            out[p + 2] = b
+        return bytes(out)
 
     def compute_luma_stats(self) -> tuple[float, float]:
         """Compute exact (non_white_ratio, non_black_ratio) across all pixels."""
@@ -193,7 +330,6 @@ class DecodedPng:
                 r_ch = row[0::step]
                 g_ch = row[1::step]
                 b_ch = row[2::step]
-                # Exact fast path: (77*v + 150*v + 29*v) >> 8 == v for all v in 0..255.
                 if r_ch == g_ch and g_ch == b_ch:
                     non_white += r_ch.translate(nw_lut).count(1)
                     non_black += r_ch.translate(nb_lut).count(1)
@@ -206,7 +342,6 @@ class DecodedPng:
                             non_black += 1
             return non_white / total, non_black / total
 
-        # General fallback for 16-bit or sub-byte bit depths
         for y in range(self.height):
             for x in range(self.width):
                 r, g, b = self.get_rgb(x, y)
@@ -281,7 +416,6 @@ class DecodedPng:
         sum_g = 0
         sum_b = 0
         count = 0
-        # Stride at most 2px for huge blocks while keeping dense coverage.
         sx = 1 if (x1 - x0) <= 128 else 2
         sy = 1 if (y1 - y0) <= 128 else 2
         for py in range(y0, y1, sy):
@@ -523,69 +657,13 @@ def _png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload)) + chunk_type + payload + struct.pack(">I", crc)
 
 
-def write_contact_sheet_png(decoded_items: list[tuple[str, DecodedPng]], out_path: Path) -> None:
-    """Emit a pure-stdlib RGB PNG contact sheet of downsampled screenshots."""
-    if not decoded_items:
-        return
-    tile_w = 240
-    tile_h = 320
-    pad = 12
-    border = 2
-    cols = min(4, len(decoded_items))
-    rows_n = (len(decoded_items) + cols - 1) // cols
-    sheet_w = pad + cols * (tile_w + 2 * border + pad)
-    sheet_h = pad + rows_n * (tile_h + 2 * border + pad)
-
-    bg = (232, 232, 232)
-    border_rgb = (40, 40, 40)
-    canvas = bytearray(bytes(bg) * (sheet_w * sheet_h))
-
-    for idx, (_rel, img) in enumerate(decoded_items):
-        c = idx % cols
-        r = idx // cols
-        ox = pad + c * (tile_w + 2 * border + pad)
-        oy = pad + r * (tile_h + 2 * border + pad)
-
-        # Preserve aspect ratio inside tile_w x tile_h.
-        scale = min(tile_w / float(img.width), tile_h / float(img.height))
-        dw = max(1, int(round(img.width * scale)))
-        dh = max(1, int(round(img.height * scale)))
-        off_x = ox + border + (tile_w - dw) // 2
-        off_y = oy + border + (tile_h - dh) // 2
-
-        # Paint tile border box.
-        for by in range(oy, oy + tile_h + 2 * border):
-            row_base = by * sheet_w * 3
-            if by < oy + border or by >= oy + tile_h + border:
-                for bx in range(ox, ox + tile_w + 2 * border):
-                    p = row_base + bx * 3
-                    canvas[p : p + 3] = bytes(border_rgb)
-            else:
-                for bx in range(ox, ox + border):
-                    p = row_base + bx * 3
-                    canvas[p : p + 3] = bytes(border_rgb)
-                for bx in range(ox + tile_w + border, ox + tile_w + 2 * border):
-                    p = row_base + bx * 3
-                    canvas[p : p + 3] = bytes(border_rgb)
-
-        # Nearest-neighbor downsample into tile interior.
-        for dy in range(dh):
-            sy = min(img.height - 1, int((dy * img.height) / dh))
-            dst_row = (off_y + dy) * sheet_w * 3
-            for dx in range(dw):
-                sx = min(img.width - 1, int((dx * img.width) / dw))
-                pr, pg, pb = img.get_rgb(sx, sy)
-                p = dst_row + (off_x + dx) * 3
-                canvas[p] = pr
-                canvas[p + 1] = pg
-                canvas[p + 2] = pb
-
-    ihdr = struct.pack(">IIBBBBB", sheet_w, sheet_h, 8, 2, 0, 0, 0)
-    comp = zlib.compressobj(level=6)
+def _write_rgb24_canvas_png(canvas: bytearray, width: int, height: int, out_path: Path) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    comp = zlib.compressobj(level=3)
     idat_parts: list[bytes] = []
-    row_stride = sheet_w * 3
+    row_stride = width * 3
     mv = memoryview(canvas)
-    for y in range(sheet_h):
+    for y in range(height):
         chunk = comp.compress(b"\x00" + mv[y * row_stride : (y + 1) * row_stride].tobytes())
         if chunk:
             idat_parts.append(chunk)
@@ -603,6 +681,146 @@ def write_contact_sheet_png(decoded_items: list[tuple[str, DecodedPng]], out_pat
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
     tmp.write_bytes(png_bytes)
     os.replace(tmp, out_path)
+    return png_bytes
+
+
+def _fill_rect_rgb(
+    canvas: bytearray,
+    canvas_w: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    rgb: tuple[int, int, int],
+) -> None:
+    if w <= 0 or h <= 0:
+        return
+    row_bytes = bytes(rgb) * w
+    stride = canvas_w * 3
+    for ry in range(y, y + h):
+        p = ry * stride + x * 3
+        canvas[p : p + w * 3] = row_bytes
+
+
+def _draw_bitmap_text_2x(
+    canvas: bytearray,
+    canvas_w: int,
+    canvas_h: int,
+    x0: int,
+    y0: int,
+    text: str,
+    max_width: int,
+    fg: tuple[int, int, int] = (255, 255, 255),
+) -> None:
+    """Render crisp 2x-scaled 5x7 ASCII text (10x14 glyphs, 12px advance) onto RGB24 canvas."""
+    scale = 2
+    adv = 6 * scale
+    max_chars = max(1, max_width // adv)
+    clean = text.upper()[:max_chars]
+    stride = canvas_w * 3
+    fg_pair = bytes(fg) * scale
+    cx = x0
+    for ch in clean:
+        glyph = _FONT_5X7.get(ch, _FONT_5X7[" "])
+        for row_idx, bits in enumerate(glyph):
+            if bits == 0:
+                continue
+            py = y0 + row_idx * scale
+            for bit_col in range(5):
+                if (bits >> (4 - bit_col)) & 1:
+                    px = cx + bit_col * scale
+                    if 0 <= px and px + scale <= canvas_w:
+                        for dy in range(scale):
+                            ry = py + dy
+                            if 0 <= ry < canvas_h:
+                                p = ry * stride + px * 3
+                                canvas[p : p + scale * 3] = fg_pair
+        cx += adv
+
+
+def write_hd_sheet_png(
+    tiles: list[tuple[str, DecodedPng]],
+    out_path: Path,
+    *,
+    max_cols: int = 3,
+    tile_w: int = HD_TILE_WIDTH,
+) -> tuple[int, int, bytes]:
+    """Render a <=9-tile HD sheet (tile width >=600px, dark header bar, white padding)."""
+    if not tiles:
+        raise ValueError("cannot render HD sheet with 0 tiles")
+
+    cols = min(max_cols, len(tiles))
+    rows_n = (len(tiles) + cols - 1) // cols
+
+    # Preserve aspect ratio while ensuring every tile renders at >=600px width (target tile_w=640).
+    scaled_heights: list[int] = []
+    for _label, img in tiles:
+        sh = int(round(tile_w * (img.height / float(max(1, img.width)))))
+        scaled_heights.append(max(360, min(960, sh)))
+    cell_img_h = max(scaled_heights)
+    cell_total_h = HD_HEADER_HEIGHT + cell_img_h
+
+    pad = HD_TILE_PAD
+    border = HD_TILE_BORDER
+    sheet_w = pad + cols * (tile_w + 2 * border + pad)
+    sheet_h = pad + rows_n * (cell_total_h + 2 * border + pad)
+
+    bg_rgb = (224, 224, 224)
+    border_rgb = (32, 32, 32)
+    header_rgb = (24, 24, 24)
+    white_rgb = (255, 255, 255)
+
+    canvas = bytearray(bytes(bg_rgb) * (sheet_w * sheet_h))
+    stride = sheet_w * 3
+
+    for idx, (label, img) in enumerate(tiles):
+        c = idx % cols
+        r = idx // cols
+        ox = pad + c * (tile_w + 2 * border + pad)
+        oy = pad + r * (cell_total_h + 2 * border + pad)
+
+        # Outer border + white interior + dark label header bar
+        _fill_rect_rgb(canvas, sheet_w, ox, oy, tile_w + 2 * border, cell_total_h + 2 * border, border_rgb)
+        ix = ox + border
+        iy = oy + border
+        _fill_rect_rgb(canvas, sheet_w, ix, iy, tile_w, HD_HEADER_HEIGHT, header_rgb)
+        _fill_rect_rgb(canvas, sheet_w, ix, iy + HD_HEADER_HEIGHT, tile_w, cell_img_h, white_rgb)
+
+        _draw_bitmap_text_2x(
+            canvas,
+            sheet_w,
+            sheet_h,
+            ix + 10,
+            iy + 11,
+            label,
+            tile_w - 20,
+        )
+
+        # Compute aspect-preserving target dimensions inside tile_w x cell_img_h
+        scale = min(tile_w / float(img.width), cell_img_h / float(img.height))
+        dw = max(1, min(tile_w, int(round(img.width * scale))))
+        dh = max(1, min(cell_img_h, int(round(img.height * scale))))
+        off_x = ix + (tile_w - dw) // 2
+        off_y = iy + HD_HEADER_HEIGHT + (cell_img_h - dh) // 2
+
+        sx_list = [min(img.width - 1, (dx * img.width) // dw) for dx in range(dw)]
+        getter = itemgetter(*sx_list) if dw > 1 else None
+        for dy in range(dh):
+            sy = min(img.height - 1, (dy * img.height) // dh)
+            row_rgb = img.sample_row_rgb24(sy, sx_list, getter)
+            p = (off_y + dy) * stride + off_x * 3
+            canvas[p : p + dw * 3] = row_rgb
+
+    png_bytes = _write_rgb24_canvas_png(canvas, sheet_w, sheet_h, out_path)
+    return sheet_w, sheet_h, png_bytes
+
+
+def write_contact_sheet_png(decoded_items: list[tuple[str, DecodedPng]], out_path: Path) -> None:
+    """Emit a pure-stdlib RGB PNG contact sheet (used for selftest canary compatibility)."""
+    if not decoded_items:
+        return
+    tiles = [(f"T{idx + 1} {Path(rel).stem}", img) for idx, (rel, img) in enumerate(decoded_items)]
+    write_hd_sheet_png(tiles, out_path, max_cols=min(4, len(tiles)), tile_w=HD_TILE_WIDTH)
 
 
 def _check_color_calibration(
@@ -662,8 +880,6 @@ def _check_color_calibration(
                     )
         return len(errs) == 0, details, errs
 
-    # Fallback when expect_color_calibration=true without explicit block coordinates:
-    # sample a grid across the image and confirm distinct R, G, and B dominant pixels exist.
     r_dom = g_dom = b_dom = 0
     step_x = max(1, img.width // 160)
     step_y = max(1, img.height // 160)
@@ -727,6 +943,22 @@ def _validate_groundtruth_doc(rel_path: str, doc: Any) -> list[str]:
         if isinstance(crash_events, list) and len(crash_events) > 0:
             errs.append(f"{rel_path}: logcat_summary.crash_events has {len(crash_events)} fatal event(s)")
 
+    exp_ram = doc.get("expected_ram_tier")
+    if isinstance(exp_ram, str) and exp_ram.strip():
+        got_ram = doc.get("ram_tier")
+        if got_ram != exp_ram.strip():
+            errs.append(
+                f"{rel_path}: ram_tier mismatch (expected={exp_ram.strip()!r}, got={got_ram!r})"
+            )
+
+    exp_swipe = doc.get("expected_swipe_path")
+    if isinstance(exp_swipe, str) and exp_swipe.strip():
+        got_swipe = doc.get("swipe_path")
+        if got_swipe != exp_swipe.strip():
+            errs.append(
+                f"{rel_path}: swipe_path mismatch (expected={exp_swipe.strip()!r}, got={got_swipe!r})"
+            )
+
     shots = doc.get("screenshots")
     if isinstance(shots, list):
         for idx, item in enumerate(shots):
@@ -737,6 +969,365 @@ def _validate_groundtruth_doc(rel_path: str, doc: Any) -> list[str]:
     return errs
 
 
+def _validate_cgroup_metrics_doc(
+    rel_path: str,
+    doc: Any,
+    sibling_gt: dict[str, Any] | None,
+) -> list[str]:
+    errs: list[str] = []
+    if not isinstance(doc, dict):
+        return [f"{rel_path}: cgroup_metrics.json root must be an object"]
+
+    oom_kill = doc.get("oom_kill")
+    if not isinstance(oom_kill, int) or isinstance(oom_kill, bool) or oom_kill != 0:
+        errs.append(f"{rel_path}: oom_kill must be 0 (got {oom_kill!r})")
+
+    mem_peak = doc.get("memory_peak_bytes")
+    mem_max = doc.get("memory_max_bytes")
+    if not isinstance(mem_peak, int) or isinstance(mem_peak, bool) or mem_peak <= 0:
+        errs.append(f"{rel_path}: memory_peak_bytes must be a positive integer (got {mem_peak!r})")
+    if not isinstance(mem_max, int) or isinstance(mem_max, bool) or mem_max <= 0:
+        errs.append(f"{rel_path}: memory_max_bytes must be a positive integer (got {mem_max!r})")
+    if (
+        isinstance(mem_peak, int)
+        and not isinstance(mem_peak, bool)
+        and isinstance(mem_max, int)
+        and not isinstance(mem_max, bool)
+        and mem_peak > mem_max
+    ):
+        errs.append(
+            f"{rel_path}: memory_peak_bytes ({mem_peak}) > memory_max_bytes ({mem_max})"
+        )
+
+    drv_updates = doc.get("driver_update_count")
+    if not isinstance(drv_updates, int) or isinstance(drv_updates, bool) or drv_updates < 1:
+        errs.append(
+            f"{rel_path}: driver_update_count must be >= 1 (got {drv_updates!r})"
+        )
+
+    base_us = doc.get("base_us_violations")
+    if not isinstance(base_us, int) or isinstance(base_us, bool) or base_us != 0:
+        errs.append(
+            f"{rel_path}: base_us_violations must be 0 (got {base_us!r})"
+        )
+
+    gt = sibling_gt if isinstance(sibling_gt, dict) else {}
+    exp_ram = doc.get("expected_ram_tier") or gt.get("expected_ram_tier")
+    if isinstance(exp_ram, str) and exp_ram.strip():
+        got_ram = doc.get("ram_tier") or gt.get("ram_tier")
+        if got_ram != exp_ram.strip():
+            errs.append(
+                f"{rel_path}: ram_tier mismatch (expected={exp_ram.strip()!r}, got={got_ram!r})"
+            )
+
+    exp_swipe = doc.get("expected_swipe_path") or gt.get("expected_swipe_path")
+    if isinstance(exp_swipe, str) and exp_swipe.strip():
+        got_swipe = doc.get("swipe_path") or gt.get("swipe_path")
+        if got_swipe != exp_swipe.strip():
+            errs.append(
+                f"{rel_path}: swipe_path mismatch (expected={exp_swipe.strip()!r}, got={got_swipe!r})"
+            )
+
+    return errs
+
+
+def _dedupe_texts(items: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        for t in it.get("expected_texts") or []:
+            if isinstance(t, str) and t and t not in seen:
+                seen.add(t)
+                out.append(t)
+    return out
+
+
+def _select_prioritized(
+    entries: list[dict[str, Any]],
+    limit: int,
+    priority_steps: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    if len(entries) <= limit:
+        return list(entries)
+    picked: list[dict[str, Any]] = []
+    picked_paths: set[str] = set()
+    for pstep in priority_steps:
+        for e in entries:
+            if e["path"] in picked_paths:
+                continue
+            step = str(e.get("step") or "").lower()
+            name = str(e.get("name") or "").lower()
+            if pstep in step or pstep in name:
+                picked.append(e)
+                picked_paths.add(e["path"])
+                break
+        if len(picked) >= limit:
+            return picked[:limit]
+    for e in entries:
+        if e["path"] not in picked_paths:
+            picked.append(e)
+            picked_paths.add(e["path"])
+            if len(picked) >= limit:
+                break
+    return picked[:limit]
+
+
+def _short_step_label(entry: dict[str, Any]) -> str:
+    step = str(entry.get("step") or Path(entry["name"]).stem)
+    short_map = {
+        "bookshelf": "shelf",
+        "android_bookshelf": "shelf",
+        "series_detail": "detail",
+        "android_detail": "detail",
+        "reader_page": "reader",
+        "android_reader": "reader",
+        "reader_page_turn": "turn",
+        "reader_chrome": "chrome",
+        "reader_settings_drawer": "drawer",
+        "reader_settings_page3": "drawer_p3",
+        "reader_settings_general": "drawer_gen",
+        "reader_lut_zoom": "zoom",
+        "bookshelf_settings": "settings",
+        "android_settings": "settings",
+        "epub_reader": "epub",
+        "special_geom_p1_upscale": "p1_upscale",
+        "special_geom_p2_spread": "p2_spread",
+        "special_geom_p3_tall_strip": "p3_strip85",
+        "special_geom_p4_color_cal": "p4_rgbk",
+    }
+    return short_map.get(step, step[:14])
+
+
+def _build_9_hd_sheets(
+    input_dir: Path,
+    raw_entries: list[dict[str, Any]],
+    decoded_by_rel: dict[str, DecodedPng],
+    dir_gt_map: dict[Path, dict[str, Any]],
+    dir_cg_map: dict[Path, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build the fixed 9 HD visual sign-off sheets (sheets/01_*.png .. sheets/09_*.png)."""
+    desktop_specs: tuple[tuple[str, str, str], ...] = (
+        ("sheets/01_desktop_kindle_entry_6.png", "desktop_kindle-entry-6", "kindle-entry-6"),
+        ("sheets/02_desktop_kobo_aura_one_78.png", "desktop_kobo-aura-one-78", "kobo-aura-one-78"),
+        ("sheets/03_desktop_scribe_10_portrait.png", "desktop_kindle-scribe-10-portrait", "kindle-scribe-10-portrait"),
+        ("sheets/04_desktop_scribe_10_landscape.png", "desktop_kindle-scribe-10-landscape", "kindle-scribe-10-landscape"),
+        ("sheets/05_desktop_color_eink_7.png", "desktop_color-eink-7", "color-eink-7"),
+    )
+
+    def _entry_dir_name(e: dict[str, Any]) -> str:
+        parts = Path(e["path"]).parts
+        return parts[0] if len(parts) > 1 else ""
+
+    def _entry_parent(e: dict[str, Any]) -> Path:
+        return (input_dir / e["path"]).parent.resolve()
+
+    def _is_special_geom_entry(e: dict[str, Any]) -> bool:
+        st = str(e.get("step") or "").lower()
+        nm = str(e.get("name") or "").lower()
+        return "special_geom" in st or "special_geom" in nm
+
+    def _stack_badge(e: dict[str, Any]) -> str:
+        p = _entry_parent(e)
+        gt = dir_gt_map.get(p, {})
+        cg = dir_cg_map.get(p, {})
+        bits: list[str] = []
+        mem_max = cg.get("memory_max_bytes")
+        if isinstance(mem_max, int) and mem_max > 0:
+            bits.append(f"{mem_max // (1024 * 1024)}M")
+        tier = cg.get("ram_tier") or gt.get("ram_tier")
+        if isinstance(tier, str) and tier:
+            bits.append(tier)
+        swp = cg.get("swipe_path") or gt.get("swipe_path")
+        if isinstance(swp, str) and swp and swp != "standard":
+            bits.append(swp)
+        return " ".join(bits)
+
+    sheet_entries: list[dict[str, Any]] = []
+
+    def emit_sheet(
+        rel_out: str,
+        selected: list[tuple[str, dict[str, Any]]],
+        *,
+        max_cols: int,
+    ) -> None:
+        if not selected:
+            return
+        render_tiles: list[tuple[str, DecodedPng]] = []
+        tile_meta: list[dict[str, Any]] = []
+        raw_objs: list[dict[str, Any]] = []
+        for idx, (label, entry) in enumerate(selected, start=1):
+            img = decoded_by_rel.get(entry["path"])
+            if img is None:
+                continue
+            numbered_label = f"T{idx} {label}"
+            render_tiles.append((numbered_label, img))
+            tile_meta.append({
+                "tile": f"T{idx}",
+                "label": numbered_label,
+                "raw_path": entry["path"],
+                "sha256": entry["sha256"],
+                "platform": entry.get("platform"),
+                "profile": entry.get("profile"),
+                "step": entry.get("step"),
+            })
+            raw_objs.append(entry)
+        if not render_tiles:
+            return
+        out_path = input_dir / rel_out
+        sw, sh, png_bytes = write_hd_sheet_png(render_tiles, out_path, max_cols=max_cols)
+        sheet_entries.append({
+            "path": rel_out,
+            "name": Path(rel_out).name,
+            "sha256": hashlib.sha256(png_bytes).hexdigest(),
+            "size_bytes": len(png_bytes),
+            "width": sw,
+            "height": sh,
+            "tile_width": HD_TILE_WIDTH,
+            "tile_count": len(tile_meta),
+            "tiles": tile_meta,
+            "expected_texts": _dedupe_texts(raw_objs),
+            "checks_ok": True,
+            "errors": [],
+        })
+
+    # Sheets 01..05: Desktop 5 profiles (<= 9 tiles each, 3 cols)
+    desktop_priority = (
+        "bookshelf",
+        "series_detail",
+        "reader_page",
+        "reader_chrome",
+        "reader_settings_drawer",
+        "reader_settings_page3",
+        "reader_settings_general",
+        "reader_lut_zoom",
+        "bookshelf_settings",
+        "epub_reader",
+    )
+    for rel_out, dir_prefix, prof_name in desktop_specs:
+        group = [
+            e for e in raw_entries
+            if not _is_special_geom_entry(e)
+            and (
+                _entry_dir_name(e) == dir_prefix
+                or (e.get("platform") == "desktop" and e.get("profile") == prof_name)
+            )
+        ]
+        if group:
+            chosen = _select_prioritized(group, 9, desktop_priority)
+            labeled = [
+                (f"{_short_step_label(e)} | {e['width']}x{e['height']}", e)
+                for e in chosen
+            ]
+            emit_sheet(rel_out, labeled, max_cols=3)
+
+    # Sheet 06: Closed Kobo 3 stacks (stack1 + stack2 + stack3, 3x3 = max 9 tiles, up to 3/stack)
+    kobo_stacks = (
+        ("stack1_kobo_mxcfb", "stack1"),
+        ("stack2_kobo_mtk_color", "stack2"),
+        ("stack3_kobo_sunxi_disp", "stack3"),
+    )
+    kobo_tiles: list[tuple[str, dict[str, Any]]] = []
+    cage_kobo_prio = ("bookshelf", "reader_page", "reader_page_turn", "series_detail", "bookshelf_settings")
+    for stack_key, short_tag in kobo_stacks:
+        grp = [
+            e for e in raw_entries
+            if _entry_dir_name(e) == stack_key
+            or e.get("stack_id") == stack_key
+            or e.get("profile") == stack_key
+        ]
+        for e in _select_prioritized(grp, 3, cage_kobo_prio):
+            badge = _stack_badge(e)
+            lbl = f"{short_tag} {_short_step_label(e)}" + (f" | {badge}" if badge else "")
+            kobo_tiles.append((lbl, e))
+    if kobo_tiles:
+        emit_sheet("sheets/06_closed_kobo_3stacks_cage.png", kobo_tiles[:9], max_cols=3)
+
+    # Sheet 07: Closed Kindle 2 stacks (stack4 + stack5, 2x4 = max 8 tiles, up to 4/stack)
+    kindle_stacks = (
+        ("stack4_kindle_softfp_160m", "stack4"),
+        ("stack5_kindle_armhf_mtk", "stack5"),
+    )
+    kindle_tiles: list[tuple[str, dict[str, Any]]] = []
+    cage_kindle_prio = ("bookshelf", "series_detail", "reader_page", "reader_page_turn", "bookshelf_settings")
+    for stack_key, short_tag in kindle_stacks:
+        grp = [
+            e for e in raw_entries
+            if _entry_dir_name(e) == stack_key
+            or e.get("stack_id") == stack_key
+            or e.get("profile") == stack_key
+        ]
+        for e in _select_prioritized(grp, 4, cage_kindle_prio):
+            badge = _stack_badge(e)
+            lbl = f"{short_tag} {_short_step_label(e)}" + (f" | {badge}" if badge else "")
+            kindle_tiles.append((lbl, e))
+    if kindle_tiles:
+        emit_sheet("sheets/07_closed_kindle_2stacks_cage.png", kindle_tiles[:8], max_cols=4)
+
+    # Sheet 08: Special geometry + EPUB + settings version (2x3 = max 6 tiles)
+    special_slots: tuple[tuple[str, tuple[str, ...], str], ...] = (
+        ("p1_upscale", ("special_geom_p1",), "P1 UPSCALE+CROP"),
+        ("p2_spread", ("special_geom_p2",), "P2 WIDE SPREAD"),
+        ("p3_strip", ("special_geom_p3",), "P3 TALL STRIP 85%"),
+        ("p4_rgbk", ("special_geom_p4",), "P4 RGBK COLOR CAL"),
+        ("epub", ("epub_reader", "08_epub"), "EPUB MULTILANG"),
+        ("settings", ("bookshelf_settings", "07_bookshelf_settings"), "SETTINGS VERSION"),
+    )
+    has_any_primary_special = any(
+        any(
+            tok in str(e.get("step") or "").lower() or tok in str(e.get("name") or "").lower()
+            for tok in ("special_geom", "epub_reader", "08_epub")
+        )
+        for e in raw_entries
+    )
+    if has_any_primary_special:
+        special_tiles: list[tuple[str, dict[str, Any]]] = []
+        used_paths: set[str] = set()
+        for slot_key, tokens, label_txt in special_slots:
+            cands = [
+                e for e in raw_entries
+                if e["path"] not in used_paths
+                and any(
+                    tok in str(e.get("step") or "").lower() or tok in str(e.get("name") or "").lower()
+                    for tok in tokens
+                )
+            ]
+            if not cands:
+                continue
+            # Prefer color profile for P4 color cal, and kobo-aura-one-78 / desktop for others.
+            def _rank(item: dict[str, Any]) -> tuple[int, str]:
+                prof = str(item.get("profile") or "")
+                if slot_key == "p4_rgbk":
+                    return (0 if "color" in prof else 1, item["path"])
+                return (0 if "kobo-aura-one-78" in prof else (1 if item.get("platform") == "desktop" else 2), item["path"])
+            cands.sort(key=_rank)
+            chosen = cands[0]
+            used_paths.add(chosen["path"])
+            special_tiles.append((f"{label_txt} | {chosen.get('profile', '')[:14]}", chosen))
+        if special_tiles:
+            emit_sheet("sheets/08_special_geometry_and_epub.png", special_tiles[:6], max_cols=3)
+
+    # Sheet 09: Android KVM API 28 + API 30 (2x4 = max 8 tiles, up to 4 per slot)
+    android_entries = [
+        e for e in raw_entries
+        if e.get("platform") == "android" or _entry_dir_name(e).startswith("android_")
+    ]
+    if android_entries:
+        by_slot: dict[str, list[dict[str, Any]]] = {}
+        for e in android_entries:
+            slot = _entry_dir_name(e) or str(e.get("profile") or "android")
+            by_slot.setdefault(slot, []).append(e)
+        android_prio = ("android_bookshelf", "android_detail", "android_reader", "android_settings")
+        android_tiles: list[tuple[str, dict[str, Any]]] = []
+        for slot_name in sorted(by_slot.keys()):
+            short_slot = slot_name.replace("android_slot-", "").replace("android_", "")
+            for e in _select_prioritized(by_slot[slot_name], 4, android_prio):
+                android_tiles.append((f"{short_slot} {_short_step_label(e)}", e))
+        if android_tiles:
+            emit_sheet("sheets/09_android_kvm_api28_api30.png", android_tiles[:8], max_cols=4)
+
+    return sheet_entries
+
+
 def verify_directory(
     input_dir: Path,
     *,
@@ -744,12 +1335,16 @@ def verify_directory(
     contact_sheet_out: Path | None = None,
     check_selftest_text: bool = False,
     strict: bool = False,
+    require_all_9_sheets: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     input_dir = input_dir.resolve()
     contact_resolved = contact_sheet_out.resolve() if contact_sheet_out is not None else None
+    sheets_dir_resolved = (input_dir / "sheets").resolve()
+    canary_default_resolved = (input_dir / "canary_contact_sheet.png").resolve()
 
     png_files: list[Path] = []
     gt_files: list[Path] = []
+    cg_files: list[Path] = []
 
     if not input_dir.is_dir():
         err_msg = f"input directory not found: {input_dir}"
@@ -761,26 +1356,39 @@ def verify_directory(
             "strict": strict,
             "check_selftest_text": check_selftest_text,
             "screenshot_count": 0,
+            "raw_screenshot_count": 0,
             "groundtruth_count": 0,
             "screenshots": [],
+            "raw_screenshots": [],
             "groundtruth_files": [],
+            "cgroup_metrics": [],
             "errors": [err_msg],
         }
         return False, report
 
     for root, dirs, files in os.walk(input_dir):
-        # Skip isolated plugin staging dirs created by run_koreader_e2e.lua.
-        dirs[:] = sorted(d for d in dirs if d != "_isolated_plugins" and not d.startswith("."))
-        root_path = Path(root)
+        root_path = Path(root).resolve()
+        # Skip isolated plugin staging dirs, hidden dirs, and generated sheets/ dir.
+        dirs[:] = sorted(
+            d for d in dirs
+            if d != "_isolated_plugins"
+            and not d.startswith(".")
+            and (root_path / d).resolve() != sheets_dir_resolved
+        )
         for fname in sorted(files):
             fpath = root_path / fname
-            if contact_resolved is not None and fpath.resolve() == contact_resolved:
+            fres = fpath.resolve()
+            if contact_resolved is not None and fres == contact_resolved:
+                continue
+            if fres == canary_default_resolved:
                 continue
             low = fname.lower()
             if low.endswith(".png"):
                 png_files.append(fpath)
             elif fname in ("journey_groundtruth.json", "android_groundtruth.json"):
                 gt_files.append(fpath)
+            elif fname == "cgroup_metrics.json":
+                cg_files.append(fpath)
 
     global_errors: list[str] = []
     gt_records: list[dict[str, Any]] = []
@@ -798,7 +1406,6 @@ def verify_directory(
             continue
 
         gt_errs = _validate_groundtruth_doc(rel_gt, doc)
-        # Verify referenced screenshots exist on disk.
         if isinstance(doc, dict) and isinstance(doc.get("screenshots"), list):
             for item in doc["screenshots"]:
                 if isinstance(item, dict) and isinstance(item.get("filename"), str):
@@ -808,7 +1415,6 @@ def verify_directory(
                     else:
                         shot_meta_map[(gt_path.parent.resolve(), item["filename"])] = item
         if isinstance(doc, dict):
-            # Merge directory-level groundtruth metadata (prefer journey_groundtruth or merge keys).
             dkey = gt_path.parent.resolve()
             prev = dir_gt_map.get(dkey)
             if prev is None:
@@ -824,8 +1430,41 @@ def verify_directory(
             "mode": doc.get("mode") if isinstance(doc, dict) else None,
             "platform": doc.get("platform") if isinstance(doc, dict) else None,
             "profile": doc.get("profile") if isinstance(doc, dict) else None,
+            "stack_id": doc.get("stack_id") if isinstance(doc, dict) else None,
+            "ram_tier": doc.get("ram_tier") if isinstance(doc, dict) else None,
+            "swipe_path": doc.get("swipe_path") if isinstance(doc, dict) else None,
             "ok": len(gt_errs) == 0,
             "errors": gt_errs,
+        })
+
+    # Validate cgroup_metrics.json records (Fail-Closed on OOM / peak>max / 0 updates / base-us / tier / swipe).
+    cgroup_records: list[dict[str, Any]] = []
+    dir_cg_map: dict[Path, dict[str, Any]] = {}
+    for cg_path in cg_files:
+        rel_cg = cg_path.relative_to(input_dir).as_posix()
+        try:
+            cg_doc = json.loads(cg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            err = f"{rel_cg}: failed to parse JSON: {exc}"
+            global_errors.append(err)
+            cgroup_records.append({"path": rel_cg, "ok": False, "errors": [err]})
+            continue
+        parent_key = cg_path.parent.resolve()
+        if isinstance(cg_doc, dict):
+            dir_cg_map[parent_key] = cg_doc
+        cg_errs = _validate_cgroup_metrics_doc(rel_cg, cg_doc, dir_gt_map.get(parent_key))
+        global_errors.extend(cg_errs)
+        cgroup_records.append({
+            "path": rel_cg,
+            "ok": len(cg_errs) == 0,
+            "oom_kill": cg_doc.get("oom_kill") if isinstance(cg_doc, dict) else None,
+            "memory_peak_bytes": cg_doc.get("memory_peak_bytes") if isinstance(cg_doc, dict) else None,
+            "memory_max_bytes": cg_doc.get("memory_max_bytes") if isinstance(cg_doc, dict) else None,
+            "driver_update_count": cg_doc.get("driver_update_count") if isinstance(cg_doc, dict) else None,
+            "base_us_violations": cg_doc.get("base_us_violations") if isinstance(cg_doc, dict) else None,
+            "ram_tier": cg_doc.get("ram_tier") if isinstance(cg_doc, dict) else None,
+            "swipe_path": cg_doc.get("swipe_path") if isinstance(cg_doc, dict) else None,
+            "errors": cg_errs,
         })
 
     if len(png_files) == 0:
@@ -833,9 +1472,6 @@ def verify_directory(
         if strict:
             global_errors.append(msg)
 
-    # P0-1 Fail-Closed guard: in --strict mode, EVERY directory containing PNG screenshots
-    # MUST also contain a valid journey_groundtruth.json so metadata/expected_texts/color checks
-    # can never silently degrade to empty {}.
     if strict:
         png_dirs = sorted({p.parent.resolve() for p in png_files})
         for pdir in png_dirs:
@@ -850,8 +1486,9 @@ def verify_directory(
                     f"{rel_dir}: journey_groundtruth.json failed to parse or load"
                 )
 
-    screenshot_entries: list[dict[str, Any]] = []
+    raw_screenshot_entries: list[dict[str, Any]] = []
     decoded_for_sheet: list[tuple[str, DecodedPng]] = []
+    decoded_by_rel: dict[str, DecodedPng] = {}
     selftest_text_checked_count = 0
 
     for png_path in png_files:
@@ -887,6 +1524,7 @@ def verify_directory(
             bit_depth = decoded.bit_depth
             color_type = decoded.color_type
             decoded_for_sheet.append((rel_png, decoded))
+            decoded_by_rel[rel_png] = decoded
 
             if width < MIN_WIDTH or height < MIN_HEIGHT:
                 shot_errors.append(
@@ -936,7 +1574,6 @@ def verify_directory(
                     selftest_text_checked_count += 1
                     if shot_meta.get("rendered_text_mismatch") is True or dir_meta.get("rendered_text_mismatch") is True:
                         shot_errors.append(f"{rel_png}: selftest rendered_text_mismatch=true")
-                    # Sample interior central text region (clear of outer border & corner color blocks).
                     tx0 = int(width * 0.05)
                     tx1 = int(width * 0.95)
                     ty0 = int(height * 0.22)
@@ -974,6 +1611,7 @@ def verify_directory(
             "non_black_ratio": round(non_black_ratio, 6),
             "platform": shot_meta.get("platform") or dir_meta.get("platform") or "unknown",
             "profile": shot_meta.get("profile") or dir_meta.get("profile") or "unknown",
+            "stack_id": shot_meta.get("stack_id") or dir_meta.get("stack_id"),
             "step": shot_meta.get("step") or png_path.stem,
             "expected_texts": expected_texts_list,
             "color_calibration_checked": color_cal_checked,
@@ -985,30 +1623,72 @@ def verify_directory(
             entry["color_calibration"] = color_cal_details
         if text_band_info is not None:
             entry["selftest_text_band"] = text_band_info
-        screenshot_entries.append(entry)
+        raw_screenshot_entries.append(entry)
 
     if check_selftest_text and strict and selftest_text_checked_count == 0:
         global_errors.append("--check-selftest-text requested in --strict mode but 0 selftest screenshots found")
 
-    if contact_sheet_out is not None and decoded_for_sheet:
-        write_contact_sheet_png(decoded_for_sheet, contact_sheet_out)
+    gt_modes = {r.get("mode") for r in gt_records if r.get("mode")}
+    is_selftest_mode = check_selftest_text or (len(gt_modes) > 0 and gt_modes == {"selftest"})
+
+    top_screenshots: list[dict[str, Any]]
+    generated_sheets: list[dict[str, Any]] = []
+    emitted_contact_sheet: Path | None = None
+
+    if is_selftest_mode:
+        top_screenshots = raw_screenshot_entries
+        if decoded_for_sheet:
+            target_sheet = contact_sheet_out if contact_sheet_out is not None else (input_dir / "canary_contact_sheet.png")
+            write_contact_sheet_png(decoded_for_sheet, target_sheet)
+            emitted_contact_sheet = target_sheet
+    else:
+        if decoded_by_rel:
+            generated_sheets = _build_9_hd_sheets(
+                input_dir,
+                raw_screenshot_entries,
+                decoded_by_rel,
+                dir_gt_map,
+                dir_cg_map,
+            )
+        if require_all_9_sheets:
+            present_names = {s["path"] for s in generated_sheets}
+            missing_sheets = [name for name in FIXED_9_SHEET_NAMES if name not in present_names]
+            if missing_sheets:
+                global_errors.append(
+                    f"--require-all-9-sheets failed: missing {len(missing_sheets)} sheet(s): "
+                    + ", ".join(missing_sheets)
+                )
+        if generated_sheets:
+            top_screenshots = generated_sheets
+        else:
+            top_screenshots = raw_screenshot_entries
+        if contact_sheet_out is not None and decoded_for_sheet:
+            write_contact_sheet_png(decoded_for_sheet, contact_sheet_out)
+            emitted_contact_sheet = contact_sheet_out
 
     overall_ok = len(global_errors) == 0
     manifest: dict[str, Any] = {
         "schema_version": 2,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "input_dir": str(input_dir),
+        "mode": "selftest" if is_selftest_mode else "full",
         "ok": overall_ok,
         "strict": strict,
+        "require_all_9_sheets": require_all_9_sheets,
         "check_selftest_text": check_selftest_text,
-        "screenshot_count": len(screenshot_entries),
+        "screenshot_count": len(top_screenshots),
+        "raw_screenshot_count": len(raw_screenshot_entries),
+        "sheet_count": len(generated_sheets),
         "groundtruth_count": len(gt_records),
-        "screenshots": screenshot_entries,
+        "cgroup_metrics_count": len(cgroup_records),
+        "screenshots": top_screenshots,
+        "raw_screenshots": raw_screenshot_entries,
         "groundtruth_files": gt_records,
+        "cgroup_metrics": cgroup_records,
         "errors": global_errors,
     }
-    if contact_sheet_out is not None and decoded_for_sheet:
-        manifest["contact_sheet_path"] = str(contact_sheet_out.resolve())
+    if emitted_contact_sheet is not None:
+        manifest["contact_sheet_path"] = str(emitted_contact_sheet.resolve())
 
     if manifest_out is not None:
         manifest_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1024,7 +1704,7 @@ def verify_directory(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Pure-stdlib visual groundtruth verifier and visual_manifest.json generator"
+        description="Pure-stdlib visual groundtruth verifier and 9-sheet HD visual_manifest.json generator"
     )
     parser.add_argument("--input-dir", required=True, help="Directory containing PNG screenshots & groundtruth JSON")
     parser.add_argument(
@@ -1045,7 +1725,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Strict mode: fail on 0 PNGs or missing selftest metadata",
+        help="Strict mode: fail on 0 PNGs or missing per-directory journey_groundtruth.json",
+    )
+    parser.add_argument(
+        "--require-all-9-sheets",
+        action="store_true",
+        help="Fail closed unless all 9 fixed HD sheets (sheets/01..09_*.png) are generated",
     )
     args = parser.parse_args(argv)
 
@@ -1059,12 +1744,13 @@ def main(argv: list[str] | None = None) -> int:
         contact_sheet_out=contact_out,
         check_selftest_text=args.check_selftest_text,
         strict=args.strict,
+        require_all_9_sheets=args.require_all_9_sheets,
     )
 
     if not ok:
         sys.stderr.write(
             f"VISUAL_GROUNDTRUTH_FAILED screenshots={manifest['screenshot_count']} "
-            f"errors={len(manifest['errors'])}\n"
+            f"raw={manifest['raw_screenshot_count']} errors={len(manifest['errors'])}\n"
         )
         for err in manifest["errors"][:40]:
             sys.stderr.write(f"  - {err}\n")
@@ -1072,6 +1758,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"VISUAL_GROUNDTRUTH_OK screenshots={manifest['screenshot_count']} "
+        f"raw={manifest['raw_screenshot_count']} sheets={manifest['sheet_count']} "
         f"groundtruth={manifest['groundtruth_count']} manifest={manifest_out}"
     )
     return 0

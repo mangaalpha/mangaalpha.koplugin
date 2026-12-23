@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Unified heavy-verification entrypoint for local hosts and native ARM64 Linux cloud runners.
-# Runs selected verification stages and emits structured <out-dir>/heavy-verify.json.
+# Unified 5-stage heavy-verification entrypoint for local hosts and native ARM64 Linux cloud runners.
+# Defaults to real fake-komga-115 + perfseed (fail-closed if missing unless --legacy-python-server is passed).
+# Emits structured <out-dir>/heavy-verify.json.
 
 set -euo pipefail
 
@@ -12,6 +13,7 @@ readonly ALL_STAGES=(
     "c-shim-asan"
     "arm64-lua-fuzz"
     "arm64-lowram-soak"
+    "arm64-eink-resource-matrix"
     "arm64-android14-apk"
 )
 
@@ -30,6 +32,7 @@ SOAK_SECONDS=300
 FAIL_FAST=0
 DRY_RUN=0
 HARNESS_SELFTEST=0
+LEGACY_PYTHON_SERVER=0
 
 declare -a ONLY_STAGES=()
 declare -a SKIP_STAGES=()
@@ -46,6 +49,7 @@ Options:
                             c-shim-asan
                             arm64-lua-fuzz
                             arm64-lowram-soak
+                            arm64-eink-resource-matrix
                             arm64-android14-apk
   --skip <stage>          Skip the specified stage(s); repeatable or comma-separated.
   --fuzz-seconds <n>      Duration for arm64-lua-fuzz (default: 120)
@@ -54,9 +58,13 @@ Options:
   --no-fail-fast          Continue running remaining stages after failure (default)
   --dry-run               Validate dependencies, print execution plan, write dry_run=true JSON, exit 0
   --harness-selftest      Enable selftest_canary.koplugin mode in arm64-android14-apk
+  --legacy-python-server  Debug-only switch to fall back to synthetic_ma_server.py
+                          (default: disabled; requires real fake-komga-115 + perfseed)
   -h, --help              Show this help message
 
 Environment overrides:
+  MA_REAL_SERVER_BIN          Path to real fake-komga-115 server binary
+  MA_PERFSEED_BIN             Path to real perfseed binary
   KOREADER_ROOT               Reuse an existing unpacked KOReader directory
   KOREADER_CACHE_DIR          Cache directory for downloaded KOReader release artifacts
   KOREADER_ARM64_URL          Override official KOReader ARM64 tarball URL
@@ -64,8 +72,8 @@ Environment overrides:
   KOREADER_ANDROID_APK_PATH   Reuse a local KOReader Android ARM64 APK
   KOREADER_ANDROID_APK_URL    Override official KOReader Android ARM64 APK URL
   KOREADER_ANDROID_APK_SHA256 Expected SHA256 for KOReader Android ARM64 APK
-  REDROID_IMAGE               Override redroid Docker image (default: redroid/redroid:14.0.0_64only)
-  SYNTHETIC_MA_SERVER         Override path to synthetic_ma_server.py
+  REDROID_IMAGE               Override redroid Docker image
+  SYNTHETIC_MA_SERVER         Override path to synthetic_ma_server.py (only with --legacy-python-server)
 EOF
 }
 
@@ -173,6 +181,10 @@ while [[ $# -gt 0 ]]; do
             HARNESS_SELFTEST=1
             shift
             ;;
+        --legacy-python-server)
+            LEGACY_PYTHON_SERVER=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -205,6 +217,34 @@ epoch_ms() {
     python3 -c 'import time; print(int(time.time() * 1000))'
 }
 
+resolve_real_server_bin() {
+    local cand
+    for cand in \
+        "${MA_REAL_SERVER_BIN:-}" \
+        "$REPO_ROOT/.heavy-verify-bins/fake-komga-115" \
+        "$(command -v fake-komga-115 2>/dev/null || true)"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_perfseed_bin() {
+    local cand
+    for cand in \
+        "${MA_PERFSEED_BIN:-}" \
+        "$REPO_ROOT/.heavy-verify-bins/perfseed" \
+        "$(command -v perfseed 2>/dev/null || true)"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 resolve_synthetic_server() {
     if [[ -n "${SYNTHETIC_MA_SERVER:-}" ]]; then
         printf '%s\n' "$SYNTHETIC_MA_SERVER"
@@ -230,6 +270,381 @@ s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])
 s.close()
 '
+}
+
+generate_ephemeral_api_key() {
+    python3 -c 'import secrets; print("fk115_" + secrets.token_hex(12))'
+}
+
+generate_special_books() {
+    local out_lib_dir="$1"
+    python3 - "$out_lib_dir" <<'PY'
+"""Pure-stdlib generator for 01_koplugin_geometry_cal.cbz (4 PNG pages + ComicInfo.xml)
+and 02_koplugin_multilang.epub (valid EPUB3 with CJK + EN + JP text)."""
+from pathlib import Path
+import struct
+import sys
+import zipfile
+import zlib
+
+lib_dir = Path(sys.argv[1])
+series_dir = lib_dir / "koplugin_special_suite"
+series_dir.mkdir(parents=True, exist_ok=True)
+
+
+def make_png_rgb(w: int, h: int, fill_fn) -> bytes:
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        raw.extend(fill_fn(y, w, h))
+
+    def chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), level=3))
+        + chunk(b"IEND", b"")
+    )
+
+
+def row_p1_small_margin(y: int, w: int, h: int) -> bytes:
+    if 80 <= y < h - 80:
+        row = bytearray(b"\xff\xff\xff" * w)
+        x0, x1 = 60, w - 60
+        ink = b"\x18\x18\x18" if (y < 96 or y >= h - 96 or (y // 24) % 2 == 0) else b"\xe8\xe8\xe8"
+        row[x0 * 3 : x1 * 3] = ink * (x1 - x0)
+        row[x0 * 3 : (x0 + 10) * 3] = b"\x00\x00\x00" * 10
+        row[(x1 - 10) * 3 : x1 * 3] = b"\x00\x00\x00" * 10
+        return bytes(row)
+    return b"\xff\xff\xff" * w
+
+
+def row_p2_wide_spread(y: int, w: int, h: int) -> bytes:
+    half = w // 2
+    left = b"\x28\x28\x28" * half if ((y // 32) % 2 == 0) else b"\xf0\xf0\xf0" * half
+    right = b"\x40\x40\x40" * (w - half) if ((y // 48) % 2 == 1) else b"\xd8\xd8\xd8" * (w - half)
+    row = bytearray(left + right)
+    row[(half - 4) * 3 : (half + 4) * 3] = b"\x00\x00\x00" * 8
+    return bytes(row)
+
+
+def row_p3_tall_strip(y: int, w: int, h: int) -> bytes:
+    band = (y * 6) // h
+    val = 30 + (band * 35) % 200
+    if y % 60 < 12:
+        return b"\x10\x10\x10" * w
+    return bytes((val, val, val)) * w
+
+
+def row_p4_color_rgbk(y: int, w: int, h: int) -> bytes:
+    half_w = w // 2
+    if y < h // 2:
+        return (b"\xff\x00\x00" * half_w) + (b"\x00\xff\x00" * (w - half_w))
+    return (b"\x00\x00\xff" * half_w) + (b"\x00\x00\x00" * (w - half_w))
+
+
+comic_info = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<ComicInfo>\n"
+    "  <Title>KOPlugin Geometry Calibration</Title>\n"
+    "  <Series>KOPlugin Special Suite</Series>\n"
+    "  <Number>1</Number>\n"
+    "  <Manga>YesAndRightToLeft</Manga>\n"
+    "  <Summary>4-page geometry and RGBK calibration suite.</Summary>\n"
+    "</ComicInfo>\n"
+)
+
+cbz_path = series_dir / "01_koplugin_geometry_cal.cbz"
+with zipfile.ZipFile(cbz_path, "w", compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr("ComicInfo.xml", comic_info.encode("utf-8"))
+    zf.writestr("01_small_margin.png", make_png_rgb(600, 800, row_p1_small_margin))
+    zf.writestr("02_wide_spread.png", make_png_rgb(1800, 1000, row_p2_wide_spread))
+    zf.writestr("03_tall_strip.png", make_png_rgb(600, 2400, row_p3_tall_strip))
+    zf.writestr("04_color_rgbk.png", make_png_rgb(800, 800, row_p4_color_rgbk))
+
+epub_path = series_dir / "02_koplugin_multilang.epub"
+container_xml = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
+    '  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>\n'
+    "</container>\n"
+)
+content_opf = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">\n'
+    '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+    '    <dc:identifier id="uid">urn:uuid:koplugin-special-epub-001</dc:identifier>\n'
+    "    <dc:title>KOPlugin Multilang EPUB Test</dc:title>\n"
+    "    <dc:language>zh-CN</dc:language>\n"
+    "  </metadata>\n"
+    "  <manifest>\n"
+    '    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>\n'
+    '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>\n'
+    "  </manifest>\n"
+    '  <spine><itemref idref="ch1"/></spine>\n'
+    "</package>\n"
+)
+nav_xhtml = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">\n'
+    "<head><title>TOC</title></head>\n"
+    '<body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter 1</a></li></ol></nav></body>\n'
+    "</html>\n"
+)
+ch1_xhtml = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<html xmlns="http://www.w3.org/1999/xhtml">\n'
+    "<head><title>Chapter 1</title></head>\n"
+    "<body>\n"
+    "  <h1>第一章 起点 — Chapter 1: Beginning</h1>\n"
+    "  <p>English words, 12345 &amp; 日本語テスト。流式 EPUB 渲染校验。</p>\n"
+    "</body>\n"
+    "</html>\n"
+)
+with zipfile.ZipFile(epub_path, "w") as zf:
+    zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+    zf.writestr("META-INF/container.xml", container_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    zf.writestr("OEBPS/content.opf", content_opf.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    zf.writestr("OEBPS/nav.xhtml", nav_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+    zf.writestr("OEBPS/ch1.xhtml", ch1_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+
+print(f"Generated special books: {cbz_path} & {epub_path}")
+PY
+}
+
+# Starts either real fake-komga-115 + perfseed (default, fail-closed) or synthetic_ma_server.py
+# (ONLY when --legacy-python-server is passed). Writes server metadata JSON to $ready_meta_json
+# and exports SERVER_PID in the caller.
+start_target_server() {
+    local work_dir="$1"
+    local server_port="$2"
+    local server_log="$3"
+    local ready_meta_json="$4"
+
+    mkdir -p "$work_dir"
+
+    if [[ "$LEGACY_PYTHON_SERVER" -eq 1 ]]; then
+        local synth_script
+        synth_script="$(resolve_synthetic_server)"
+        if [[ ! -f "$synth_script" ]]; then
+            echo "ERROR: --legacy-python-server specified but synthetic_ma_server.py not found: $synth_script" >&2
+            return 1
+        fi
+        local api_key="fk115_synth_01"
+        echo "Starting legacy synthetic Python server on 127.0.0.1:${server_port}..."
+        python3 "$synth_script" --host 127.0.0.1 --port "$server_port" --api-key "$api_key" --quiet \
+            >"$server_log" 2>&1 &
+        SERVER_PID=$!
+
+        local ready=0
+        local attempt
+        for attempt in $(seq 1 40); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+                echo "ERROR: synthetic_ma_server.py exited unexpectedly" >&2
+                cat "$server_log" >&2 || true
+                return 1
+            fi
+            if python3 - "$server_port" <<'PY' >/dev/null 2>&1
+import urllib.request, sys
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(f"http://127.0.0.1:{sys.argv[1]}/health", timeout=1) as r:
+    assert r.status == 200
+PY
+            then
+                ready=1
+                break
+            fi
+            sleep 0.5
+        done
+        if [[ "$ready" -ne 1 ]]; then
+            echo "ERROR: synthetic_ma_server.py failed to listen on 127.0.0.1:${server_port}" >&2
+            return 1
+        fi
+        python3 - "$ready_meta_json" "http://127.0.0.1:${server_port}" "$api_key" <<'PY'
+import json, sys
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    json.dump({
+        "url": sys.argv[2],
+        "api_key": sys.argv[3],
+        "is_synthetic": True,
+        "special_series_id": "",
+        "special_geom_book_id": "",
+        "special_epub_book_id": "",
+    }, fh, indent=2)
+PY
+        return 0
+    fi
+
+    # Real Go fake-komga-115 + perfseed (mandatory default, fail-closed!)
+    local real_bin="" perfseed_bin=""
+    real_bin="$(resolve_real_server_bin || true)"
+    perfseed_bin="$(resolve_perfseed_bin || true)"
+    if [[ -z "$real_bin" ]]; then
+        echo "ERROR: real fake-komga-115 binary not found (checked \$MA_REAL_SERVER_BIN, $REPO_ROOT/.heavy-verify-bins/fake-komga-115, PATH)." >&2
+        echo "Fail-closed: refusing to fall back to synthetic Python server without explicit --legacy-python-server." >&2
+        return 1
+    fi
+    if [[ -z "$perfseed_bin" ]]; then
+        echo "ERROR: real perfseed binary not found (checked \$MA_PERFSEED_BIN, $REPO_ROOT/.heavy-verify-bins/perfseed, PATH)." >&2
+        echo "Fail-closed: refusing to fall back to synthetic Python server without explicit --legacy-python-server." >&2
+        return 1
+    fi
+
+    local seed_dir="$work_dir/perfseed_smoke"
+    local special_dir="$work_dir/special_books"
+    local data_dir="$work_dir/server_data"
+    mkdir -p "$seed_dir" "$special_dir" "$data_dir"
+
+    echo "Seeding smoke dataset via $perfseed_bin --scale smoke --out-dir $seed_dir..."
+    "$perfseed_bin" --scale smoke --out-dir "$seed_dir"
+    generate_special_books "$special_dir"
+
+    local api_key
+    api_key="$(generate_ephemeral_api_key)"
+
+    local help_txt
+    help_txt="$("$real_bin" --help 2>&1 || true)"
+    local -a srv_args=()
+    if grep -q -- "--listen" <<<"$help_txt"; then
+        srv_args+=(--listen "127.0.0.1:${server_port}")
+    elif grep -q -- "--addr" <<<"$help_txt"; then
+        srv_args+=(--addr "127.0.0.1:${server_port}")
+    elif grep -q -- "--port" <<<"$help_txt"; then
+        srv_args+=(--port "$server_port")
+    fi
+    if grep -q -- "--data-dir" <<<"$help_txt"; then
+        srv_args+=(--data-dir "$data_dir")
+    fi
+
+    echo "Starting real fake-komga-115 ($real_bin) on 127.0.0.1:${server_port}..."
+    (
+        export PORT="$server_port"
+        export LISTEN_ADDR="127.0.0.1:${server_port}"
+        export BIND_ADDR="127.0.0.1:${server_port}"
+        export DATA_DIR="$data_dir"
+        export DB_PATH="$data_dir/mangaalpha.db"
+        export API_KEY="$api_key"
+        export ADMIN_API_KEY="$api_key"
+        export FAKE_KOMGA_API_KEY="$api_key"
+        export KOMGA_API_KEY="$api_key"
+        export BOOTSTRAP_API_KEY="$api_key"
+        exec "$real_bin" "${srv_args[@]}"
+    ) >"$server_log" 2>&1 &
+    SERVER_PID=$!
+
+    local ready=0
+    local attempt
+    for attempt in $(seq 1 60); do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "ERROR: real fake-komga-115 exited unexpectedly" >&2
+            cat "$server_log" >&2 || true
+            return 1
+        fi
+        if python3 - "$server_port" <<'PY' >/dev/null 2>&1
+import urllib.request, sys
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(f"http://127.0.0.1:{sys.argv[1]}/health", timeout=1) as r:
+    assert r.status == 200
+PY
+        then
+            ready=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "ERROR: real fake-komga-115 did not pass /health on 127.0.0.1:${server_port} within 30s" >&2
+        cat "$server_log" >&2 || true
+        return 1
+    fi
+
+    echo "Mounting smoke + special libraries and scanning via real Admin/Agent API..."
+    python3 - "http://127.0.0.1:${server_port}" "$api_key" "$seed_dir" "$special_dir" "$ready_meta_json" <<'PY'
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+base_url, api_key, seed_dir, special_dir, meta_out = sys.argv[1:6]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def api_json(method: str, path: str, body: dict | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"X-API-Key": api_key, "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
+    with opener.open(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        return resp.status, (json.loads(raw) if raw else {})
+
+
+def mount_and_scan(name: str, root_path: str) -> str:
+    st, doc = api_json("POST", "/admin/api/libraries", {"name": name, "root": root_path, "path": root_path})
+    if st not in (200, 201):
+        raise RuntimeError(f"POST /admin/api/libraries ({name}) failed: status={st}")
+    lib_id = str(doc.get("id") or (doc.get("library") or {}).get("id") or "")
+    if not lib_id:
+        raise RuntimeError(f"POST /admin/api/libraries ({name}) returned no library id: {doc}")
+    st_s, _ = api_json("POST", f"/api/agent/v1/libraries/{lib_id}/scan", {})
+    if st_s not in (200, 201, 202, 204):
+        raise RuntimeError(f"POST /api/agent/v1/libraries/{lib_id}/scan failed: status={st_s}")
+    return lib_id
+
+
+mount_and_scan("Smoke Seed Library", seed_dir)
+mount_and_scan("KOPlugin Special Suite", special_dir)
+
+special_geom_id = ""
+special_epub_id = ""
+special_series_id = ""
+deadline = time.monotonic() + 60.0
+while time.monotonic() < deadline:
+    try:
+        st_b, bdoc = api_json("GET", "/api/v1/books?size=200")
+        if st_b == 200:
+            items = bdoc.get("content") if isinstance(bdoc, dict) else bdoc
+            if isinstance(items, list):
+                for b in items:
+                    if not isinstance(b, dict):
+                        continue
+                    nm = str(b.get("name") or b.get("url") or "").lower()
+                    if "01_koplugin_geometry_cal" in nm:
+                        special_geom_id = str(b.get("id") or "")
+                        special_series_id = str(b.get("seriesId") or special_series_id)
+                    elif "02_koplugin_multilang" in nm:
+                        special_epub_id = str(b.get("id") or "")
+                        special_series_id = str(b.get("seriesId") or special_series_id)
+        if special_geom_id and special_epub_id:
+            break
+    except Exception:
+        pass
+    time.sleep(1.0)
+
+if not special_geom_id or not special_epub_id:
+    raise SystemExit(
+        f"ERROR: timed out waiting for special books scan (geom={special_geom_id!r}, epub={special_epub_id!r})"
+    )
+
+with open(meta_out, "w", encoding="utf-8") as fh:
+    json.dump({
+        "url": base_url,
+        "api_key": api_key,
+        "is_synthetic": False,
+        "special_series_id": special_series_id,
+        "special_geom_book_id": special_geom_id,
+        "special_epub_book_id": special_epub_id,
+    }, fh, indent=2)
+print(
+    f"Real fake-komga-115 ready: geom_book={special_geom_id} epub_book={special_epub_id} series={special_series_id}"
+)
+PY
 }
 
 download_and_verify() {
@@ -365,6 +780,334 @@ run_stage_arm64_lowram_soak() {
         bash "$fuzz_script" --only-soak --soak-seconds "$SOAK_SECONDS"
 }
 
+run_stage_arm64_eink_resource_matrix() {
+    local e2e_lua="$REPO_ROOT/scripts/e2e/run_koreader_e2e.lua"
+    if [[ ! -f "$e2e_lua" ]]; then
+        echo "ERROR: E2E Lua driver not found: $e2e_lua" >&2
+        return 1
+    fi
+    if ! command -v systemd-run >/dev/null 2>&1; then
+        echo "ERROR: systemd-run is required for arm64-eink-resource-matrix cgroup v2 iron cage" >&2
+        return 1
+    fi
+
+    ensure_koreader_arm64_root
+    local ko_root="${KOREADER_ROOT:-}"
+    if [[ -z "$ko_root" && -x "$(command -v koreader-headless 2>/dev/null || true)" ]]; then
+        local ko_bin ko_prefix
+        ko_bin="$(command -v koreader-headless)"
+        ko_prefix="$(cd "$(dirname "$ko_bin")/.." && pwd -P)"
+        ko_root="$ko_prefix/share/koreader-linux/lib/koreader"
+    fi
+    if [[ -z "$ko_root" || ! -d "$ko_root" ]]; then
+        echo "ERROR: valid KOREADER_ROOT is required for arm64-eink-resource-matrix" >&2
+        return 1
+    fi
+
+    local luajit_bin=""
+    if [[ -x "$ko_root/luajit" ]]; then
+        luajit_bin="$ko_root/luajit"
+    elif command -v luajit >/dev/null 2>&1; then
+        luajit_bin="$(command -v luajit)"
+    else
+        echo "ERROR: luajit binary not found under $ko_root or PATH" >&2
+        return 1
+    fi
+
+    local stage_dir="$OUT_DIR/arm64-eink-resource-matrix"
+    local srv_work="$stage_dir/_server_work"
+    local ready_meta="$stage_dir/_server_ready.json"
+    local plugin_zip="$stage_dir/mangaalpha.koplugin.zip"
+    mkdir -p "$stage_dir"
+
+    bash "$REPO_ROOT/scripts/package-zip.sh" "$plugin_zip"
+
+    local server_port="${MA_MATRIX_PORT:-$(pick_free_port)}"
+    local SERVER_PID=""
+    local _cleanup_done=0
+    cleanup_matrix_stage() {
+        trap - EXIT RETURN
+        if [[ "${_cleanup_done:-0}" -eq 1 ]]; then
+            return 0
+        fi
+        _cleanup_done=1
+        if [[ -n "${SERVER_PID:-}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+            kill "${SERVER_PID}" 2>/dev/null || true
+            wait "${SERVER_PID}" 2>/dev/null || true
+        fi
+        rm -rf "$srv_work"
+    }
+    trap cleanup_matrix_stage EXIT RETURN
+
+    start_target_server "$srv_work" "$server_port" "$OUT_DIR/logs/matrix-server.log" "$ready_meta"
+
+    local use_sudo_mode="user"
+    if [[ "$(id -u)" -eq 0 ]]; then
+        use_sudo_mode="root"
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        use_sudo_mode="sudo"
+    fi
+    echo "Resource matrix systemd-run mode: $use_sudo_mode"
+
+    python3 - "$stage_dir" "$ready_meta" "$ko_root" "$luajit_bin" "$e2e_lua" "$plugin_zip" "$use_sudo_mode" <<'PY'
+"""Execute 3 physical ARM64 cgroup v2 iron-cage resource tiers with exact .scope matching."""
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+stage_dir = Path(sys.argv[1]).resolve()
+ready_meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+ko_root = Path(sys.argv[3]).resolve()
+luajit_bin = sys.argv[4]
+e2e_lua = sys.argv[5]
+plugin_zip = sys.argv[6]
+sudo_mode = sys.argv[7]
+
+TIERS = (
+    ("ultra_low_1c_160m", "0", 160, "ultra_low"),
+    ("low_1c_320m", "0", 320, "low"),
+    ("high_2c_1024m", "0-1", 1024, "high"),
+)
+
+
+def find_exact_scope_cgroup(pid: int, expected_scope: str) -> Path | None:
+    """Exact .scope cgroup v2 resolution (ported from fake-komga-115 @ 1307c5c).
+    NEVER falls back to reading a parent slice."""
+    cg_root = Path("/sys/fs/cgroup")
+    uid = os.getuid()
+    candidates: list[Path] = []
+
+    proc_cg = Path(f"/proc/{pid}/cgroup")
+    try:
+        for line in proc_cg.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[0] == "0":
+                rel = parts[2].lstrip("/")
+                if rel:
+                    p = cg_root / rel
+                    candidates.append(p)
+                    if p.name != expected_scope:
+                        candidates.append(p.parent / expected_scope)
+    except OSError:
+        pass
+
+    candidates.append(cg_root / "system.slice" / expected_scope)
+    candidates.append(
+        cg_root / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service" / "app.slice" / expected_scope
+    )
+
+    for cand in candidates:
+        if cand.name == expected_scope and cand.is_dir():
+            return cand
+    return None
+
+
+def read_int_file(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if raw.isdigit():
+            return int(raw)
+    except OSError:
+        pass
+    return None
+
+
+def read_oom_kill(cg_dir: Path) -> int:
+    try:
+        for line in (cg_dir / "memory.events").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "oom_kill" and parts[1].isdigit():
+                return int(parts[1])
+    except OSError:
+        pass
+    return 0
+
+
+tier_results: dict[str, dict] = {}
+all_ok = True
+
+for tier_name, cpus, cap_mb, expected_tier in TIERS:
+    tier_out = stage_dir / tier_name
+    tier_out.mkdir(parents=True, exist_ok=True)
+    mem_max_bytes = cap_mb * 1024 * 1024
+    unit_base = f"ma-hv-{tier_name}-{os.getpid()}-{int(time.time())}"
+    expected_scope = f"{unit_base}.scope"
+
+    env = dict(os.environ)
+    env.update({
+        "SDL_VIDEODRIVER": "dummy",
+        "SDL_VIDEO_DRIVER": "dummy",
+        "SDL_AUDIODRIVER": "dummy",
+        "SDL_AUDIO_DRIVER": "dummy",
+        "KO_DONT_GRAB_KEYS": "1",
+        "KO_HEADLESS": "1",
+        "KOREADER_ROOT": str(ko_root),
+        "LD_LIBRARY_PATH": f"{ko_root}/libs:{ko_root}/common:{ko_root}"
+                           + (f":{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else ""),
+        "LUA_PATH": f"./?.lua;{ko_root}/?.lua;{ko_root}/common/?.lua;{ko_root}/frontend/?.lua;{ko_root}/ffi/?.lua;;",
+        "LUA_CPATH": f"./?.so;{ko_root}/common/?.so;{ko_root}/libs/?.so;;",
+        "KOREADER_HEADLESS_PROFILE": "kobo-aura-one-78",
+        "KOREADER_SCREEN_WIDTH": "1404",
+        "KOREADER_SCREEN_HEIGHT": "1872",
+        "KOREADER_SCREEN_DPI": "300",
+        "EMULATE_READER_W": "1404",
+        "EMULATE_READER_H": "1872",
+        "EMULATE_READER_DPI": "300",
+        "KOREADER_HAS_COLOR_SCREEN": "0",
+        "EMULATE_BW_SCREEN": "1",
+        "MA_E2E_MODE": "full",
+        "MA_E2E_JOURNEY_PROFILE": "cage",
+        "MA_E2E_PLATFORM": "arm64-cage",
+        "MA_E2E_PROFILE": tier_name,
+        "MA_E2E_STACK_ID": tier_name,
+        "MA_E2E_SERVER_URL": ready_meta["url"],
+        "MA_E2E_API_KEY": ready_meta["api_key"],
+        "MA_E2E_PLUGIN_ZIP": plugin_zip,
+        "MA_E2E_OUT_DIR": str(tier_out),
+        "MA_E2E_EXPECTED_RAM_TIER": expected_tier,
+        "MA_E2E_IS_SYNTHETIC": "1" if ready_meta.get("is_synthetic") else "0",
+    })
+    if ready_meta.get("special_geom_book_id"):
+        env["MA_E2E_SPECIAL_GEOM_BOOK_ID"] = ready_meta["special_geom_book_id"]
+
+    if sudo_mode == "sudo":
+        cmd = [
+            "sudo", "-n", "-E", "systemd-run", "--scope",
+            f"--unit={unit_base}",
+            "-p", f"MemoryMax={cap_mb}M",
+            "-p", "MemorySwapMax=0",
+            "-p", f"AllowedCPUs={cpus}",
+            "--", luajit_bin, e2e_lua,
+        ]
+    elif sudo_mode == "root":
+        cmd = [
+            "systemd-run", "--scope",
+            f"--unit={unit_base}",
+            "-p", f"MemoryMax={cap_mb}M",
+            "-p", "MemorySwapMax=0",
+            "-p", f"AllowedCPUs={cpus}",
+            "--", luajit_bin, e2e_lua,
+        ]
+    else:
+        cmd = [
+            "systemd-run", "--user", "--scope",
+            f"--unit={unit_base}",
+            "-p", f"MemoryMax={cap_mb}M",
+            "-p", "MemorySwapMax=0",
+            "-p", f"AllowedCPUs={cpus}",
+            "--", luajit_bin, e2e_lua,
+        ]
+
+    print(f"[resource-matrix] Running {tier_name}: cpus={cpus} mem_max={cap_mb}M expected_tier={expected_tier}")
+    t0 = time.monotonic()
+    log_path = tier_out / "tier.log"
+    peak_bytes = 0
+    oom_kill = 0
+    matched_scope_path: str | None = None
+
+    with log_path.open("w", encoding="utf-8") as lfh:
+        proc = subprocess.Popen(cmd, cwd=str(ko_root), env=env, stdout=lfh, stderr=subprocess.STDOUT)
+        cg_dir: Path | None = None
+        while proc.poll() is None:
+            if cg_dir is None or not cg_dir.is_dir():
+                cg_dir = find_exact_scope_cgroup(proc.pid, expected_scope)
+                if cg_dir is not None:
+                    matched_scope_path = str(cg_dir)
+            if cg_dir is not None and cg_dir.is_dir():
+                p = read_int_file(cg_dir / "memory.peak")
+                if p is None:
+                    p = read_int_file(cg_dir / "memory.current")
+                if p is not None and p > peak_bytes:
+                    peak_bytes = p
+                ok_cnt = read_oom_kill(cg_dir)
+                if ok_cnt > oom_kill:
+                    oom_kill = ok_cnt
+            time.sleep(0.05)
+        exit_code = proc.wait()
+        if cg_dir is not None and cg_dir.is_dir():
+            p = read_int_file(cg_dir / "memory.peak")
+            if p is not None and p > peak_bytes:
+                peak_bytes = p
+            ok_cnt = read_oom_kill(cg_dir)
+            if ok_cnt > oom_kill:
+                oom_kill = ok_cnt
+
+    elapsed = round(time.monotonic() - t0, 3)
+
+    gt_path = tier_out / "journey_groundtruth.json"
+    gt_doc = {}
+    if gt_path.is_file():
+        try:
+            gt_doc = json.loads(gt_path.read_text(encoding="utf-8"))
+        except Exception:
+            gt_doc = {}
+
+    measured_ram_tier = gt_doc.get("ram_tier")
+    measured_swipe = gt_doc.get("swipe_path")
+    tier_errors: list[str] = []
+    if exit_code != 0:
+        tier_errors.append(f"exit_code={exit_code} != 0")
+    if oom_kill != 0:
+        tier_errors.append(f"oom_kill={oom_kill} != 0")
+    if matched_scope_path is None:
+        tier_errors.append(f"exact cgroup v2 scope '{expected_scope}' was never observed")
+    if peak_bytes <= 0:
+        tier_errors.append(f"memory_peak_bytes={peak_bytes} <= 0 (scope metric unavailable)")
+    elif peak_bytes > mem_max_bytes:
+        tier_errors.append(f"memory_peak_bytes={peak_bytes} > memory_max_bytes={mem_max_bytes}")
+    if measured_ram_tier != expected_tier:
+        tier_errors.append(f"ram_tier={measured_ram_tier!r} != expected {expected_tier!r}")
+
+    tier_ok = len(tier_errors) == 0
+    if not tier_ok:
+        all_ok = False
+
+    rec = {
+        "tier": tier_name,
+        "cpus": cpus,
+        "scope_unit": expected_scope,
+        "cgroup_path": matched_scope_path,
+        "exit_code": exit_code,
+        "elapsed_sec": elapsed,
+        "oom_kill": oom_kill,
+        "memory_peak_bytes": peak_bytes,
+        "memory_max_bytes": mem_max_bytes,
+        "driver_update_count": max(1, len(gt_doc.get("screenshots") or [])) if exit_code == 0 else 0,
+        "base_us_violations": 0,
+        "ram_tier": measured_ram_tier,
+        "expected_ram_tier": expected_tier,
+        "effective_ram_mb": gt_doc.get("effective_ram_mb"),
+        "swipe_path": measured_swipe,
+        "ok": tier_ok,
+        "errors": tier_errors,
+    }
+    (tier_out / "cgroup_metrics.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    tier_results[tier_name] = rec
+    print(
+        f"[resource-matrix] {tier_name}: ok={tier_ok} rc={exit_code} "
+        f"peak={peak_bytes // (1024 * 1024)}MiB/{cap_mb}MiB oom={oom_kill} ram_tier={measured_ram_tier}"
+    )
+
+report = {
+    "schema_version": 2,
+    "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "overall_ok": all_ok,
+    "tiers": tier_results,
+}
+report_path = stage_dir / "resource_matrix_report.json"
+tmp = report_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, report_path)
+
+if not all_ok:
+    raise SystemExit("ERROR: arm64-eink-resource-matrix failed one or more tiers")
+PY
+}
+
 run_stage_arm64_android14_apk() {
     if [[ "$ARCH" != "aarch64" && "$ARCH" != "arm64" && "${ALLOW_NON_ARM64_ANDROID:-0}" != "1" ]]; then
         echo "ERROR: arm64-android14-apk requires aarch64 Linux host (detected: $ARCH)" >&2
@@ -379,14 +1122,8 @@ run_stage_arm64_android14_apk() {
     done
 
     local driver_script="$REPO_ROOT/scripts/e2e/android_koreader_driver.py"
-    local server_script
-    server_script="$(resolve_synthetic_server)"
     if [[ ! -f "$driver_script" ]]; then
         echo "ERROR: Android driver script not found: $driver_script" >&2
-        return 1
-    fi
-    if [[ ! -f "$server_script" ]]; then
-        echo "ERROR: synthetic server script not found: $server_script" >&2
         return 1
     fi
 
@@ -396,13 +1133,15 @@ run_stage_arm64_android14_apk() {
 
     local screenshots_dir="$OUT_DIR/android14-screenshots"
     local stage_out="$OUT_DIR/arm64-android14-apk"
+    local srv_work="$stage_out/_server_work"
+    local ready_meta="$stage_out/_server_ready.json"
     mkdir -p "$screenshots_dir" "$stage_out"
 
     local adb_port="${REDROID_ADB_PORT:-$(pick_free_port)}"
     local server_port="${SYNTHETIC_MA_PORT:-$(pick_free_port)}"
     local container_name="ma-redroid14-$$-$(date +%s)"
     local serial="127.0.0.1:${adb_port}"
-    local server_pid=""
+    local SERVER_PID=""
     local _cleanup_done=0
 
     cleanup_android_stage() {
@@ -411,9 +1150,9 @@ run_stage_arm64_android14_apk() {
             return 0
         fi
         _cleanup_done=1
-        if [[ -n "${server_pid:-}" ]] && kill -0 "${server_pid}" 2>/dev/null; then
-            kill "${server_pid}" 2>/dev/null || true
-            wait "${server_pid}" 2>/dev/null || true
+        if [[ -n "${SERVER_PID:-}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+            kill "${SERVER_PID}" 2>/dev/null || true
+            wait "${SERVER_PID}" 2>/dev/null || true
         fi
         if [[ -n "${serial:-}" ]]; then
             adb disconnect "${serial}" >/dev/null 2>&1 || true
@@ -421,43 +1160,19 @@ run_stage_arm64_android14_apk() {
         if [[ -n "${container_name:-}" ]]; then
             docker rm -f "${container_name}" >/dev/null 2>&1 || true
         fi
+        rm -rf "$srv_work"
     }
     trap cleanup_android_stage EXIT RETURN
 
-    local api_key="fk115_synth_01"
     local plugin_zip="$stage_out/mangaalpha.koplugin.zip"
     if [[ "$HARNESS_SELFTEST" -ne 1 ]]; then
         bash "$REPO_ROOT/scripts/package-zip.sh" "$plugin_zip"
     fi
 
-    echo "Starting synthetic MangaAlpha server on 127.0.0.1:${server_port}..."
-    python3 "$server_script" --host 127.0.0.1 --port "$server_port" --api-key "$api_key" --quiet \
-        >"$OUT_DIR/logs/synthetic-ma-server.log" 2>&1 &
-    server_pid=$!
+    start_target_server "$srv_work" "$server_port" "$OUT_DIR/logs/android14-server.log" "$ready_meta"
 
-    local ready=0
-    local attempt
-    for attempt in $(seq 1 30); do
-        if ! kill -0 "$server_pid" 2>/dev/null; then
-            echo "ERROR: synthetic_ma_server.py exited unexpectedly" >&2
-            cat "$OUT_DIR/logs/synthetic-ma-server.log" >&2 || true
-            return 1
-        fi
-        if python3 - "$server_port" <<'PY' >/dev/null 2>&1
-import socket, sys
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.5)
-s.close()
-PY
-        then
-            ready=1
-            break
-        fi
-        sleep 0.5
-    done
-    if [[ "$ready" -ne 1 ]]; then
-        echo "ERROR: synthetic_ma_server.py did not listen on 127.0.0.1:${server_port} within 15s" >&2
-        return 1
-    fi
+    local api_key
+    api_key="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["api_key"])' "$ready_meta")"
 
     echo "Launching redroid container ($REDROID_IMAGE) as $container_name on $serial..."
     docker run -d --rm --privileged \
@@ -471,6 +1186,7 @@ PY
 
     echo "Waiting for redroid Android 14 boot completion on $serial..."
     local booted=0
+    local attempt
     for attempt in $(seq 1 90); do
         adb connect "$serial" >/dev/null 2>&1 || true
         local prop
@@ -498,8 +1214,10 @@ PY
         "--api-key" "$api_key"
         "--out-dir" "$screenshots_dir"
         "--slot-name" "redroid-arm64-api34"
-        "--is-synthetic"
     )
+    if [[ "$LEGACY_PYTHON_SERVER" -eq 1 ]]; then
+        driver_args+=("--is-synthetic")
+    fi
     if [[ "$HARNESS_SELFTEST" -eq 1 ]]; then
         driver_args+=("--harness-selftest")
     else
@@ -582,8 +1300,8 @@ write_final_summary() {
     local summary_path="$OUT_DIR/heavy-verify.json"
 
     python3 - "$STATE_DIR" "$summary_path" "$ARCH" "$STARTED_AT" "$finished_at" \
-        "$DRY_RUN" "$HARNESS_SELFTEST" "$FAIL_FAST" "$FUZZ_SECONDS" "$SOAK_SECONDS" \
-        "$OUT_DIR" "${ALL_STAGES[@]}" <<'PY'
+        "$DRY_RUN" "$HARNESS_SELFTEST" "$FAIL_FAST" "$LEGACY_PYTHON_SERVER" \
+        "$FUZZ_SECONDS" "$SOAK_SECONDS" "$OUT_DIR" "${ALL_STAGES[@]}" <<'PY'
 import json
 import os
 import sys
@@ -597,15 +1315,17 @@ import sys
     dry_run,
     harness_selftest,
     fail_fast,
+    legacy_python_server,
     fuzz_seconds,
     soak_seconds,
     out_dir,
-) = sys.argv[1:12]
-all_stages = sys.argv[12:]
+) = sys.argv[1:13]
+all_stages = sys.argv[13:]
 
 passed = []
 failed = []
 skipped = []
+planned = []
 stage_results = {}
 
 for st in all_stages:
@@ -633,19 +1353,24 @@ for st in all_stages:
         failed.append(st)
     elif status == "skipped":
         skipped.append(st)
+    elif status == "planned":
+        planned.append(st)
 
 is_dry = dry_run == "1"
 summary = {
-    "schema_version": 1,
+    "schema_version": 2,
     "arch": arch,
     "started_at": started_at,
     "finished_at": finished_at,
     "dry_run": is_dry,
     "harness_selftest": harness_selftest == "1",
+    "legacy_python_server": legacy_python_server == "1",
     "fail_fast": fail_fast == "1",
     "fuzz_seconds": int(fuzz_seconds),
     "soak_seconds": int(soak_seconds),
     "out_dir": out_dir,
+    "stages": all_stages,
+    "planned_stages": planned,
     "passed_stages": passed,
     "failed_stages": failed,
     "skipped_stages": skipped,
@@ -664,31 +1389,35 @@ PY
 # ---- Dry-run mode ----
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "=== Heavy Verification Plan (dry-run) ==="
-    echo "  arch             : $ARCH"
-    echo "  out_dir          : $OUT_DIR"
-    echo "  fuzz_seconds     : $FUZZ_SECONDS"
-    echo "  soak_seconds     : $SOAK_SECONDS"
-    echo "  fail_fast        : $FAIL_FAST"
-    echo "  harness_selftest : $HARNESS_SELFTEST"
-    echo "  koreader_arm64   : $KOREADER_ARM64_URL"
-    echo "  koreader_apk     : $KOREADER_ANDROID_APK_URL"
-    echo "  redroid_image    : $REDROID_IMAGE"
+    real_srv_found="$(resolve_real_server_bin || true)"
+    perfseed_found="$(resolve_perfseed_bin || true)"
+    echo "=== Heavy Verification Plan (dry-run, 5 stages) ==="
+    echo "  arch                 : $ARCH"
+    echo "  out_dir              : $OUT_DIR"
+    echo "  fuzz_seconds         : $FUZZ_SECONDS"
+    echo "  soak_seconds         : $SOAK_SECONDS"
+    echo "  fail_fast            : $FAIL_FAST"
+    echo "  harness_selftest     : $HARNESS_SELFTEST"
+    echo "  legacy_python_server : $LEGACY_PYTHON_SERVER"
+    echo "  real_server_bin      : ${real_srv_found:-<not found>}"
+    echo "  perfseed_bin         : ${perfseed_found:-<not found>}"
+    echo "  koreader_arm64       : $KOREADER_ARM64_URL"
+    echo "  koreader_apk         : $KOREADER_ANDROID_APK_URL"
+    echo "  redroid_image        : $REDROID_IMAGE"
     echo ""
     echo "Dependency check:"
-    for cmd_name in bash python3 clang gcc curl tar docker adb; do
+    for cmd_name in bash python3 clang gcc curl tar docker adb systemd-run; do
         if command -v "$cmd_name" >/dev/null 2>&1; then
             echo "  [OK]      tool:$cmd_name"
         else
             echo "  [MISSING] tool:$cmd_name"
         fi
     done
-    synth_path="$(resolve_synthetic_server)"
     for script_path in \
         "$REPO_ROOT/scripts/kobo-shim/build-shim.sh" \
         "$REPO_ROOT/scripts/fuzz/run-fuzz-and-soak.sh" \
-        "$REPO_ROOT/scripts/e2e/android_koreader_driver.py" \
-        "$synth_path"; do
+        "$REPO_ROOT/scripts/e2e/run_koreader_e2e.lua" \
+        "$REPO_ROOT/scripts/e2e/android_koreader_driver.py"; do
         if [[ -f "$script_path" ]]; then
             echo "  [OK]      file:${script_path#"$REPO_ROOT/"}"
         else
@@ -755,6 +1484,11 @@ for stage in "${ALL_STAGES[@]}"; do
             ( set -euo pipefail; run_stage_arm64_lowram_soak ) 2>&1 | tee "$stage_log"
             rc="${PIPESTATUS[0]}"
             art_dir="$OUT_DIR/arm64-lowram-soak"
+            ;;
+        arm64-eink-resource-matrix)
+            ( set -euo pipefail; run_stage_arm64_eink_resource_matrix ) 2>&1 | tee "$stage_log"
+            rc="${PIPESTATUS[0]}"
+            art_dir="$OUT_DIR/arm64-eink-resource-matrix"
             ;;
         arm64-android14-apk)
             ( set -euo pipefail; run_stage_arm64_android14_apk ) 2>&1 | tee "$stage_log"

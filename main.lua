@@ -646,6 +646,21 @@ function MangaAlpha:_getStorage()
     return safeRequire("storage")
 end
 
+function MangaAlpha:_getRamTierInfo()
+    if type(self._ram_tier_info) == "table" then
+        return self._ram_tier_info
+    end
+    local RenderSlots = safeRequire("reader/render_slots")
+    if type(RenderSlots) == "table" and type(RenderSlots.detectRamTier) == "function" then
+        local ok, info = pcall(RenderSlots.detectRamTier, self.ram_tier_opts)
+        if ok and type(info) == "table" then
+            self._ram_tier_info = info
+            return info
+        end
+    end
+    return nil
+end
+
 function MangaAlpha:_getApiClient()
     if self.api_client then
         return self.api_client
@@ -673,6 +688,7 @@ function MangaAlpha:_getApiClient()
                 auth = cfg.auth
             end
         end
+        local ram_info = self:_getRamTierInfo()
         local ok, inst = pcall(ApiClient.new, {
             server_url = auth.server_url,
             api_key = auth.api_key,
@@ -681,6 +697,11 @@ function MangaAlpha:_getApiClient()
             storage = storage,
             storage_opts = self.storage_opts,
             pool = self.http_pool,
+            ram_info = ram_info,
+            ram_tier = ram_info and ram_info.tier or nil,
+            is_high_ram = ram_info and ram_info.is_high_ram or nil,
+            is_ultra_low_ram = ram_info and ram_info.is_ultra_low_ram or nil,
+            max_workers = ram_info and ram_info.max_workers or nil,
             diag_logger = self:_getDiag(),
         })
         if ok and type(inst) == "table" then
@@ -843,6 +864,7 @@ function MangaAlpha:init()
     local init_launcher = self:_getLauncher()
     self._direct_launch = extractDirectLaunchFlag(nil, nil, init_launcher, false)
     self._launch_context = nil
+    self:_getRamTierInfo()
 
     -- 0. Crash/power-loss safety net: restore any leftover host screensaver backup immediately.
     self:restoreLockscreenCover()

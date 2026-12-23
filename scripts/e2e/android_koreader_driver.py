@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ import threading
 import time
 from typing import Any
 import zipfile
+import zlib
 
 
 KOREADER_PKG = "org.koreader.launcher"
@@ -442,25 +444,104 @@ def fetch_dynamic_series_expected_texts(port: int, api_key: str) -> tuple[list[s
     return shelf_texts, detail_texts
 
 
-def check_center_canvas_non_blank(png_path: Path) -> tuple[bool, float]:
-    """Verify the middle reader canvas [18%..82%] Y band is not blank white (catches silent decode failures)."""
-    try:
-        from PIL import Image
+def _unfilter_png_row(ftype: int, raw: bytes, prev: bytes, bpp: int) -> bytes:
+    if ftype == 0:
+        return raw
+    out = bytearray(raw)
+    n = len(out)
+    if ftype == 1:
+        for i in range(bpp, n):
+            out[i] = (out[i] + out[i - bpp]) & 0xFF
+    elif ftype == 2:
+        for i in range(n):
+            out[i] = (out[i] + prev[i]) & 0xFF
+    elif ftype == 3:
+        for i in range(bpp):
+            out[i] = (out[i] + (prev[i] >> 1)) & 0xFF
+        for i in range(bpp, n):
+            out[i] = (out[i] + ((out[i - bpp] + prev[i]) >> 1)) & 0xFF
+    elif ftype == 4:
+        for i in range(bpp):
+            out[i] = (out[i] + prev[i]) & 0xFF
+        for i in range(bpp, n):
+            a = out[i - bpp]
+            b = prev[i]
+            c = prev[i - bpp]
+            p = a + b - c
+            pa = abs(p - a)
+            pb = abs(p - b)
+            pc = abs(p - c)
+            pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+            out[i] = (out[i] + pr) & 0xFF
+    return bytes(out)
 
-        with Image.open(png_path) as im:
-            gray = im.convert("L")
-            w, h = gray.size
-            crop = gray.crop((int(w * 0.05), int(h * 0.18), int(w * 0.95), int(h * 0.82)))
-            hist = crop.histogram()
-            total = sum(hist)
-            if total <= 0:
-                return False, 0.0
-            non_white = sum(hist[:245])
-            ratio = non_white / total
-            return ratio >= 0.003, ratio
-    except ImportError:
-        # Pure-stdlib fallback: PNG compressed size for a 1404x1872 blank-canvas reader with chrome is ~40-60KB.
+
+def check_center_canvas_non_blank(png_path: Path) -> tuple[bool, float]:
+    """Pure-stdlib check that middle reader canvas [18%..82%] Y band is not blank white."""
+    data = png_path.read_bytes()
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return False, 0.0
+    pos = 8
+    w = h = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
+    while pos + 12 <= len(data):
+        clen = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        cdata = data[pos + 8 : pos + 8 + clen]
+        pos += 12 + clen
+        if ctype == b"IHDR" and clen == 13:
+            w, h, bit_depth, color_type, _comp, _flt, interlace = struct.unpack(">IIBBBBB", cdata)
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if w <= 0 or h <= 0 or not idat_parts:
+        return False, 0.0
+    if interlace != 0 or bit_depth != 8 or color_type not in (0, 2, 4, 6):
         return png_path.stat().st_size > 12000, 1.0
+    ch_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    ch = ch_map[color_type]
+    row_bytes = w * ch
+    stride = 1 + row_bytes
+    try:
+        raw = zlib.decompress(b"".join(idat_parts))
+    except zlib.error:
+        return False, 0.0
+    if len(raw) != stride * h:
+        return False, 0.0
+
+    y0 = int(h * 0.18)
+    y1 = max(y0 + 1, int(h * 0.82))
+    x0 = int(w * 0.05)
+    x1 = max(x0 + 1, int(w * 0.95))
+    prev = bytes(row_bytes)
+    non_white = 0
+    total = 0
+    for y in range(y1):
+        ftype = raw[y * stride]
+        row = _unfilter_png_row(ftype, raw[y * stride + 1 : (y + 1) * stride], prev, ch)
+        prev = row
+        if y < y0:
+            continue
+        if ch == 1:
+            sl = row[x0:x1]
+            total += len(sl)
+            non_white += sum(1 for v in sl if v < 245)
+        elif ch == 2:
+            sl = row[x0 * 2 : x1 * 2 : 2]
+            total += len(sl)
+            non_white += sum(1 for v in sl if v < 245)
+        else:
+            for x in range(x0, x1, 2):
+                idx = x * ch
+                luma = (77 * row[idx] + 150 * row[idx + 1] + 29 * row[idx + 2]) >> 8
+                total += 1
+                if luma < 245:
+                    non_white += 1
+    if total <= 0:
+        return False, 0.0
+    ratio = non_white / total
+    return ratio >= 0.003, ratio
 
 
 def get_synthetic_server_request_count(port: int) -> int:
@@ -768,13 +849,19 @@ def main(argv: list[str] | None = None) -> int:
             settings_png = out_dir / "04_android_settings.png"
             if not capture_screencap(adb_bin, serial, settings_png):
                 raise RuntimeError("adb exec-out screencap failed on 04_android_settings.png")
+            settings_texts = ["搜索漫画", "退出 MangaAlpha", "账户", "显示", "插件"]
             groundtruth["screenshots"].append({
                 "filename": settings_png.name,
                 "step": "android_settings",
                 "platform": "android",
                 "profile": args.slot_name,
-                "expected_texts": ["搜索漫画", "退出 MangaAlpha"],
+                "expected_texts": settings_texts,
             })
+            merged_expected: list[str] = []
+            for t in (*shelf_expected, *detail_expected, *settings_texts):
+                if t and t not in merged_expected:
+                    merged_expected.append(t)
+            groundtruth["expected_texts"] = merged_expected
 
         if watchdog.has_crash():
             raise RuntimeError("Fatal error detected in logcat watchdog")

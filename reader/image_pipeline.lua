@@ -29,10 +29,53 @@ local ImageDecoders = require("reader.image_decoders")
 
 local ImagePipeline = {}
 
--- Locked by docs/DECISIONS.md (AT-03): output byte budgets & decode workspace cap.
+-- Locked by docs/DECISIONS.md (AT-03): output byte budgets & decode workspace caps (ultra_low / low / high).
+ImagePipeline.LOWMEM_OUTPUT_BYTES_ULTRA_LOW_RAM = 4194304
 ImagePipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM = 8388608
 ImagePipeline.LOWMEM_OUTPUT_BYTES_HIGH_RAM = 16777216
+ImagePipeline.LOWMEM_WORK_MAX_BYTES_ULTRA_LOW_RAM = 25165824
 ImagePipeline.LOWMEM_WORK_MAX_BYTES = 67108864
+
+--- Resolve effective (output_budget_bytes, work_max_bytes) from tier opts or boolean flag.
+function ImagePipeline.resolveMemoryBudgets(opts_or_is_high_ram)
+    local out_bytes, work_bytes
+    if type(opts_or_is_high_ram) == "table" then
+        local o = opts_or_is_high_ram
+        local rt = type(o.ram_tier) == "table" and o.ram_tier or nil
+        local is_ultra = (o.is_ultra_low_ram == true) or (o.ram_tier == "ultra_low")
+            or (rt ~= nil and (rt.is_ultra_low_ram == true or rt.tier == "ultra_low"))
+        local is_high = (not is_ultra) and ((o.is_high_ram == true) or (o.ram_tier == "high")
+            or (rt ~= nil and (rt.is_high_ram == true or rt.tier == "high")))
+        if is_ultra then
+            out_bytes = ImagePipeline.LOWMEM_OUTPUT_BYTES_ULTRA_LOW_RAM
+            work_bytes = ImagePipeline.LOWMEM_WORK_MAX_BYTES_ULTRA_LOW_RAM
+        elseif is_high then
+            out_bytes = ImagePipeline.LOWMEM_OUTPUT_BYTES_HIGH_RAM
+            work_bytes = ImagePipeline.LOWMEM_WORK_MAX_BYTES
+        else
+            out_bytes = ImagePipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM
+            work_bytes = ImagePipeline.LOWMEM_WORK_MAX_BYTES
+        end
+        local ov_out = tonumber(o.lowmem_output_bytes)
+        if ov_out and ov_out > 0 then
+            out_bytes = is_ultra and math.min(out_bytes, math.floor(ov_out)) or math.floor(ov_out)
+        end
+        local ov_work = tonumber(o.lowmem_work_max_bytes)
+        if ov_work and ov_work > 0 then
+            work_bytes = is_ultra and math.min(work_bytes, math.floor(ov_work)) or math.floor(ov_work)
+        end
+    elseif opts_or_is_high_ram == "ultra_low" then
+        out_bytes = ImagePipeline.LOWMEM_OUTPUT_BYTES_ULTRA_LOW_RAM
+        work_bytes = ImagePipeline.LOWMEM_WORK_MAX_BYTES_ULTRA_LOW_RAM
+    elseif opts_or_is_high_ram == true or opts_or_is_high_ram == "high" then
+        out_bytes = ImagePipeline.LOWMEM_OUTPUT_BYTES_HIGH_RAM
+        work_bytes = ImagePipeline.LOWMEM_WORK_MAX_BYTES
+    else
+        out_bytes = ImagePipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM
+        work_bytes = ImagePipeline.LOWMEM_WORK_MAX_BYTES
+    end
+    return out_bytes, work_bytes
+end
 
 -- Built-in 256-byte LUT levels presets (UD-06).
 ImagePipeline.PRESETS = {
@@ -545,7 +588,8 @@ local function checkWorkMemoryCap(bytes, opts, known_w, known_h)
     if (not w or not h or w <= 0 or h <= 0) and type(bytes) == "string" and #bytes > 0 then
         w, h = ImagePipeline.probeDimensions(bytes)
     end
-    if w and h and w > 0 and h > 0 and (w * h * 4) > ImagePipeline.LOWMEM_WORK_MAX_BYTES then
+    local work_max_bytes = select(2, ImagePipeline.resolveMemoryBudgets(opts))
+    if w and h and w > 0 and h > 0 and (w * h * 4) > work_max_bytes then
         return false, "image_exceeds_work_memory_cap", w, h
     end
     return true, nil, w, h
@@ -645,9 +689,10 @@ local function dispatchDecode(bytes, fmt, dec_opts, custom_decoders)
         end
     elseif fmt == "gif" then
         local gw, gh = probeGifDimensions(bytes)
+        local work_max_bytes = select(2, ImagePipeline.resolveMemoryBudgets(dec_opts))
         if not gw or not gh or #bytes < 14 then
             err = "malformed GIF header"
-        elseif (gw * gh * 4) > ImagePipeline.LOWMEM_WORK_MAX_BYTES then
+        elseif (gw * gh * 4) > work_max_bytes then
             err = "image_exceeds_work_memory_cap"
         else
             bb, meta, err = Decoders.decodeMupdfIsolated(bytes, dec_opts)
@@ -904,7 +949,13 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
     else
         has_bgr = deviceHasBGRFrameBuffer(dev)
     end
-    local is_high_ram = (o.is_high_ram == true)
+    local rt_tbl = type(o.ram_tier) == "table" and o.ram_tier or nil
+    local is_ultra_low_ram = (o.is_ultra_low_ram == true) or (o.ram_tier == "ultra_low")
+        or (rt_tbl ~= nil and (rt_tbl.is_ultra_low_ram == true or rt_tbl.tier == "ultra_low"))
+    local is_high_ram = (not is_ultra_low_ram)
+        and ((o.is_high_ram == true) or (o.ram_tier == "high")
+            or (rt_tbl ~= nil and (rt_tbl.is_high_ram == true or rt_tbl.tier == "high")))
+    local eff_out_budget, eff_work_max = ImagePipeline.resolveMemoryBudgets(o)
     local rotate_deg = Transforms.normalizeRotation(o.rotate_deg)
 
     local skip_plan = resolveAppliedOpsSkipPlan(o.applied_ops, rotate_deg, o.auto_crop)
@@ -976,6 +1027,10 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
         want_color = want_color,
         has_bgr = has_bgr,
         is_high_ram = is_high_ram,
+        is_ultra_low_ram = is_ultra_low_ram,
+        ram_tier = is_ultra_low_ram and "ultra_low" or (is_high_ram and "high" or "low"),
+        lowmem_output_bytes = eff_out_budget,
+        lowmem_work_max_bytes = eff_work_max,
         skip_scale = skip_fit,
         region = o.region or promoted_region,
         probed_w = probed_w,
@@ -1113,12 +1168,12 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
             local dst_w, dst_h
             if (fit_max_w or fit_max_h) and scale_type ~= "original" then
                 dst_w, dst_h = ImagePipeline.computeDisplayTarget(
-                    cur_bw, cur_bh, target_bpp, is_high_ram, fit_max_w, fit_max_h, scale_type
+                    cur_bw, cur_bh, target_bpp, dec_opts, fit_max_w, fit_max_h, scale_type
                 )
             else
                 local step_lowmem
                 dst_w, dst_h, step_lowmem = ImagePipeline.computeBudgetedTarget(
-                    cur_bw, cur_bh, target_bpp, is_high_ram,
+                    cur_bw, cur_bh, target_bpp, dec_opts,
                     (scale_type == "original") and nil or fit_max_w,
                     (scale_type == "original") and nil or fit_max_h
                 )

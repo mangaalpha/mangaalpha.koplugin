@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and self-test the Kobo mxcfb virtual framebuffer LD_PRELOAD shim.
-# Supports native host, 32-bit ARMv7 hard-float (arm-linux-gnueabihf), and ASan+UBSan verification.
+# Supports native host, 32-bit ARMv7 hard-float (arm-linux-gnueabihf),
+# 32-bit ARM soft-float (arm-linux-gnueabi), and ASan+UBSan verification.
 
 set -euo pipefail
 
@@ -17,7 +18,7 @@ usage() {
 Usage: build-shim.sh [options]
 
 Options:
-  --target <host|arm-linux-gnueabihf>
+  --target <host|arm-linux-gnueabihf|arm-linux-gnueabi>
                         Target architecture (default: host)
   --out <path>          Output shared library (.so) path
   --asan                Compile and run ASan + UBSan self-test and LD_PRELOAD verification
@@ -95,16 +96,18 @@ pick_asan_cc() {
 
 verify_arm_elf() {
     local bin_path="$1"
+    local expected_abi="${2:-hard}"
     if command -v file >/dev/null 2>&1; then
         local finfo
         finfo="$(file -b "$bin_path")"
         echo "ELF info: $finfo"
     fi
-    python3 - "$bin_path" <<'PY'
+    python3 - "$bin_path" "$expected_abi" <<'PY'
 import struct
 import sys
 
 path = sys.argv[1]
+expected_abi = sys.argv[2]
 with open(path, "rb") as fh:
     hdr = fh.read(52)
 if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
@@ -121,9 +124,15 @@ if e_machine != 40:
 eabi_ver = (e_flags >> 24) & 0xFF
 if eabi_ver != 5:
     raise SystemExit(f"ERROR: expected ARM EABI5, got EABI version {eabi_ver} (flags=0x{e_flags:08x})")
-if (e_flags & 0x00000200) != 0:
-    raise SystemExit(f"ERROR: built soft-float ARM ELF instead of hard-float (flags=0x{e_flags:08x})")
-print(f"Verified 32-bit ARM EABI5 shared object: {path} (e_flags=0x{e_flags:08x})")
+if expected_abi == "soft":
+    if (e_flags & 0x00000400) != 0:
+        raise SystemExit(f"ERROR: built hard-float ARM ELF instead of soft-float (flags=0x{e_flags:08x})")
+    if (e_flags & 0x00000200) == 0:
+        raise SystemExit(f"ERROR: missing EF_ARM_ABI_FLOAT_SOFT (0x200) in soft-float ELF (flags=0x{e_flags:08x})")
+else:
+    if (e_flags & 0x00000200) != 0:
+        raise SystemExit(f"ERROR: built soft-float ARM ELF instead of hard-float (flags=0x{e_flags:08x})")
+print(f"Verified 32-bit ARM EABI5 ({expected_abi}-float) shared object: {path} (e_flags=0x{e_flags:08x})")
 PY
 }
 
@@ -172,7 +181,42 @@ build_arm_hf() {
 
     echo "Building ARMv7 hard-float shim (${cmd[0]}) -> $out"
     "${cmd[@]}" -o "$out" "$SRC_FILE" -pthread -ldl
-    verify_arm_elf "$out"
+    verify_arm_elf "$out" "hard"
+}
+
+build_arm_softfp() {
+    local out="$1"
+    mkdir -p "$(dirname "$out")"
+    local -a cmd=()
+    if [[ -n "${ARM_CC:-}" ]] && command -v "$ARM_CC" >/dev/null 2>&1; then
+        cmd=("$ARM_CC" -std=gnu99 -shared -fPIC -O2 -Wall -Wextra -Werror)
+    elif command -v arm-linux-gnueabi-gcc >/dev/null 2>&1; then
+        cmd=(arm-linux-gnueabi-gcc -std=gnu99 -shared -fPIC -O2 -Wall -Wextra -Werror -march=armv7-a -mfloat-abi=softfp)
+    elif command -v clang >/dev/null 2>&1; then
+        local sysroot="${ARM_SYSROOT:-}"
+        if [[ -z "$sysroot" ]]; then
+            for cand in /usr/arm-linux-gnueabi /opt/arm-linux-gnueabi/sysroot; do
+                if [[ -d "$cand" ]]; then
+                    sysroot="$cand"
+                    break
+                fi
+            done
+        fi
+        if [[ -z "$sysroot" ]]; then
+            echo "ERROR: arm-linux-gnueabi-gcc not found and no ARM softfp sysroot available for clang." >&2
+            echo "Hint: install gcc-arm-linux-gnueabi or set ARM_CC / ARM_SYSROOT." >&2
+            exit 1
+        fi
+        cmd=(clang -std=gnu99 --target=arm-linux-gnueabi "--sysroot=$sysroot"
+             -shared -fPIC -O2 -Wall -Wextra -Werror -march=armv7-a -mfloat-abi=softfp)
+    else
+        echo "ERROR: no ARMv7 soft-float cross-compiler found (tried ARM_CC, arm-linux-gnueabi-gcc, clang)." >&2
+        exit 1
+    fi
+
+    echo "Building ARMv7 soft-float shim (${cmd[0]}) -> $out"
+    "${cmd[@]}" -o "$out" "$SRC_FILE" -pthread -ldl
+    verify_arm_elf "$out" "soft"
 }
 
 run_asan_suite() {
@@ -220,14 +264,18 @@ run_asan_suite() {
 
     cat >"$workdir/preload_driver.c" <<'EOF'
 #define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/ioctl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct mxcfb_upd {
@@ -238,8 +286,67 @@ struct mxcfb_upd {
     uint32_t pad[8];
 };
 
+struct hwtcon_upd {
+    uint32_t top, left, width, height;
+    uint32_t waveform_mode, update_mode, update_marker;
+    uint32_t flags;
+    int32_t  dither_mode;
+};
+
+struct sunxi_area {
+    uint32_t x_top, y_top, x_bottom, y_bottom;
+};
+
+struct sunxi_upd2 {
+    struct sunxi_area *area;
+    unsigned long layer_num;
+    unsigned long update_mode;
+    void *lyr_cfg2;
+    uint32_t *frame_id;
+    uint32_t *rotate;
+    unsigned long cfa_use;
+};
+
 int main(void) {
-    const char *bpp_env = getenv("KOBO_SHIM_BPP");
+    const char *mode = getenv("TEST_CASE");
+    if (!mode) mode = "mxcfb";
+
+    if (strcmp(mode, "base_us_fatal") == 0) {
+        (void)open("/mnt/base-us/forbidden.txt", O_RDONLY);
+        return 0; /* Should never be reached when KO_SHIM_FORBID_BASE_US_FATAL=1 */
+    }
+
+    if (strcmp(mode, "virtual_sandbox") == 0) {
+        FILE *fp = fopen("/proc/usid", "r");
+        if (!fp) { perror("fopen /proc/usid"); return 1; }
+        char buf[64] = {0};
+        if (!fgets(buf, sizeof(buf), fp)) { fclose(fp); return 1; }
+        fclose(fp);
+        if (strncmp(buf, "G0027J", 6) != 0) {
+            fprintf(stderr, "unexpected usid: %s\n", buf);
+            return 1;
+        }
+        struct stat st;
+        if (stat("/proc/usid", &st) != 0 || access("/proc/usid", R_OK) != 0) {
+            perror("stat/access /proc/usid");
+            return 1;
+        }
+        int sfd = open("/mnt/us/probe.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (sfd < 0 || write(sfd, "ok", 2) != 2) { perror("sandbox /mnt/us"); return 1; }
+        close(sfd);
+        if (open("/mnt/base-us/trap.txt", O_RDONLY) != -1 || errno != EACCES) {
+            fprintf(stderr, "base-us open not blocked\n");
+            return 1;
+        }
+        if (opendir("/mnt/base-us") != NULL || errno != EACCES) {
+            fprintf(stderr, "base-us opendir not blocked\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    const char *bpp_env = getenv("KO_SHIM_BPP");
+    if (!bpp_env) bpp_env = getenv("KOBO_SHIM_BPP");
     int use64 = (bpp_env && strcmp(bpp_env, "16") == 0);
     int fd = use64 ? open64("/dev/fb0", O_RDWR) : open("/dev/fb0", O_RDWR);
     if (fd < 0) { perror("open /dev/fb0"); return 1; }
@@ -265,23 +372,63 @@ int main(void) {
             {0xFF, 0xFF, 0xFF, 0xFF}, /* White */
         };
         memcpy(fb, px, sizeof(px));
-    } else {
+    } else if (var.bits_per_pixel == 16) {
         const uint16_t px[5] = {0xF800U, 0x07E0U, 0x001FU, 0x0000U, 0xFFFFU};
         for (int i = 0; i < 5; i++) {
             fb[i * 2 + 0] = (uint8_t)(px[i] & 0xFFU);
             fb[i * 2 + 1] = (uint8_t)((px[i] >> 8) & 0xFFU);
         }
+    } else if (var.bits_per_pixel == 8) {
+        if (var.grayscale != 1) {
+            fprintf(stderr, "8bpp grayscale != 1\n");
+            return 1;
+        }
+        const uint8_t px[5] = {0, 64, 128, 200, 255};
+        memcpy(fb, px, sizeof(px));
     }
 
-    struct mxcfb_upd upd;
-    memset(&upd, 0, sizeof(upd));
-    upd.width = var.xres;
-    upd.height = var.yres;
-    upd.waveform_mode = 2;
-    upd.update_mode = 1;
-    upd.update_marker = 7;
-    if (ioctl(fd, 0x4044462eUL, &upd) != 0) { perror("MXCFB_SEND_UPDATE"); return 1; }
-    if (ioctl(fd, 0x4004462fUL, &upd.update_marker) != 0) { perror("MXCFB_WAIT"); return 1; }
+    if (strcmp(mode, "hwtcon") == 0) {
+        int cfd = open("/proc/hwtcon/cmd", O_WRONLY | O_CLOEXEC);
+        if (cfd < 0 || write(cfd, "fiti_power 1", 12) != 12) { perror("/proc/hwtcon/cmd"); return 1; }
+        close(cfd);
+        struct hwtcon_upd upd = {0, 0, var.xres, var.yres, 10, 1, 9, 1, 0x102};
+        uint32_t sub = 9;
+        struct { uint32_t m; uint32_t c; } w = {9, 1};
+        if (ioctl(fd, 0x4024462eUL, &upd) != 0 ||
+            ioctl(fd, 0x40044637UL, &sub) != 0 ||
+            ioctl(fd, 0xc008462fUL, &w) != 0 || w.c != 0) {
+            perror("hwtcon ioctl");
+            return 1;
+        }
+    } else if (strcmp(mode, "sunxi") == 0) {
+        int dfd = open("/dev/disp", O_RDONLY | O_CLOEXEC);
+        if (dfd < 0) { perror("open /dev/disp"); return 1; }
+        if (ioctl(dfd, 0x07UL, NULL) != (int)var.xres ||
+            ioctl(dfd, 0x08UL, NULL) != (int)var.yres) {
+            fprintf(stderr, "sunxi screen dims mismatch\n");
+            return 1;
+        }
+        struct sunxi_area ai = {0, 0, var.xres - 1, var.yres - 1};
+        uint32_t fid = 0;
+        struct sunxi_upd2 su = {&ai, 1, 4, NULL, &fid, NULL, 0};
+        if (ioctl(dfd, 0x402UL, &su) != 0 ||
+            ioctl(dfd, 0x409UL, &su) != 0 ||
+            ioctl(dfd, 0x405UL, &fid) != 0) {
+            perror("sunxi ioctl");
+            return 1;
+        }
+        close(dfd);
+    } else {
+        struct mxcfb_upd upd;
+        memset(&upd, 0, sizeof(upd));
+        upd.width = var.xres;
+        upd.height = var.yres;
+        upd.waveform_mode = 2;
+        upd.update_mode = 1;
+        upd.update_marker = 7;
+        if (ioctl(fd, 0x4044462eUL, &upd) != 0) { perror("MXCFB_SEND_UPDATE"); return 1; }
+        if (ioctl(fd, 0x4004462fUL, &upd.update_marker) != 0) { perror("MXCFB_WAIT"); return 1; }
+    }
 
     int ntx = open("/dev/ntx_io", O_RDWR);
     if (ntx < 0 || ioctl(ntx, 0x40044e01UL, (void *)0) != 0) { return 1; }
@@ -294,16 +441,61 @@ int main(void) {
 EOF
     "$host_cc" -std=gnu99 -O2 -Wall -Wextra -Werror -o "$workdir/preload_driver" "$workdir/preload_driver.c"
 
-    for bpp in 32 16; do
-        KOBO_SHIM_WIDTH=64 \
-        KOBO_SHIM_HEIGHT=48 \
-        KOBO_SHIM_BPP="$bpp" \
-        KOBO_SHIM_FB_FILE="$workdir/fb_${bpp}.raw" \
-        KOBO_SHIM_PNG_PATH="$workdir/out_${bpp}.png" \
-        KOBO_SHIM_LOG_JSON="$workdir/log_${bpp}.jsonl" \
+    for bpp in 32 16 8; do
+        TEST_CASE=mxcfb \
+        KO_SHIM_WIDTH=64 \
+        KO_SHIM_HEIGHT=48 \
+        KO_SHIM_BPP="$bpp" \
+        KO_SHIM_FB_FILE="$workdir/fb_${bpp}.raw" \
+        KO_SHIM_PNG_PATH="$workdir/out_${bpp}.png" \
+        KO_SHIM_LOG_JSON="$workdir/log_${bpp}.jsonl" \
         LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
             "$workdir/preload_driver"
     done
+
+    TEST_CASE=hwtcon \
+    KO_SHIM_DEVICE_FLAVOR=kobo_monza \
+    KO_SHIM_WIDTH=64 \
+    KO_SHIM_HEIGHT=48 \
+    KO_SHIM_BPP=32 \
+    KO_SHIM_FB_FILE="$workdir/fb_hwtcon.raw" \
+    KO_SHIM_PNG_PATH="$workdir/out_hwtcon.png" \
+    KO_SHIM_LOG_JSON="$workdir/log_hwtcon.jsonl" \
+    LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
+        "$workdir/preload_driver"
+
+    TEST_CASE=sunxi \
+    KO_SHIM_DEVICE_FLAVOR=kobo_cadmus \
+    KO_SHIM_WIDTH=64 \
+    KO_SHIM_HEIGHT=48 \
+    KO_SHIM_BPP=8 \
+    KO_SHIM_FB_FILE="$workdir/fb_sunxi.raw" \
+    KO_SHIM_PNG_PATH="$workdir/out_sunxi.png" \
+    KO_SHIM_LOG_JSON="$workdir/log_sunxi.jsonl" \
+    LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
+        "$workdir/preload_driver"
+
+    mkdir -p "$workdir/sb_mnt_us"
+    TEST_CASE=virtual_sandbox \
+    KO_SHIM_DEVICE_FLAVOR=kindle_scribe \
+    KO_SHIM_SANDBOX_MNT_US="$workdir/sb_mnt_us" \
+    KO_SHIM_VIOLATION_LOG="$workdir/violations.jsonl" \
+    KO_SHIM_LOG_JSON="$workdir/log_virtual.jsonl" \
+    LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
+        "$workdir/preload_driver"
+
+    set +e
+    TEST_CASE=base_us_fatal \
+    KO_SHIM_FORBID_BASE_US_FATAL=1 \
+    KO_SHIM_VIOLATION_LOG="$workdir/violations_fatal.jsonl" \
+    LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
+        "$workdir/preload_driver" 2>/dev/null
+    fatal_rc=$?
+    set -e
+    if [[ "$fatal_rc" -ne 86 ]]; then
+        echo "ERROR: expected exit code 86 for KO_SHIM_FORBID_BASE_US_FATAL=1, got $fatal_rc" >&2
+        return 1
+    fi
 
     python3 - "$workdir" <<'PY'
 import json
@@ -313,13 +505,13 @@ import sys
 import zlib
 
 workdir = sys.argv[1]
-expected = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 0), (255, 255, 255)]
+expected_color = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 0), (255, 255, 255)]
+expected_gray = [(0, 0, 0), (64, 64, 64), (128, 128, 128), (200, 200, 200), (255, 255, 255)]
 
-for bpp in (32, 16):
-    png_path = os.path.join(workdir, f"out_{bpp}.png")
+def verify_png(png_path, expected_pixels):
     with open(png_path, "rb") as fh:
         data = fh.read()
-    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"bad PNG magic for {bpp}bpp"
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", f"bad PNG magic for {png_path}"
     pos = 8
     idat = bytearray()
     ihdr = None
@@ -340,19 +532,44 @@ for bpp in (32, 16):
     raw = zlib.decompress(bytes(idat))
     assert len(raw) == 48 * (1 + 64 * 3), f"raw size mismatch: {len(raw)}"
     assert raw[0] == 0
-    for idx, exp_rgb in enumerate(expected):
+    for idx, exp_rgb in enumerate(expected_pixels):
         got = tuple(raw[1 + idx * 3:1 + (idx + 1) * 3])
-        assert got == exp_rgb, f"{bpp}bpp pixel {idx} mismatch: got {got} expected {exp_rgb}"
+        assert got == exp_rgb, f"{png_path} pixel {idx} mismatch: got {got} expected {exp_rgb}"
 
+for bpp in (32, 16, 8):
+    verify_png(os.path.join(workdir, f"out_{bpp}.png"), expected_gray if bpp == 8 else expected_color)
     log_path = os.path.join(workdir, f"log_{bpp}.jsonl")
     with open(log_path, "r", encoding="utf-8") as fh:
         events = [json.loads(line) for line in fh if line.strip()]
     assert len(events) == 2, f"expected 2 events for {bpp}bpp, got {len(events)}"
-    assert events[0]["event"] == "send_update" and events[0]["png_exported"] is True
+    assert events[0]["driver"] == "mxcfb" and events[0]["event"] == "send_update" and events[0]["png_exported"] is True
     assert events[0]["fb"]["bpp"] == bpp
-    assert events[1]["event"] == "wait_complete" and events[1]["update_marker"] == 7
+    assert events[1]["driver"] == "mxcfb" and events[1]["event"] == "wait_complete" and events[1]["update_marker"] == 7
 
-print("LD_PRELOAD PNG (zlib) + JSONL verification: OK (32bpp BGRA & 16bpp RGB565)")
+verify_png(os.path.join(workdir, "out_hwtcon.png"), expected_color)
+with open(os.path.join(workdir, "log_hwtcon.jsonl"), "r", encoding="utf-8") as fh:
+    hw_ev = [json.loads(line) for line in fh if line.strip()]
+assert any(e["driver"] == "hwtcon" and e["event"] == "hwtcon_cmd" and e["cmd"] == "fiti_power 1" for e in hw_ev)
+assert any(e["driver"] == "hwtcon" and e["event"] == "send_update" and e["png_exported"] is True for e in hw_ev)
+assert any(e["driver"] == "hwtcon" and e["event"] == "wait_submission" for e in hw_ev)
+assert any(e["driver"] == "hwtcon" and e["event"] == "wait_complete" for e in hw_ev)
+
+verify_png(os.path.join(workdir, "out_sunxi.png"), expected_gray)
+with open(os.path.join(workdir, "log_sunxi.jsonl"), "r", encoding="utf-8") as fh:
+    sx_ev = [json.loads(line) for line in fh if line.strip()]
+assert sum(1 for e in sx_ev if e["driver"] == "sunxi_disp" and e["event"] == "send_update" and e["png_exported"]) == 2
+assert any(e["driver"] == "sunxi_disp" and e["event"] == "wait_complete" for e in sx_ev)
+
+assert os.path.isfile(os.path.join(workdir, "sb_mnt_us", "probe.txt"))
+with open(os.path.join(workdir, "violations.jsonl"), "r", encoding="utf-8") as fh:
+    v_ev = [json.loads(line) for line in fh if line.strip()]
+assert len(v_ev) == 2 and all(e["event"] == "forbidden_path_access" for e in v_ev)
+
+with open(os.path.join(workdir, "violations_fatal.jsonl"), "r", encoding="utf-8") as fh:
+    vf_ev = [json.loads(line) for line in fh if line.strip()]
+assert len(vf_ev) == 1 and vf_ev[0]["event"] == "forbidden_path_access"
+
+print("LD_PRELOAD PNG + multi-driver JSONL + virtualization + /mnt/base-us trap verification: OK")
 PY
 }
 
@@ -362,6 +579,7 @@ if [[ "$RUN_ASAN" -eq 1 ]]; then
         case "$TARGET" in
             host) build_host "$OUT_PATH" ;;
             arm-linux-gnueabihf) build_arm_hf "$OUT_PATH" ;;
+            arm-linux-gnueabi) build_arm_softfp "$OUT_PATH" ;;
             *) echo "ERROR: unsupported --target '$TARGET'" >&2; exit 2 ;;
         esac
     fi
@@ -379,8 +597,11 @@ case "$TARGET" in
     arm-linux-gnueabihf)
         build_arm_hf "$OUT_PATH"
         ;;
+    arm-linux-gnueabi)
+        build_arm_softfp "$OUT_PATH"
+        ;;
     *)
-        echo "ERROR: unsupported --target '$TARGET' (expected 'host' or 'arm-linux-gnueabihf')" >&2
+        echo "ERROR: unsupported --target '$TARGET' (expected 'host', 'arm-linux-gnueabihf', or 'arm-linux-gnueabi')" >&2
         exit 2
         ;;
 esac

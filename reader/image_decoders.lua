@@ -201,10 +201,11 @@ local function decodeJpegTurbo(deps, bytes, opts)
 
     local host = deps.host
     local pipeline = deps.pipeline
+    local budget_bytes, work_max_bytes = pipeline.resolveMemoryBudgets(opts)
 
-    -- Fast zero-allocation AT-03 64 MiB workspace pre-check before touching libturbojpeg:
+    -- Fast zero-allocation AT-03 workspace pre-check before touching libturbojpeg:
     -- when no region crop is requested and either scaling is unavailable/disabled OR even
-    -- JPEG's theoretical minimum 1/8 DCT scaling still exceeds 64 MiB, refuse deterministically
+    -- JPEG's theoretical minimum 1/8 DCT scaling still exceeds work_max_bytes, refuse deterministically
     -- with attempted=true so dispatchDecode never falls back to uncapped ffi/jpeg or MuPDF.
     if type(opts.region) ~= "table" then
         local pw = tonumber(opts.probed_w)
@@ -214,13 +215,13 @@ local function decodeJpegTurbo(deps, bytes, opts)
         end
         if pw and ph and pw > 0 and ph > 0 then
             if opts.skip_scale or not host.tj_has_scale then
-                if (pw * ph * 4) > pipeline.LOWMEM_WORK_MAX_BYTES then
+                if (pw * ph * 4) > work_max_bytes then
                     return nil, nil, "image_exceeds_work_memory_cap", true
                 end
             else
                 local min_sw = math.floor((pw + 7) / 8)
                 local min_sh = math.floor((ph + 7) / 8)
-                if (min_sw * min_sh * 4) > pipeline.LOWMEM_WORK_MAX_BYTES then
+                if (min_sw * min_sh * 4) > work_max_bytes then
                     return nil, nil, "image_exceeds_work_memory_cap", true
                 end
             end
@@ -249,8 +250,8 @@ local function decodeJpegTurbo(deps, bytes, opts)
     local out_bb = nil
     local cmyk_ptr = nil
     local ok, res_bb, res_meta, res_err, res_attempted = pcall(function()
-        -- Memory & progressive scan bomb protection (32 MiB ceiling, 100 scans max).
-        tj.tj3Set(handle, TJPARAM_MAXMEMORY, 32)
+        -- Memory & progressive scan bomb protection (<=32 MiB ceiling, 100 scans max).
+        tj.tj3Set(handle, TJPARAM_MAXMEMORY, math.min(32, math.max(16, math.floor(work_max_bytes / 1048576))))
         tj.tj3Set(handle, TJPARAM_SCANLIMIT, 100)
 
         local src_ptr = ffi.cast("const unsigned char *", bytes)
@@ -276,10 +277,8 @@ local function decodeJpegTurbo(deps, bytes, opts)
         local pixel_fmt = want_color and (has_bgr and TJPF_BGR or TJPF_RGB) or TJPF_GRAY
 
         local dst_w, dst_h, needs_lowmem = pipeline.computeBudgetedTarget(
-            orig_w, orig_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+            orig_w, orig_h, bpp, opts, opts.max_w, opts.max_h
         )
-        local budget_bytes = opts.is_high_ram and pipeline.LOWMEM_OUTPUT_BYTES_HIGH_RAM
-            or pipeline.LOWMEM_OUTPUT_BYTES_LOW_RAM
 
         local sf_num, sf_denom = 1, 1
         local dec_w, dec_h = orig_w, orig_h
@@ -293,10 +292,10 @@ local function decodeJpegTurbo(deps, bytes, opts)
                 local rrw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
                 local rrh = math.max(1, math.floor(tonumber(opts.region.h) or orig_h))
                 region_exceeds_budget = (rrw * rrh * bpp > budget_bytes)
-                    or (rrw * rrh * 4 > pipeline.LOWMEM_WORK_MAX_BYTES)
+                    or (rrw * rrh * 4 > work_max_bytes)
             else
                 region_exceeds_budget = (orig_w * orig_h * bpp > budget_bytes)
-                    or (orig_w * orig_h * 4 > pipeline.LOWMEM_WORK_MAX_BYTES)
+                    or (orig_w * orig_h * 4 > work_max_bytes)
             end
         end
         if host.tj_has_scale and not opts.skip_scale
@@ -307,7 +306,7 @@ local function decodeJpegTurbo(deps, bytes, opts)
                 local rrw = math.max(1, math.floor(tonumber(opts.region.w) or orig_w))
                 local rrh = math.max(1, math.floor(tonumber(opts.region.h) or orig_h))
                 local rdw, rdh = pipeline.computeBudgetedTarget(
-                    rrw, rrh, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+                    rrw, rrh, bpp, opts, opts.max_w, opts.max_h
                 )
                 target_w = math.max(1, math.floor(orig_w * (rdw / rrw)))
                 target_h = math.max(1, math.floor(orig_h * (rdh / rrh)))
@@ -334,7 +333,7 @@ local function decodeJpegTurbo(deps, bytes, opts)
                         eff_out = crw * crh * bpp
                         eff_work = crw * crh * 4
                     end
-                    if eff_out <= budget_bytes and eff_work <= pipeline.LOWMEM_WORK_MAX_BYTES then
+                    if eff_out <= budget_bytes and eff_work <= work_max_bytes then
                         local area = sw * sh
                         if sw >= target_w and sh >= target_h then
                             if best_area == nil or area < best_area then
@@ -411,15 +410,15 @@ local function decodeJpegTurbo(deps, bytes, opts)
             end
         end
 
-        -- Hard AT-03 64 MiB workspace cap: NEVER return attempted=false on overflow (prevents
+        -- Hard AT-03 workspace cap: NEVER return attempted=false on overflow (prevents
         -- self-defeating fallback to uncapped ffi/jpeg or full-frame MuPDF!).
         local est_work = dec_w * dec_h * 4
-        if dec_w <= 0 or dec_h <= 0 or est_work > pipeline.LOWMEM_WORK_MAX_BYTES then
+        if dec_w <= 0 or dec_h <= 0 or est_work > work_max_bytes then
             return nil, nil, "image_exceeds_work_memory_cap", true
         end
 
-        -- Only allow CMYK/YCCK fallback to MuPDF when full original image fits AT-03 64 MiB cap.
-        local can_cmyk_fallback = (orig_w * orig_h * 4) <= pipeline.LOWMEM_WORK_MAX_BYTES
+        -- Only allow CMYK/YCCK fallback to MuPDF when full original image fits AT-03 workspace cap.
+        local can_cmyk_fallback = (orig_w * orig_h * 4) <= work_max_bytes
 
         out_bb = BB.new(dec_w, dec_h, bb_type)
         if is_cmyk_family then
@@ -966,7 +965,7 @@ local function decodeViaKoMupdf(deps, bytes, opts)
         local src_is_bgr = (ko_mupdf.bgr == true)
         local bpp = want_color and 3 or 1
         local dst_w, dst_h, needs_lowmem = pipeline.computeBudgetedTarget(
-            slice_w, slice_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+            slice_w, slice_h, bpp, opts, opts.max_w, opts.max_h
         )
         if opts.skip_scale then
             dst_w, dst_h = slice_w, slice_h
@@ -1200,7 +1199,7 @@ local function decodeWebpKoDemux(deps, bytes, opts)
         local has_bgr = (opts.has_bgr == true)
         local bpp = want_color and 3 or 1
         local dst_w, dst_h, needs_lowmem = pipeline.computeBudgetedTarget(
-            slice_w, slice_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+            slice_w, slice_h, bpp, opts, opts.max_w, opts.max_h
         )
         if opts.skip_scale then
             dst_w, dst_h = slice_w, slice_h
@@ -1309,8 +1308,9 @@ local function decodeWebpDirect(deps, bytes, opts)
             used_lowmem = true
         end
 
+        local work_max_bytes = select(2, pipeline.resolveMemoryBudgets(opts))
         local dst_w, dst_h, needs_lowmem = pipeline.computeBudgetedTarget(
-            eff_w, eff_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+            eff_w, eff_h, bpp, opts, opts.max_w, opts.max_h
         )
         if not opts.skip_scale and (dst_w < eff_w or dst_h < eff_h) then
             cfg[0].options.use_scaling = 1
@@ -1324,7 +1324,7 @@ local function decodeWebpDirect(deps, bytes, opts)
         local final_dec_w = (cfg[0].options.use_scaling == 1) and dst_w or eff_w
         local final_dec_h = (cfg[0].options.use_scaling == 1) and dst_h or eff_h
         if final_dec_w <= 0 or final_dec_h <= 0
-            or (final_dec_w * final_dec_h * 4) > pipeline.LOWMEM_WORK_MAX_BYTES then
+            or (final_dec_w * final_dec_h * 4) > work_max_bytes then
             return nil, nil, "image_exceeds_work_memory_cap"
         end
 
@@ -1535,7 +1535,8 @@ decodeMupdfIsolated = function(deps, bytes, opts)
     end
 
     local pipeline = deps.pipeline
-    local MUPDF_CTX_STORE_BYTES = 32 * 1024 * 1024
+    local work_max_bytes = select(2, pipeline.resolveMemoryBudgets(opts))
+    local MUPDF_CTX_STORE_BYTES = math.min(32 * 1024 * 1024, work_max_bytes)
     local ctx = M.fz_new_context_imp(nil, nil, MUPDF_CTX_STORE_BYTES, ver)
     if ctx == nil then
         return nil, nil, "fz_new_context_imp failed"
@@ -1602,7 +1603,7 @@ decodeMupdfIsolated = function(deps, bytes, opts)
         local has_bgr = (opts.has_bgr == true)
         local bpp = want_color and 3 or 1
         local dst_w, dst_h, needs_lowmem = pipeline.computeBudgetedTarget(
-            slice_w, slice_h, bpp, opts.is_high_ram, opts.max_w, opts.max_h
+            slice_w, slice_h, bpp, opts, opts.max_w, opts.max_h
         )
         if opts.skip_scale then
             dst_w, dst_h = slice_w, slice_h

@@ -656,7 +656,13 @@ function ApiClient.new(opts)
     local owns_pool = false
     local pool = opts.pool
     if not pool then
-        pool = HttpWorker.Pool.new({ is_high_ram = opts.is_high_ram })
+        pool = HttpWorker.Pool.new({
+            max_workers = opts.max_workers,
+            is_high_ram = opts.is_high_ram,
+            is_ultra_low_ram = opts.is_ultra_low_ram,
+            ram_tier = opts.ram_tier,
+            ram_info = opts.ram_info,
+        })
         owns_pool = true
     end
     local server_url = type(opts.server_url) == "string" and opts.server_url:gsub("/+$", "") or ""

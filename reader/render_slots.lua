@@ -31,16 +31,20 @@ and slot decode/profile planners for `reader/stream_reader.lua`:
 local RenderSlots = {}
 
 -- Fallback defaults when invoked standalone without StreamReader facade overrides
--- (authoritative AT-04 / AT-05 bindings stay locked verbatim in reader/stream_reader.lua).
+-- (authoritative AT-01 / AT-03 / AT-04 / AT-05 bindings stay locked verbatim in their owner modules).
+local DEFAULT_RAW_CACHE_MB_ULTRA_LOW_RAM = 3
 local DEFAULT_RAW_CACHE_MB_LOW_RAM = 8
 local DEFAULT_RAW_CACHE_MB_HIGH_RAM = 24
+local DEFAULT_ULTRA_LOW_RAM_TIER_THRESHOLD_MB = 384
 local DEFAULT_RAM_TIER_THRESHOLD_MB = 768
 local DEFAULT_SPREAD_ASPECT_THRESHOLD = 1.15
 local DEFAULT_SPREAD_MAX_ASPECT = 2.1
 local DEFAULT_TALL_STRIP_STEP_RATIO = 0.85
 
+local STASH_MB_ULTRA_LOW_RAM = 6
 local STASH_MB_LOW_RAM = 16
 local STASH_MB_HIGH_RAM = 32
+local CGROUP_V1_UNLIMITED_STR = "1152921504606846976" -- 2^60 bytes
 local TALL_STRIP_TRIGGER_HEIGHT_RATIO = 1.35
 local TALL_STRIP_LANDSCAPE_MIN_ASPECT = 1.85
 local MAX_TALL_STRIP_SEGMENTS = 128
@@ -293,57 +297,282 @@ end
 -- 1. Pure Functions: RAM Tier Detection, Reading Direction, RenderSlot Builder
 -- ============================================================================
 
---- Detect RAM tier from explicit MiB count, `/proc/meminfo` text, or host `/proc/meminfo`.
--- Isolated from MangaReader lifecycle so future cgroup / <384 MiB ultra-low-RAM tiers
--- can extend this function without touching cache or rendering logic.
-function RenderSlots.detectRamTier(meminfo_content_or_ram_mb, opts)
-    local options = type(opts) == "table" and opts or {}
-    local threshold_mb = tonumber(options.ram_tier_threshold_mb) or DEFAULT_RAM_TIER_THRESHOLD_MB
-    local low_raw_mb = tonumber(options.raw_cache_mb_low_ram) or DEFAULT_RAW_CACHE_MB_LOW_RAM
-    local high_raw_mb = tonumber(options.raw_cache_mb_high_ram) or DEFAULT_RAW_CACHE_MB_HIGH_RAM
-    local low_stash_mb = tonumber(options.stash_mb_low_ram) or STASH_MB_LOW_RAM
-    local high_stash_mb = tonumber(options.stash_mb_high_ram) or STASH_MB_HIGH_RAM
+local function readSmallFile(path, max_bytes)
+    if type(path) ~= "string" or path == "" then
+        return nil
+    end
+    local f = io.open(path, "rb")
+    if not f then
+        return nil
+    end
+    local content = f:read(max_bytes or 8192)
+    f:close()
+    return type(content) == "string" and content or nil
+end
 
-    local ram_mb = nil
-    if type(meminfo_content_or_ram_mb) == "number" then
-        ram_mb = math.max(0, math.floor(meminfo_content_or_ram_mb))
-    elseif type(meminfo_content_or_ram_mb) == "string" then
-        local kb = meminfo_content_or_ram_mb:match("[Mm]em[Tt]otal:%s*(%d+)%s*[Kk][Bb]")
-        if kb then
-            ram_mb = math.floor((tonumber(kb) or 0) / 1024)
+local function parseMeminfoTotalMb(text)
+    if type(text) ~= "string" or text == "" then
+        return nil
+    end
+    local kb = text:match("[Mm]em[Tt]otal:%s*(%d+)%s*[Kk][Bb]")
+    if not kb then
+        return nil
+    end
+    local n = tonumber(kb)
+    if not n or n <= 0 then
+        return nil
+    end
+    return math.floor(n / 1024)
+end
+
+local function parsePositiveIntBytes(raw, enforce_lt_2_60)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local trimmed = raw:match("^%s*(.-)%s*$")
+    if not trimmed or trimmed == "" or string.lower(trimmed) == "max" then
+        return nil
+    end
+    if not trimmed:match("^%d+$") then
+        return nil
+    end
+    local digits = trimmed:gsub("^0+", "")
+    if digits == "" then
+        return nil
+    end
+    if enforce_lt_2_60 then
+        if #digits > #CGROUP_V1_UNLIMITED_STR
+            or (#digits == #CGROUP_V1_UNLIMITED_STR and digits >= CGROUP_V1_UNLIMITED_STR) then
+            return nil
+        end
+    end
+    local n = tonumber(digits)
+    if not n or n <= 0 or n == math.huge then
+        return nil
+    end
+    return n
+end
+
+local function probeCgroupV2LimitMb(proc_cgroup_path, cgroup_root)
+    local content = readSmallFile(proc_cgroup_path, 8192)
+    if not content then
+        return nil
+    end
+    local rel_path = nil
+    for line in content:gmatch("[^\r\n]+") do
+        local matched = line:match("^0::(.*)$")
+        if matched ~= nil then
+            rel_path = matched:match("^%s*(.-)%s*$")
+            break
+        end
+    end
+    if rel_path == nil then
+        return nil
+    end
+
+    local root = (type(cgroup_root) == "string" and cgroup_root ~= "") and cgroup_root or "/sys/fs/cgroup"
+    root = root:gsub("/+$", "")
+    if root == "" then
+        root = "/"
+    end
+
+    local segments = {}
+    for seg in rel_path:gmatch("[^/]+") do
+        if seg ~= "." and seg ~= ".." then
+            segments[#segments + 1] = seg
+        end
+    end
+
+    local min_bytes = nil
+    for depth = #segments, 0, -1 do
+        local dir = root
+        if depth > 0 then
+            local joined = table.concat(segments, "/", 1, depth)
+            dir = (root == "/") and ("/" .. joined) or (root .. "/" .. joined)
+        end
+        local max_path = (dir == "/") and "/memory.max" or (dir .. "/memory.max")
+        local bytes = parsePositiveIntBytes(readSmallFile(max_path, 256), false)
+        if bytes ~= nil and (min_bytes == nil or bytes < min_bytes) then
+            min_bytes = bytes
+        end
+    end
+
+    if min_bytes == nil then
+        return nil
+    end
+    return math.max(1, math.floor(min_bytes / 1048576))
+end
+
+local function probeCgroupV1LimitMb(v1_limit_path)
+    local bytes = parsePositiveIntBytes(readSmallFile(v1_limit_path, 256), true)
+    if bytes == nil then
+        return nil
+    end
+    return math.max(1, math.floor(bytes / 1048576))
+end
+
+--- Detect 3-tier RAM profile (`ultra_low` <384 MiB, `low` 384..767 MiB, `high` >=768 MiB).
+-- Priority: explicit value/table/KOREADER_SIM_RAM_MB -> Linux cgroup v2 hierarchy walk
+-- (and cgroup v1 <2^60) -> /proc/meminfo MemTotal; takes min(cgroup, MemTotal) when both exist.
+function RenderSlots.detectRamTier(opts_or_meminfo, thresholds)
+    local probe_opts = type(opts_or_meminfo) == "table" and opts_or_meminfo or {}
+    local th = type(thresholds) == "table" and thresholds or {}
+    local ultra_low_threshold_mb = tonumber(th.ultra_low_ram_tier_threshold_mb)
+        or tonumber(probe_opts.ultra_low_ram_tier_threshold_mb)
+        or DEFAULT_ULTRA_LOW_RAM_TIER_THRESHOLD_MB
+    local high_threshold_mb = tonumber(th.ram_tier_threshold_mb)
+        or tonumber(probe_opts.ram_tier_threshold_mb)
+        or DEFAULT_RAM_TIER_THRESHOLD_MB
+    local ultra_raw_mb = tonumber(th.raw_cache_mb_ultra_low_ram)
+        or tonumber(probe_opts.raw_cache_mb_ultra_low_ram)
+        or DEFAULT_RAW_CACHE_MB_ULTRA_LOW_RAM
+    local low_raw_mb = tonumber(th.raw_cache_mb_low_ram)
+        or tonumber(probe_opts.raw_cache_mb_low_ram)
+        or DEFAULT_RAW_CACHE_MB_LOW_RAM
+    local high_raw_mb = tonumber(th.raw_cache_mb_high_ram)
+        or tonumber(probe_opts.raw_cache_mb_high_ram)
+        or DEFAULT_RAW_CACHE_MB_HIGH_RAM
+    local ultra_stash_mb = tonumber(th.stash_mb_ultra_low_ram)
+        or tonumber(probe_opts.stash_mb_ultra_low_ram)
+        or STASH_MB_ULTRA_LOW_RAM
+    local low_stash_mb = tonumber(th.stash_mb_low_ram)
+        or tonumber(probe_opts.stash_mb_low_ram)
+        or STASH_MB_LOW_RAM
+    local high_stash_mb = tonumber(th.stash_mb_high_ram)
+        or tonumber(probe_opts.stash_mb_high_ram)
+        or STASH_MB_HIGH_RAM
+
+    local effective_ram_mb = nil
+    local meminfo_ram_mb = nil
+    local cgroup_limit_mb = nil
+    local source = nil
+
+    if type(opts_or_meminfo) == "number" then
+        local n = math.floor(opts_or_meminfo)
+        if n > 0 then
+            effective_ram_mb = n
+            source = "explicit"
+        end
+    elseif type(opts_or_meminfo) == "string" then
+        local parsed_mi = parseMeminfoTotalMb(opts_or_meminfo)
+        if parsed_mi then
+            effective_ram_mb = parsed_mi
+            meminfo_ram_mb = parsed_mi
+            source = "meminfo"
         else
-            local plain = tonumber(meminfo_content_or_ram_mb:match("^%s*(%d+)%s*$"))
-            if plain then
-                ram_mb = math.floor(plain)
+            local plain = tonumber(opts_or_meminfo:match("^%s*(%d+)%s*$"))
+            if plain and plain > 0 then
+                effective_ram_mb = math.floor(plain)
+                source = "explicit"
             end
         end
-    elseif meminfo_content_or_ram_mb == nil then
-        local f = io.open("/proc/meminfo", "rb")
-        if f then
-            local content = f:read(4096) or ""
-            f:close()
-            local kb = content:match("[Mm]em[Tt]otal:%s*(%d+)%s*[Kk][Bb]")
-            if kb then
-                ram_mb = math.floor((tonumber(kb) or 0) / 1024)
+    else
+        -- nil or table options: check explicit ram_mb -> KOREADER_SIM_RAM_MB -> cgroup & meminfo.
+        if type(probe_opts.ram_mb) == "number" and probe_opts.ram_mb > 0 then
+            effective_ram_mb = math.floor(probe_opts.ram_mb)
+            source = "explicit"
+        else
+            local env_raw = nil
+            if type(probe_opts.getenv) == "function" then
+                env_raw = probe_opts.getenv("KOREADER_SIM_RAM_MB")
+            elseif probe_opts.sim_ram_mb ~= nil then
+                env_raw = probe_opts.sim_ram_mb
+            elseif probe_opts.ignore_env ~= true and type(probe_opts.meminfo) ~= "string" then
+                env_raw = os.getenv("KOREADER_SIM_RAM_MB")
+            end
+            local sim_num = tonumber(env_raw)
+            if sim_num and sim_num > 0 then
+                effective_ram_mb = math.floor(sim_num)
+                source = "env"
+            else
+                local cgroup_source = nil
+                local has_custom_v2 = (probe_opts.proc_cgroup_path ~= nil) or (probe_opts.cgroup_root ~= nil)
+                if probe_opts.proc_cgroup_path ~= false then
+                    local v2_mb = probeCgroupV2LimitMb(
+                        probe_opts.proc_cgroup_path or "/proc/self/cgroup",
+                        probe_opts.cgroup_root or "/sys/fs/cgroup"
+                    )
+                    if v2_mb then
+                        cgroup_limit_mb = v2_mb
+                        cgroup_source = "cgroup_v2"
+                    end
+                end
+                if probe_opts.cgroup_v1_limit_path ~= false then
+                    local should_probe_v1 = (type(probe_opts.cgroup_v1_limit_path) == "string")
+                        or (not has_custom_v2 and cgroup_limit_mb == nil)
+                    if should_probe_v1 then
+                        local v1_mb = probeCgroupV1LimitMb(
+                            probe_opts.cgroup_v1_limit_path or "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+                        )
+                        if v1_mb and (cgroup_limit_mb == nil or v1_mb < cgroup_limit_mb) then
+                            cgroup_limit_mb = v1_mb
+                            cgroup_source = "cgroup_v1"
+                        end
+                    end
+                end
+
+                if type(probe_opts.meminfo) == "string" then
+                    meminfo_ram_mb = parseMeminfoTotalMb(probe_opts.meminfo)
+                elseif probe_opts.meminfo_path ~= false then
+                    meminfo_ram_mb = parseMeminfoTotalMb(
+                        readSmallFile(probe_opts.meminfo_path or "/proc/meminfo", 4096)
+                    )
+                end
+
+                if cgroup_limit_mb and meminfo_ram_mb then
+                    if cgroup_limit_mb <= meminfo_ram_mb then
+                        effective_ram_mb = cgroup_limit_mb
+                        source = cgroup_source or "cgroup_v2"
+                    else
+                        effective_ram_mb = meminfo_ram_mb
+                        source = "meminfo"
+                    end
+                elseif cgroup_limit_mb then
+                    effective_ram_mb = cgroup_limit_mb
+                    source = cgroup_source or "cgroup_v2"
+                elseif meminfo_ram_mb then
+                    effective_ram_mb = meminfo_ram_mb
+                    source = "meminfo"
+                end
             end
         end
     end
 
-    if ram_mb == nil or ram_mb <= 0 then
-        ram_mb = 512
+    if effective_ram_mb == nil or effective_ram_mb <= 0 then
+        effective_ram_mb = 512
+        source = "fallback"
     end
 
-    local is_high_ram = ram_mb >= threshold_mb
-    local raw_cache_mb = is_high_ram and high_raw_mb or low_raw_mb
-    local stash_max_mb = is_high_ram and high_stash_mb or low_stash_mb
+    local is_ultra_low_ram = effective_ram_mb < ultra_low_threshold_mb
+    local is_high_ram = (not is_ultra_low_ram) and (effective_ram_mb >= high_threshold_mb)
+    local tier = is_ultra_low_ram and "ultra_low" or (is_high_ram and "high" or "low")
+    local raw_cache_mb = is_ultra_low_ram and ultra_raw_mb or (is_high_ram and high_raw_mb or low_raw_mb)
+    local stash_mb = is_ultra_low_ram and ultra_stash_mb or (is_high_ram and high_stash_mb or low_stash_mb)
+    local max_workers = is_ultra_low_ram and 1 or (is_high_ram and 3 or 2)
+    local prefetch_ahead = is_ultra_low_ram and 0 or (is_high_ram and 2 or 1)
+    local stash_sibling = not is_ultra_low_ram
+    local lowmem_output_bytes = is_ultra_low_ram and 4194304 or (is_high_ram and 16777216 or 8388608)
+    local lowmem_work_max_bytes = is_ultra_low_ram and 25165824 or 67108864
+
     return {
-        ram_mb = ram_mb,
+        tier = tier,
+        ram_mb = effective_ram_mb,
+        effective_ram_mb = effective_ram_mb,
+        meminfo_ram_mb = meminfo_ram_mb,
+        cgroup_limit_mb = cgroup_limit_mb,
         is_high_ram = is_high_ram,
-        tier = is_high_ram and "high" or "low",
+        is_ultra_low_ram = is_ultra_low_ram,
+        max_workers = max_workers,
         raw_cache_mb = raw_cache_mb,
         raw_cache_bytes = raw_cache_mb * 1024 * 1024,
-        stash_max_mb = stash_max_mb,
-        stash_max_bytes = stash_max_mb * 1024 * 1024,
+        stash_mb = stash_mb,
+        stash_max_mb = stash_mb,
+        stash_max_bytes = stash_mb * 1024 * 1024,
+        prefetch_ahead = prefetch_ahead,
+        stash_sibling = stash_sibling,
+        lowmem_output_bytes = lowmem_output_bytes,
+        lowmem_work_max_bytes = lowmem_work_max_bytes,
+        source = source,
     }
 end
 
@@ -974,6 +1203,10 @@ function RenderSlots.buildDecodeOpts(slot, item, eff, metrics, ctx)
         grayscale_mode = cfg.grayscale_mode == true,
         want_color = want_color,
         is_high_ram = c.is_high_ram == true,
+        is_ultra_low_ram = c.is_ultra_low_ram == true,
+        ram_tier = c.ram_tier,
+        lowmem_output_bytes = c.lowmem_output_bytes,
+        lowmem_work_max_bytes = c.lowmem_work_max_bytes,
         is_color_screen = is_color,
         device = c.device,
         applied_ops = c.applied_ops,

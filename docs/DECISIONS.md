@@ -11,14 +11,14 @@
 - **UD-05（1:1 纯在线书架、直达与 EPUB）**：纯黑白直角零动画复刻安卓电纸书在线书架、多版本详情与书架设置，**禁扫本地书**；主屏采用精简顶栏系统状态栏（电量/Wi-Fi/时间）+ 按需子栏并持久记忆浏览状态，底置 **6-Tab**（首页 / 书库 / 收藏 / 列表 / 历史 / 内嵌设置，含 `[搜索漫画]` 与 `[退出 MangaAlpha]`，收敛账户/显示/插件）；支持 `MangaAlpha.mangaalpha` 与 **Kobo NickelMenu 直达**（退默认返 Kobo 原生 + 一键装卸，KUAL 同机制）；配对主推 `mangaalpha.txt`（可选 `insecure_tls=1`）导入即焚 + 手输 Key，附账密换签 Key；砍 AI/CV 气泡与连续条漫（长竖图 85% 分段）；**`v0.1.0` 不做离线下载**，仅在线 EPUB 移交 `ReaderUI`（远期离线漫画由 `MangaReader` 打开）。
 - **UD-06（1:1 阅读器、三层配置与巧思）**：复刻底部水平跳页条（RTL 镜像）、底栏 5 图标（第 4 格「看大图」）、长按 5 项菜单、零滚动 3-Tab 抽屉与 256B LUT 净底色阶（彩屏亮度等比缩放）+ 反色；采用 `koreader.reader.global` / `series.<id>` / `device.<id>` 三层正规空间（本地优先、旧服 400 静默降级）；图像管线支持内存预算内等比放大全屏、保守贴边裁白边、单页附 `low_bw=0` 与冷门格式转 JPEG 兜底；阅读器默认隐藏页码、默认 `every_1` 每页全刷且「分段刷新」默认 `off`；配齐单页/切半/10 寸横屏双页（Cover First）、四象限+`/raw` 局部原图、双路径无闪扫页+`24×32` 残影全刷、原生前光及实体键/遥控；支持插件内休眠漫画封面锁屏（不改宿主 `lastfile`，唤醒/退出/重启自动原子还原）、亮屏 Wi-Fi 保活与断网重连/加载重试面板。
 
-## 二、 AI 工程折中透明区（AT-* · 37 常量）
+## 二、 AI 工程折中透明区（AT-* · 42 常量）
 
 | ID | 常量绑定（`file: CONST = value`） | 理由 |
 | :--- | :--- | :--- |
-| **AT-01** | `http_worker.lua: MAX_WORKERS_LOW_RAM = 2`<br>`http_worker.lua: MAX_WORKERS_HIGH_RAM = 3`<br>`http_worker.lua: MAX_DOWNLOAD_WORKERS = 1` | Low 1+1/High 2+1 防 COW；download 限 1 |
+| **AT-01** | `http_worker.lua: MAX_WORKERS_ULTRA_LOW_RAM = 1`<br>`http_worker.lua: MAX_WORKERS_LOW_RAM = 2`<br>`http_worker.lua: MAX_WORKERS_HIGH_RAM = 3`<br>`http_worker.lua: MAX_DOWNLOAD_WORKERS = 1` | Ultra-Low 1 / Low 1+1 / High 2+1 防 COW；download 限 1 |
 | **AT-02** | `http_worker.lua: PIPE_POLL_BUDGET_SEC = 0.002`<br>`http_worker.lua: STREAM_SINK_CHUNK_BYTES = 65536` | 全池 `2ms` 排空；`64K` 流式写盘 `O(1)` |
-| **AT-03** | `reader/image_pipeline.lua: LOWMEM_OUTPUT_BYTES_LOW_RAM = 8388608`<br>`reader/image_pipeline.lua: LOWMEM_OUTPUT_BYTES_HIGH_RAM = 16777216`<br>`reader/image_pipeline.lua: LOWMEM_WORK_MAX_BYTES = 67108864` | `w*h*bpp` 防彩屏 OOM，工作区 64M |
-| **AT-04** | `reader/stream_reader.lua: RAW_CACHE_MB_LOW_RAM = 8`<br>`reader/stream_reader.lua: RAW_CACHE_MB_HIGH_RAM = 24`<br>`reader/stream_reader.lua: RAM_TIER_THRESHOLD_MB = 768` | 纯内存预取；`<768M` Low-RAM |
+| **AT-03** | `reader/image_pipeline.lua: LOWMEM_OUTPUT_BYTES_ULTRA_LOW_RAM = 4194304`<br>`reader/image_pipeline.lua: LOWMEM_OUTPUT_BYTES_LOW_RAM = 8388608`<br>`reader/image_pipeline.lua: LOWMEM_OUTPUT_BYTES_HIGH_RAM = 16777216`<br>`reader/image_pipeline.lua: LOWMEM_WORK_MAX_BYTES_ULTRA_LOW_RAM = 25165824`<br>`reader/image_pipeline.lua: LOWMEM_WORK_MAX_BYTES = 67108864` | `w*h*bpp` 防 OOM（Ultra-Low 4M/24M，常规 8M/16M/64M） |
+| **AT-04** | `reader/stream_reader.lua: RAW_CACHE_MB_ULTRA_LOW_RAM = 3`<br>`reader/stream_reader.lua: RAW_CACHE_MB_LOW_RAM = 8`<br>`reader/stream_reader.lua: RAW_CACHE_MB_HIGH_RAM = 24`<br>`reader/stream_reader.lua: ULTRA_LOW_RAM_TIER_THRESHOLD_MB = 384`<br>`reader/stream_reader.lua: RAM_TIER_THRESHOLD_MB = 768` | 纯内存预取；`<384M` Ultra-Low / `<768M` Low-RAM |
 | **AT-05** | `reader/stream_reader.lua: SPREAD_ASPECT_THRESHOLD = 1.15`<br>`reader/stream_reader.lua: SPREAD_MAX_ASPECT = 2.1`<br>`reader/stream_reader.lua: TALL_STRIP_STEP_RATIO = 0.85` | `>=1.15` 宽图（切半 `<=2.1`）；长图 85% |
 | **AT-06** | `ui/widgets.lua: COVER_REFRESH_COALESCE_SEC = 0.20`<br>`ui/widgets.lua: COVER_REFRESH_MAX_WAIT_SEC = 0.45`<br>`storage.lua: COVER_DISK_CACHE_MAX_BYTES = 33554432` | `200/450ms` 合并；32M 隐盘缓禁 `/tmp` |
 | **AT-07** | `diag_logger.lua: DIAG_MAX_REPORT_BYTES = 49152`<br>`diag_logger.lua: DIAG_MAX_JSON_PAYLOAD_BYTES = 63488`<br>`diag_logger.lua: DIAG_CRASH_LOG_TAIL_BYTES = 16384`<br>`diag_logger.lua: DIAG_AUTO_REPORT_COOLDOWN_SEC = 60` | 48K+62K 防 413 + 16K 尾段 + 60s 冷却 |

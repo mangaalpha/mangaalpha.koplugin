@@ -56,45 +56,54 @@ jobs:
           REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
-          CI_JSON="$(gh api "repos/${REPO_SLUG}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}")"
+          CI_JSON="$(gh api "repos/${REPO_SLUG}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&branch=main")"
           CI_JSON="$CI_JSON" python3 - "$COMMIT_SHA" <<'PY'
           import json, os, sys
           sha = sys.argv[1].strip().lower()
           data = json.loads(os.environ["CI_JSON"])
           runs = data.get("workflow_runs") or []
-          ok_runs = [
+          main_runs = [
               r for r in runs
               if isinstance(r, dict)
               and str(r.get("head_sha", "")).lower() == sha
-              and r.get("status") == "completed"
-              and r.get("conclusion") == "success"
-              and r.get("run_attempt") == 1
+              and str(r.get("head_branch", "")) == "main"
           ]
-          if not ok_runs:
-              print(f"ERROR: No completed+success Attempt-1 ci.yml run found for {sha}", file=sys.stderr)
+          if not main_runs:
+              print(f"ERROR: No main-branch ci.yml run found for {sha}", file=sys.stderr)
               sys.exit(1)
-          print(f"Verified CI Attempt-1 green: run_id={ok_runs[0].get('id')} sha={sha}")
+          bad_runs = [
+              r for r in main_runs
+              if not (
+                  r.get("status") == "completed"
+                  and r.get("conclusion") == "success"
+                  and type(r.get("run_attempt")) is int
+                  and r.get("run_attempt") == 1
+              )
+          ]
+          if bad_runs:
+              print(
+                  f"ERROR: Not all main ci.yml runs are completed+success Attempt-1 for {sha}: "
+                  f"id={bad_runs[0].get('id')} status={bad_runs[0].get('status')} "
+                  f"conclusion={bad_runs[0].get('conclusion')} attempt={bad_runs[0].get('run_attempt')}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified CI Attempt-1 green on main: run_ids={[r.get('id') for r in main_runs]} sha={sha}")
           PY
 
       - name: Install LuaJIT, luacheck, and busted
         run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources || true
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends luajit luarocks liblua5.1-0-dev build-essential
+          sudo bash scripts/ci/sanitize-ubuntu-apt.sh
+          source scripts/ci/sanitize-ubuntu-apt.sh
+          apt_retry sudo apt-get update
+          apt_retry sudo apt-get install -y --no-install-recommends luajit luarocks liblua5.1-0-dev build-essential
           sudo luarocks --lua-version=5.1 install luacheck 1.2.0
           sudo luarocks --lua-version=5.1 install busted 2.3.0
 
       - name: Run full fast gates and ASan C shim verification
         run: |
           set -euo pipefail
-          luacheck .
-          while IFS= read -r -d '' f; do
-            LUA_CHECK_FILE="$f" luajit -e 'assert(loadfile(assert(os.getenv("LUA_CHECK_FILE"))))'
-          done < <(find . -name '*.lua' -not -path './.git/*' -print0)
-          busted --lua=luajit -v
-          python3 scripts/verify-decisions.py
-          python3 scripts/privacy-scan.py --tree-only
-          python3 -m unittest -v scripts/test_gates_and_privacy.py
+          bash scripts/verify-fast-ci.sh --no-receipt
           bash scripts/kobo-shim/build-shim.sh --asan
 
       - name: Package deterministic dual-asset zips and SHA256SUMS
