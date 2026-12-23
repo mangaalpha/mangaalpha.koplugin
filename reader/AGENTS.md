@@ -14,11 +14,13 @@
 | `image_decoders.lua` | 四大原生解码器（`libturbojpeg`、`libpng16` 校验 + MuPDF、`libwebp`、`32 MiB` 独立 MuPDF `fz_context` 兜底） |
 | `reader_chrome.lua` / `reader_drawer_blocks.lua` | 唤醒顶底栏、跳页/长按/解锁弹窗与手势栈；4 类 1-bit 设置块与 3-Tab 抽屉组装 |
 | `page_source.lua` / `reader_settings.lua` | `PageDataSource` 契约与远程页源（预留离线切换点）；三层配置空间（`global`/`series`/`device`）与旧服 400 本地降级 |
+| `offload_client.lua` | 服务端算力卸载 v1（`eink_offload_v1`）能力解析、设备 ID 清洗、每槽卸载参数/缓存键规划与 `X-MA-*` 响应头解析 |
 | `eink_swipe_governor.lua` / `quadrant_zoom.lua` / `native_epub_bridge.lua` | `24×32` 残影全刷与非 MTK 扫页治理；四象限 + `/raw` 局部放大；在线 EPUB 移交 `ReaderUI` 与 `onEndOfBook` 续读 |
 
-## 四条硬红线
+## 五条硬红线
 
 1. **双层缓存与 `Blitbuffer` 显式释放顺序（`§1.1`）**：`raw_cache`（压缩字节）与 `decoded_stash`（已解码 `Blitbuffer`）所有权归 `MangaReader`；关闭或切页前**必须先关 `quadrant_zoom` viewport 再释放父 `Blitbuffer`**，所有正常/异常分支禁依赖 GC。
 2. **缩放两段分工与实际 `bpp` 预算**：解码期 `computeBudgetedTarget` 严格 `<= 1.0`（只缩不放）；Step 6 `computeDisplayTarget` 负责满屏等比放大，且必须按实际输出像素字节（彩屏 `4bpp` `TYPE_BBRGB32` / 灰阶 `1bpp`）严守 `AT-03` 字节预算防 OOM。
 3. **非 MTK 默认刷新与扫页铁律**：默认刷新策略 `every_1`（每页全刷），「分段刷新」默认 `off`；阅读器默认隐藏底部页码（`show_page_number = false`），单页请求附 `low_bw=0` 且冷门格式（AVIF/HEIC/JXL）触发一次性 `bypass_low_bw=false` JPEG 兜底。
 4. **定时器与现场恢复（`§1.6`）**：`onSuspend` / 退出必退订 Wi-Fi 保活、10s 进度防抖、5s 引导等全部 `UIManager:scheduleIn` 定时器，并原子恢复原生屏保设置（零 `lastfile` 污染）。
+5. **黑夜画布、反底片补偿与卸载响应头真相源**：画布必走 `Theme.readerCanvasBg`，全 5 模式（`single`/`split`/`strip`/`dual`/`quadrant_zoom`）在 `blitFrom` 后、叠层前调用零拷贝 `Theme.applyMediaInvertCompensation`；切黑夜禁清 `decoded_stash` 且不改 `eink=1&invert=1`；`eink_offload_v1` 以 `X-MA-Applied-Ops`/`X-MA-Offload-Fallback` 响应头为唯一真相源（缺头或 `Fallback=1` 全量回落本地管线）。

@@ -15,6 +15,8 @@ and full-screen dirty wipe on close or height shrink (UD-01, UD-05, UD-06).
 
 -- INVARIANT(§1.1, §1.6)
 
+local RemoteControl = require("remote_control")
+
 local BottomSheet = {}
 
 local function dispatchHoldInBlocks(Theme, blocks, ges)
@@ -65,6 +67,10 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         on_close = nil,
         ui_manager = nil,
         screen = nil,
+        remote_control_enabled = nil,
+        is_remote_enabled = nil,
+        remote_enabled = nil,
+        config = nil,
         radius = Theme.RADIUS,
         top_border = Theme.BORDER_THICK,
         has_scrim = false,
@@ -101,6 +107,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
             text = tr("上一页"),
             text_scale = self.text_scale,
             enabled = false,
+            screen = self.screen,
             callback = function()
                 this:prevPage()
             end,
@@ -110,11 +117,13 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
             text_scale = self.text_scale,
             enabled = true,
             bold = true,
+            screen = self.screen,
         }
         self.next_button = Theme.MonoButton:new{
             text = tr("下一页"),
             text_scale = self.text_scale,
             enabled = false,
+            screen = self.screen,
             callback = function()
                 this:nextPage()
             end,
@@ -123,6 +132,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
             text = tr("关闭"),
             text_scale = self.text_scale,
             selected = true,
+            screen = self.screen,
             callback = function()
                 this:close()
             end,
@@ -138,6 +148,28 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         self.key_events.SheetNextPage = { { self._pg_fwd_keys }, event = "SheetNextPage" }
         self.key_events.SheetPrevPage = { { self._pg_back_keys }, event = "SheetPrevPage" }
         self.key_events.Close = { { self._back_keys }, event = "Close" }
+
+        -- Bind external remote control: flip drawer pages when enabled & multi-page;
+        -- swallow unconditionally on single-page/disabled/closed to block passthrough.
+        local function canSheetRemoteTurn(sheet)
+            return (not sheet._closed) and H.isRemoteEnabled(sheet) and sheet:getPageCount() > 1
+        end
+        RemoteControl.bindView(self, {
+            block_passthrough = function(sheet)
+                return not canSheetRemoteTurn(sheet)
+            end,
+            is_enabled = function(sheet)
+                return canSheetRemoteTurn(sheet)
+            end,
+            on_next = function(sheet)
+                sheet:nextPage()
+            end,
+            on_prev = function(sheet)
+                sheet:prevPage()
+            end,
+            ui_manager = self.ui_manager,
+            screen = self.screen,
+        })
 
         self:_repaginate(false)
         self:setPage(self.page or 1)
@@ -454,12 +486,15 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         local sh = self._sheet_size.h
         local sx = ox + math.floor((self._metrics.w - sw) / 2)
         local sy = oy + (self._metrics.h - sh)
+        local scr = self.screen
+        local surface = Theme.surface(scr)
+        local ink = Theme.ink(scr)
         self.dimen = Theme.newGeom(ox, oy, self._metrics.w, self._metrics.h)
         self.sheet_dimen = Theme.newGeom(sx, sy, sw, sh)
 
-        -- Pure white 0dp drawer anchored at screen bottom with 2px solid black top border (no scrim).
-        Theme.paintRect(bb, sx, sy, sw, sh, Theme.WHITE)
-        Theme.paintRect(bb, sx, sy, sw, self.top_border, Theme.BLACK)
+        -- Pure 1-bit 0dp drawer anchored at screen bottom with 2px solid top border (no scrim).
+        Theme.paintRect(bb, sx, sy, sw, sh, surface)
+        Theme.paintRect(bb, sx, sy, sw, self.top_border, ink)
 
         local inner_x = sx + self._pad_x
         local inner_w = math.max(1, sw - 2 * self._pad_x)
@@ -468,12 +503,12 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         if self._title_h > 0 then
             local title_pt = Theme.scaleFont(18, self.text_scale)
             Theme.paintText(bb, inner_x, cur_y, inner_w, self._title_h - 8, self.title, title_pt, {
-                fg = Theme.BLACK,
-                bg = Theme.WHITE,
+                fg = ink,
+                bg = surface,
                 bold = true,
                 align = "left",
             })
-            Theme.paintRect(bb, inner_x, cur_y + self._title_h - 5, inner_w, Theme.BORDER_THIN, Theme.BLACK)
+            Theme.paintRect(bb, inner_x, cur_y + self._title_h - 5, inner_w, Theme.BORDER_THIN, ink)
             cur_y = cur_y + self._title_h
         end
 
@@ -481,7 +516,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         for i = 1, #self.pinned_blocks do
             local blk = self.pinned_blocks[i]
             if type(blk.paintTo) == "function" then
-                blk:paintTo(bb, inner_x, cur_y)
+                H.paintChildWithScreen(blk, bb, inner_x, cur_y, scr)
             end
             cur_y = cur_y + H.blockHeight(blk) + self.block_gap
         end
@@ -493,13 +528,13 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
             local blk = page_blocks[i]
             local bh = H.blockHeight(blk)
             if type(blk.paintTo) == "function" then
-                blk:paintTo(bb, inner_x, cur_y)
+                H.paintChildWithScreen(blk, bb, inner_x, cur_y, scr)
             end
             cur_y = cur_y + bh + self.block_gap
         end
 
         -- Fixed bottom footer: 1px top divider + [上一页] [第 X / Y 页] [下一页] [关闭]
-        Theme.paintRect(bb, sx, footer_y, sw, Theme.BORDER_THIN, Theme.BLACK)
+        Theme.paintRect(bb, sx, footer_y, sw, Theme.BORDER_THIN, ink)
         local gap = 6
         local btn_y = footer_y + Theme.BORDER_THIN
             + math.floor((self._footer_h - Theme.BORDER_THIN - self._footer_btn_h) / 2)
@@ -516,6 +551,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         local bx = inner_x
         for i = 1, #buttons do
             local spec = buttons[i]
+            spec.btn.screen = scr
             spec.btn.width = spec.w
             spec.btn.height = self._footer_btn_h
             spec.btn:_recomputeSize()

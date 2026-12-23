@@ -17,6 +17,23 @@ stay cleanly isolated across loadFresh("ui.theme") reloads.
 
 local MonoControls = {}
 
+local function paintChildWithScreen(child, bb, x, y, screen)
+    if type(child) ~= "table" or type(child.paintTo) ~= "function" then
+        return
+    end
+    local inherited = (type(screen) ~= "nil") and (type(child.screen) == "nil")
+    if inherited then
+        child.screen = screen
+    end
+    local ok, err = pcall(child.paintTo, child, bb, x, y)
+    if inherited then
+        child.screen = nil
+    end
+    if not ok then
+        error(err)
+    end
+end
+
 -- ============================================================================
 -- Header Layout Pure Helpers
 -- ============================================================================
@@ -144,11 +161,23 @@ local function buildMonoButton(Theme)
         padding_v = nil,
         callback = nil,
         hold_callback = nil,
+        screen = nil,
         radius = Theme.RADIUS,
         is_focusable = true,
         focusable = true,
         focused = false,
     }
+
+    function MonoButton:_resolveColors(screen)
+        local scr = (type(screen) ~= "nil") and screen or self.screen
+        if self.enabled == false then
+            return Theme.surface(scr), Theme.ink(scr)
+        elseif self.selected == true then
+            return Theme.accentBg(scr), Theme.accentInk(scr)
+        else
+            return Theme.surface(scr), Theme.ink(scr)
+        end
+    end
 
     function MonoButton:init()
         self._explicit_bold = self.bold == true
@@ -167,26 +196,21 @@ local function buildMonoButton(Theme)
 
     function MonoButton:_applyStyle()
         self.radius = Theme.RADIUS
+        self.bg, self.fg = self:_resolveColors(self.screen)
         if self.enabled == false then
-            -- Disabled degrades cleanly to 1-bit white/black thin box (no gray text) and drops focusability.
-            self.bg = Theme.WHITE
-            self.fg = Theme.BLACK
+            -- Disabled degrades cleanly to 1-bit surface/ink thin box (no gray text) and drops focusability.
             self.border = Theme.BORDER_THIN
             self.bold = false
             self.is_focusable = false
             self.focusable = false
             self.focused = false
         elseif self.selected == true then
-            self.bg = Theme.BLACK
-            self.fg = Theme.WHITE
             self.border = (self.bordersize ~= nil) and math.max(0, math.floor(tonumber(self.bordersize) or 0))
                 or Theme.BORDER_THICK
             self.bold = true
             self.is_focusable = true
             self.focusable = true
         else
-            self.bg = Theme.WHITE
-            self.fg = Theme.BLACK
             self.border = (self.bordersize ~= nil) and math.max(0, math.floor(tonumber(self.bordersize) or 0))
                 or Theme.BORDER_THIN
             self.bold = self._explicit_bold
@@ -305,11 +329,18 @@ local function buildMonoButton(Theme)
         local ry = math.floor(y or 0)
         self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
-        Theme.paintRect(bb, rx, ry, sz.w, sz.h, self.bg)
+        local scr = self.screen
+        local bg, fg = self:_resolveColors(scr)
+        self.bg = bg
+        self.fg = fg
+        local ink = Theme.ink(scr)
+        local accent_ink = Theme.accentInk(scr)
+
+        Theme.paintRect(bb, rx, ry, sz.w, sz.h, bg)
         local bw = self.focused and Theme.BORDER_THICK or self.border
-        Theme.paintBorder(bb, rx, ry, sz.w, sz.h, bw, Theme.BLACK)
+        Theme.paintBorder(bb, rx, ry, sz.w, sz.h, bw, ink)
         if self.focused and self.selected and sz.w > 8 and sz.h > 8 then
-            Theme.paintBorder(bb, rx + 2, ry + 2, sz.w - 4, sz.h - 4, Theme.BORDER_THIN, Theme.WHITE)
+            Theme.paintBorder(bb, rx + 2, ry + 2, sz.w - 4, sz.h - 4, Theme.BORDER_THIN, accent_ink)
         end
 
         local pt = Theme.scaleFont(self.font_size or 16, self.text_scale)
@@ -317,8 +348,8 @@ local function buildMonoButton(Theme)
         local inner_w = math.max(1, sz.w - 2 * pad_x)
         local inner_h = math.max(1, sz.h - 2 * bw)
         Theme.paintText(bb, rx + pad_x, ry + bw, inner_w, inner_h, self.text, pt, {
-            fg = self.fg,
-            bg = self.bg,
+            fg = fg,
+            bg = bg,
             bold = self.bold,
             align = self.align or "center",
             multiline = self.multiline == true,
@@ -361,6 +392,7 @@ local function buildMonoToggleRow(Theme, tr)
         height = nil,
         text_scale = 1.0,
         callback = nil,
+        screen = nil,
         radius = Theme.RADIUS,
         is_focusable = true,
         focusable = true,
@@ -393,8 +425,8 @@ local function buildMonoToggleRow(Theme, tr)
         self.radius = Theme.RADIUS
         self.is_focusable = self.enabled
         self.focusable = self.enabled
-        self.bg = Theme.WHITE
-        self.fg = Theme.BLACK
+        self.bg = Theme.surface(self.screen)
+        self.fg = Theme.ink(self.screen)
         self:_recomputeSize()
         Theme.bindTapHoldGestures(self)
     end
@@ -491,11 +523,19 @@ local function buildMonoToggleRow(Theme, tr)
         local ry = math.floor(y or 0)
         self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
-        Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.WHITE)
+        local scr = self.screen
+        local surface = Theme.surface(scr)
+        local ink = Theme.ink(scr)
+        local accent_bg = Theme.accentBg(scr)
+        local accent_ink = Theme.accentInk(scr)
+        self.bg = surface
+        self.fg = ink
+
+        Theme.paintRect(bb, rx, ry, sz.w, sz.h, surface)
         if self.focused then
-            Theme.paintBorder(bb, rx, ry, sz.w, sz.h, Theme.BORDER_THICK, Theme.BLACK)
+            Theme.paintBorder(bb, rx, ry, sz.w, sz.h, Theme.BORDER_THICK, ink)
         else
-            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, Theme.BLACK)
+            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, ink)
         end
 
         local pad_x = math.floor(12 * self.text_scale + 0.5)
@@ -507,15 +547,16 @@ local function buildMonoToggleRow(Theme, tr)
         local badge_x = rx + sz.w - pad_x - badge_w
         local badge_y = ry + math.floor((sz.h - badge_h) / 2)
 
-        local box_bg = (self.value and self.enabled) and Theme.BLACK or Theme.WHITE
-        local box_fg = (self.value and self.enabled) and Theme.WHITE or Theme.BLACK
-        local box_bw = (self.value and self.enabled) and Theme.BORDER_THICK or Theme.BORDER_THIN
+        local is_on = self.value and self.enabled
+        local box_bg = is_on and accent_bg or surface
+        local box_fg = is_on and accent_ink or ink
+        local box_bw = is_on and Theme.BORDER_THICK or Theme.BORDER_THIN
         Theme.paintRect(bb, badge_x, badge_y, badge_w, badge_h, box_bg)
-        Theme.paintBorder(bb, badge_x, badge_y, badge_w, badge_h, box_bw, Theme.BLACK)
+        Theme.paintBorder(bb, badge_x, badge_y, badge_w, badge_h, box_bw, ink)
         Theme.paintText(bb, badge_x, badge_y, badge_w, badge_h, badge_txt, badge_pt, {
             fg = box_fg,
             bg = box_bg,
-            bold = self.value and self.enabled,
+            bold = is_on,
             align = "center",
         })
 
@@ -528,21 +569,21 @@ local function buildMonoToggleRow(Theme, tr)
             local gap_y = 4
             local top_y = ry + math.max(4, math.floor((sz.h - (title_h + sub_h + gap_y)) / 2))
             Theme.paintText(bb, rx + pad_x, top_y, text_w, title_h, self.title, title_pt, {
-                fg = Theme.BLACK,
-                bg = Theme.WHITE,
+                fg = ink,
+                bg = surface,
                 bold = true,
                 align = "left",
             })
             Theme.paintText(bb, rx + pad_x, top_y + title_h + gap_y, text_w, sub_h, self.subtitle, sub_pt, {
-                fg = Theme.BLACK,
-                bg = Theme.WHITE,
+                fg = ink,
+                bg = surface,
                 bold = false,
                 align = "left",
             })
         else
             Theme.paintText(bb, rx + pad_x, ry, text_w, sz.h, self.title, title_pt, {
-                fg = Theme.BLACK,
-                bg = Theme.WHITE,
+                fg = ink,
+                bg = surface,
                 bold = true,
                 align = "left",
             })
@@ -570,6 +611,7 @@ local function buildMonoStepper(Theme, MonoButton)
         enabled = true,
         on_change = nil,
         callback = nil,
+        screen = nil,
         radius = Theme.RADIUS,
         is_focusable = true,
         focusable = true,
@@ -604,6 +646,7 @@ local function buildMonoStepper(Theme, MonoButton)
             height = btn_h,
             text_scale = self.text_scale,
             enabled = self.enabled and (self.value > self.min),
+            screen = self.screen,
             callback = function()
                 this:decrement()
             end,
@@ -614,10 +657,13 @@ local function buildMonoStepper(Theme, MonoButton)
             height = btn_h,
             text_scale = self.text_scale,
             enabled = self.enabled and (self.value < self.max),
+            screen = self.screen,
             callback = function()
                 this:increment()
             end,
         }
+        self.bg = Theme.surface(self.screen)
+        self.fg = Theme.ink(self.screen)
         self.is_focusable = self.enabled
         self.focusable = self.enabled
         self:_recomputeSize()
@@ -742,11 +788,17 @@ local function buildMonoStepper(Theme, MonoButton)
         local ry = math.floor(y or 0)
         self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
-        Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.WHITE)
+        local scr = self.screen
+        local surface = Theme.surface(scr)
+        local ink = Theme.ink(scr)
+        self.bg = surface
+        self.fg = ink
+
+        Theme.paintRect(bb, rx, ry, sz.w, sz.h, surface)
         if self.focused then
-            Theme.paintBorder(bb, rx, ry, sz.w, sz.h, Theme.BORDER_THICK, Theme.BLACK)
+            Theme.paintBorder(bb, rx, ry, sz.w, sz.h, Theme.BORDER_THICK, ink)
         else
-            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, Theme.BLACK)
+            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, ink)
         end
 
         local pad_x = math.floor(12 * self.text_scale + 0.5)
@@ -763,12 +815,14 @@ local function buildMonoStepper(Theme, MonoButton)
         local val_x = inc_x - gap - val_w
         local dec_x = val_x - gap - dec_sz.w
 
+        self.dec_button.screen = scr
+        self.inc_button.screen = scr
         self.dec_button:paintTo(bb, dec_x, ctrl_y)
-        Theme.paintRect(bb, val_x, ctrl_y, val_w, inc_sz.h, Theme.WHITE)
-        Theme.paintBorder(bb, val_x, ctrl_y, val_w, inc_sz.h, Theme.BORDER_THIN, Theme.BLACK)
+        Theme.paintRect(bb, val_x, ctrl_y, val_w, inc_sz.h, surface)
+        Theme.paintBorder(bb, val_x, ctrl_y, val_w, inc_sz.h, Theme.BORDER_THIN, ink)
         Theme.paintText(bb, val_x, ctrl_y, val_w, inc_sz.h, self:getValueText(), val_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surface,
             bold = true,
             align = "center",
         })
@@ -777,8 +831,8 @@ local function buildMonoStepper(Theme, MonoButton)
         local title_w = math.max(1, dec_x - (rx + pad_x) - 8)
         local title_pt = Theme.scaleFont(16, self.text_scale)
         Theme.paintText(bb, rx + pad_x, ry, title_w, sz.h, self.title, title_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surface,
             bold = true,
             align = "left",
         })
@@ -803,6 +857,7 @@ local function buildMonoHeader(Theme)
         width = 600,
         height = nil,
         text_scale = 1.0,
+        screen = nil,
         radius = Theme.RADIUS,
         is_focusable = false,
         focusable = false,
@@ -811,7 +866,8 @@ local function buildMonoHeader(Theme)
     function MonoHeader:init()
         self.text_scale = Theme.clampTextScale(self.text_scale)
         self.radius = Theme.RADIUS
-        self.bg = Theme.WHITE
+        self.bg = Theme.surface(self.screen)
+        self.fg = Theme.ink(self.screen)
         self.border_bottom = Theme.BORDER_THIN
         self.left_widgets = normalizeHeaderWidgets(
             self.left_widgets, self.left_buttons, self.left_button, self.left
@@ -949,8 +1005,14 @@ local function buildMonoHeader(Theme)
         local ry = math.floor(y or 0)
         self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
-        Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.WHITE)
-        Theme.paintRect(bb, rx, ry + sz.h - Theme.BORDER_THIN, sz.w, Theme.BORDER_THIN, Theme.BLACK)
+        local scr = self.screen
+        local surface = Theme.surface(scr)
+        local ink = Theme.ink(scr)
+        self.bg = surface
+        self.fg = ink
+
+        Theme.paintRect(bb, rx, ry, sz.w, sz.h, surface)
+        Theme.paintRect(bb, rx, ry + sz.h - Theme.BORDER_THIN, sz.w, Theme.BORDER_THIN, ink)
 
         local pad_x = math.floor(12 * self.text_scale + 0.5)
         local avail_w = math.max(24, sz.w - 2 * pad_x)
@@ -973,7 +1035,7 @@ local function buildMonoHeader(Theme)
                     bsz = btn:getSize()
                 end
                 local ly = ry + math.floor((sz.h - 1 - bsz.h) / 2)
-                btn:paintTo(bb, left_edge, ly)
+                paintChildWithScreen(btn, bb, left_edge, ly, scr)
                 if not btn.dimen or btn.dimen.x ~= left_edge or btn.dimen.y ~= ly then
                     btn.dimen = Theme.newGeom(left_edge, ly, bsz.w, bsz.h)
                 end
@@ -994,7 +1056,7 @@ local function buildMonoHeader(Theme)
                 end
                 right_edge = right_edge - bsz.w
                 local by = ry + math.floor((sz.h - 1 - bsz.h) / 2)
-                btn:paintTo(bb, right_edge, by)
+                paintChildWithScreen(btn, bb, right_edge, by, scr)
                 if not btn.dimen or btn.dimen.x ~= right_edge or btn.dimen.y ~= by then
                     btn.dimen = Theme.newGeom(right_edge, by, bsz.w, bsz.h)
                 end
@@ -1011,21 +1073,21 @@ local function buildMonoHeader(Theme)
                 local sub_h = Theme.lineHeight(sub_pt, false)
                 local top_y = ry + math.max(2, math.floor((sz.h - 1 - (title_h + sub_h + 2)) / 2))
                 Theme.paintText(bb, left_edge, top_y, title_w, title_h, self.title, title_pt, {
-                    fg = Theme.BLACK,
-                    bg = Theme.WHITE,
+                    fg = ink,
+                    bg = surface,
                     bold = true,
                     align = "left",
                 })
                 Theme.paintText(bb, left_edge, top_y + title_h + 2, title_w, sub_h, self.subtitle, sub_pt, {
-                    fg = Theme.BLACK,
-                    bg = Theme.WHITE,
+                    fg = ink,
+                    bg = surface,
                     bold = false,
                     align = "left",
                 })
             else
                 Theme.paintText(bb, left_edge, ry, title_w, sz.h - 1, self.title, title_pt, {
-                    fg = Theme.BLACK,
-                    bg = Theme.WHITE,
+                    fg = ink,
+                    bg = surface,
                     bold = true,
                     align = "left",
                 })
@@ -1044,6 +1106,7 @@ local function buildMonoDivider(Theme)
     local MonoDivider = Theme.BaseWidget:extend{
         width = 100,
         thickness = Theme.BORDER_THIN,
+        screen = nil,
         radius = Theme.RADIUS,
         is_focusable = false,
         focusable = false,
@@ -1053,6 +1116,7 @@ local function buildMonoDivider(Theme)
         self.radius = Theme.RADIUS
         self.thickness = math.max(1, math.floor(tonumber(self.thickness) or Theme.BORDER_THIN))
         self.width = math.max(1, math.floor(tonumber(self.width) or 100))
+        self.fg = Theme.ink(self.screen)
         self._size = Theme.newGeom(0, 0, self.width, self.thickness)
         self.dimen = self._size:copy()
     end
@@ -1064,8 +1128,10 @@ local function buildMonoDivider(Theme)
     function MonoDivider:paintTo(bb, x, y)
         local rx = math.floor(x or 0)
         local ry = math.floor(y or 0)
+        local ink = Theme.ink(self.screen)
+        self.fg = ink
         self.dimen = Theme.newGeom(rx, ry, self.width, self.thickness)
-        Theme.paintRect(bb, rx, ry, self.width, self.thickness, Theme.BLACK)
+        Theme.paintRect(bb, rx, ry, self.width, self.thickness, ink)
     end
 
     return MonoDivider

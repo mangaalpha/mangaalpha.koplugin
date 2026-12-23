@@ -28,6 +28,9 @@ local Storage = require("storage")
 local UsbAuth = require("usb_auth")
 local Launcher = require("launcher")
 local SettingsBlocks = require("ui/settings_blocks")
+local ProxyTunnel = require("net/proxy_tunnel")
+local OffloadClient = require("reader/offload_client")
+local RemoteControl = require("remote_control")
 
 local Util = SettingsBlocks.Util
 local FocusManagerBase = SettingsBlocks.resolveFocusManagerBase()
@@ -70,6 +73,26 @@ SettingsView.REFRESH_OPTIONS = {
     { value = 10, label = "每10页" },
 }
 
+SettingsView.PROXY_MODE_OPTIONS = {
+    { key = "off", label = "关" },
+    { key = "auto", label = "自动" },
+    { key = "always", label = "始终" },
+}
+
+SettingsView.THEME_MODE_OPTIONS = {
+    { key = "follow_host", label = "跟随宿主" },
+    { key = "light", label = "白天" },
+    { key = "dark", label = "黑夜" },
+}
+
+SettingsView.OFFLOAD_MODE_OPTIONS = {
+    { key = "auto", label = "自动" },
+    { key = "crisp_bw", label = "锐利黑白" },
+    { key = "balanced", label = "平衡" },
+    { key = "fast", label = "极速" },
+    { key = "off", label = "关闭" },
+}
+
 local VALID_PAGES = {
     account = true,
     display = true,
@@ -80,6 +103,34 @@ local VALID_DENSITIES = {
     large = true,
     standard = true,
     compact = true,
+}
+
+local VALID_PROXY_MODES = {
+    off = true,
+    auto = true,
+    always = true,
+}
+
+local VALID_THEME_MODES = {
+    follow_host = true,
+    light = true,
+    dark = true,
+}
+
+local VALID_OFFLOAD_MODES = {
+    auto = true,
+    crisp_bw = true,
+    balanced = true,
+    fast = true,
+    off = true,
+}
+
+local OFFLOAD_MODE_LABELS = {
+    auto = "自动",
+    crisp_bw = "锐利黑白",
+    balanced = "平衡",
+    fast = "极速",
+    off = "关闭",
 }
 
 function SettingsView:init()
@@ -162,7 +213,69 @@ function SettingsView:init()
     end
 
     self:_initKeyEvents()
+    self:_bindRemoteControl()
     self:rebuild()
+end
+
+function SettingsView:_bindRemoteControl()
+    if type(RemoteControl) ~= "table" or type(RemoteControl.bindView) ~= "function" then
+        return
+    end
+    RemoteControl.bindView(self, {
+        is_enabled = function(view)
+            return view:isRemoteControlEnabled()
+        end,
+        on_next = function(view)
+            view:onNextSubPage()
+        end,
+        on_prev = function(view)
+            view:onPrevSubPage()
+        end,
+        on_goto_view = function(idx, view)
+            local total = type(view._sub_pages) == "table" and #view._sub_pages or 1
+            local target = math.max(1, math.min(total, idx))
+            if target ~= view._sub_page then
+                view._sub_page = target
+                view:rebuild()
+                view:_markDirty("ui")
+            end
+        end,
+        on_full_refresh = function(view)
+            view:_markDirty("full")
+        end,
+        on_set_rotation = function(_mode, view)
+            view.metrics = view.theme.getScreenMetrics(view.screen)
+            view:rebuild()
+            view:_markDirty("full")
+        end,
+    })
+end
+
+function SettingsView:_scheduleNightModeRepaint()
+    if self._closed then
+        return nil
+    end
+    local this = self
+    local function repaint()
+        if not this._closed then
+            this:rebuild()
+            this:_markDirty("full")
+        end
+    end
+    if self.ui_manager and type(self.ui_manager.nextTick) == "function" then
+        self.ui_manager:nextTick(repaint)
+    else
+        repaint()
+    end
+    return nil
+end
+
+function SettingsView:onToggleNightMode()
+    return self:_scheduleNightModeRepaint()
+end
+
+function SettingsView:onSetNightMode()
+    return self:_scheduleNightModeRepaint()
 end
 
 function SettingsView:_resolveViewportSize()
@@ -288,7 +401,88 @@ function SettingsView:_extractDevicePrefs(cfg)
     if prefs.keep_wifi_alive == nil then
         prefs.keep_wifi_alive = true
     end
+    local raw_display = type(cfg) == "table" and rawget(cfg, "display") or nil
+    local raw_theme = raw.theme_mode
+    if raw_theme == nil and type(raw_display) == "table" then
+        raw_theme = raw_display.theme_mode
+    end
+    prefs.theme_mode = self.theme.normalizeThemeMode(raw_theme)
+    local raw_offload = raw.server_offload
+    if raw_offload == nil and type(node) == "table" and type(node.server_offload) == "table"
+        and next(node.server_offload) ~= nil then
+        raw_offload = node.server_offload
+    end
+    prefs.server_offload = OffloadClient.normalizeOffloadConfig(raw_offload)
     return prefs
+end
+
+function SettingsView:_hasColorScreen()
+    local dev = self.device
+    if type(dev) == "table" and type(dev.hasColorScreen) == "function" then
+        local ok, val = pcall(dev.hasColorScreen, dev)
+        if ok then
+            return val == true
+        end
+    end
+    return false
+end
+
+function SettingsView:_getReaderSettings()
+    if type(self.reader_settings) == "table" and type(self.reader_settings.setSetting) == "function" then
+        return self.reader_settings
+    end
+    if type(self._reader_settings_sync) == "table" then
+        return self._reader_settings_sync
+    end
+    if not (self.storage and type(self.storage.loadConfig) == "function"
+        and type(self.storage.saveConfig) == "function") then
+        return nil
+    end
+    local ReaderSettings = Util.tryRequire("reader/reader_settings")
+    if type(ReaderSettings) ~= "table" or type(ReaderSettings.new) ~= "function" then
+        return nil
+    end
+    local ok, rs = pcall(ReaderSettings.new, {
+        storage = self.storage,
+        storage_opts = self.storage_opts,
+        api_client = self.api_client,
+        device_id = self.device_id,
+        device = self.device,
+        screen = self.screen,
+        ui_manager = self.ui_manager,
+    })
+    if ok and type(rs) == "table" then
+        self._reader_settings_sync = rs
+        return rs
+    end
+    return nil
+end
+
+function SettingsView:_syncProxyToApiClient()
+    local auth = type(self.config) == "table" and type(self.config.auth) == "table" and self.config.auth or {}
+    if type(self.diag) == "table" and type(self.diag.invalidateSecretsCache) == "function" then
+        pcall(self.diag.invalidateSecretsCache, self.diag)
+    end
+    local api = self.api_client
+    if type(api) == "table" then
+        if type(api.applyAuthConfig) == "function" then
+            pcall(api.applyAuthConfig, api, auth)
+        elseif type(api.setProxyConfig) == "function" then
+            pcall(api.setProxyConfig, api, {
+                mode = auth.proxy_mode,
+                url = auth.proxy_url,
+                username = auth.proxy_username,
+                password = auth.proxy_password,
+            })
+        end
+        if type(api.pool) == "table" and type(api.pool.invalidateProxyProbe) == "function" then
+            pcall(api.pool.invalidateProxyProbe, api.pool)
+        end
+    end
+    if type(self.pool) == "table" and type(self.pool.invalidateProxyProbe) == "function"
+        and (type(api) ~= "table" or api.pool ~= self.pool) then
+        pcall(self.pool.invalidateProxyProbe, self.pool)
+    end
 end
 
 function SettingsView:_getLauncherOpts()
@@ -800,6 +994,340 @@ function SettingsView:toggleInsecureTls(flag)
     return true, nil
 end
 
+-- ============================================================================
+-- Network Proxy, Theme Polarity, Server Offload & Remote Control Actions
+-- ============================================================================
+
+function SettingsView:setProxyMode(mode)
+    if not VALID_PROXY_MODES[mode] then
+        return false, "invalid_proxy_mode"
+    end
+    -- Preserves existing proxy_url/username/password when switching to "off".
+    local ok, err = self.storage.saveAuth({ proxy_mode = mode }, self.storage_opts)
+    if not ok then
+        self.status_text = "保存代理模式失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+        self:rebuild()
+        return false, err
+    end
+    self.config = self:_loadConfigSafe()
+    self:_syncProxyToApiClient()
+    local label = (mode == "auto") and "自动" or ((mode == "always") and "始终" or "关")
+    self.status_text = "网络代理模式已切换为：" .. label
+    self:rebuild()
+    self:_markDirty("ui")
+    if type(self.on_auth_changed) == "function" then
+        self.on_auth_changed("proxy_updated", Util.copyTable(self.config.auth))
+    end
+    return true, nil
+end
+
+function SettingsView:saveProxyConfig(fields)
+    if type(fields) ~= "table" then
+        return false, "invalid_proxy_fields"
+    end
+    local cur_auth = type(self.config.auth) == "table" and self.config.auth or {}
+    local next_url = (fields.proxy_url ~= nil) and tostring(fields.proxy_url):match("^%s*(.-)%s*$")
+        or (cur_auth.proxy_url or "")
+    local next_user = (fields.proxy_username ~= nil) and tostring(fields.proxy_username)
+        or (cur_auth.proxy_username or "")
+    local next_pass = (fields.proxy_password ~= nil) and tostring(fields.proxy_password)
+        or (cur_auth.proxy_password or "")
+    local next_mode = fields.proxy_mode
+    if next_mode ~= nil and not VALID_PROXY_MODES[next_mode] then
+        return false, "invalid_proxy_mode"
+    end
+
+    if next_url ~= "" then
+        local parsed, parse_err = ProxyTunnel.parseConfig({
+            proxy_url = next_url,
+            proxy_username = next_user,
+            proxy_password = next_pass,
+        })
+        if not parsed then
+            local safe_err = Util.sanitizeUiText(parse_err or "invalid proxy url", self.diag, {
+                proxy_url = next_url, proxy_username = next_user, proxy_password = next_pass,
+            })
+            self.status_text = "代理配置无效：" .. safe_err
+            self:rebuild()
+            self:_markDirty("ui")
+            return false, parse_err or "invalid_proxy_url"
+        end
+    end
+
+    local patch = {}
+    if fields.proxy_url ~= nil then patch.proxy_url = next_url end
+    if fields.proxy_username ~= nil then patch.proxy_username = next_user end
+    if fields.proxy_password ~= nil then patch.proxy_password = next_pass end
+    if next_mode ~= nil then patch.proxy_mode = next_mode end
+
+    local ok, err = self.storage.saveAuth(patch, self.storage_opts)
+    if not ok then
+        self.status_text = "保存网络代理配置失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+        self:rebuild()
+        return false, err
+    end
+    self.config = self:_loadConfigSafe()
+    self:_syncProxyToApiClient()
+    self.status_text = "已保存网络代理配置"
+    self:rebuild()
+    self:_markDirty("ui")
+    if type(self.on_auth_changed) == "function" then
+        self.on_auth_changed("proxy_updated", Util.copyTable(self.config.auth))
+    end
+    return true, nil
+end
+
+function SettingsView:openProxyConfigDialog(opts)
+    return Util.openProxyConfigDialog(self, opts)
+end
+
+function SettingsView:testProxyConnection(opts, cb)
+    if type(opts) == "function" and cb == nil then
+        cb, opts = opts, {}
+    end
+    local options = type(opts) == "table" and opts or {}
+    local auth = type(self.config.auth) == "table" and self.config.auth or {}
+    local server_url = (type(options.server_url) == "string" and options.server_url ~= "")
+        and options.server_url
+        or ((type(auth.server_url) == "string" and auth.server_url ~= "") and auth.server_url
+            or (self.api_client and self.api_client.server_url or ""))
+
+    if type(server_url) ~= "string" or server_url == "" then
+        local msg = "请先配置服务器地址后再测试连接"
+        self.status_text = msg
+        self:rebuild()
+        self:_markDirty("ui")
+        if type(cb) == "function" then cb(false, { ok = false, error = "missing_server_url" }, msg) end
+        return false, "missing_server_url"
+    end
+
+    local runner, runner_obj = nil, nil
+    if type(self.api_client) == "table" and type(self.api_client.testProxyConnection) == "function" then
+        runner, runner_obj = self.api_client.testProxyConnection, self.api_client
+    elseif type(self.api_client) == "table" and type(self.api_client.pool) == "table"
+        and type(self.api_client.pool.testProxyConnection) == "function" then
+        runner, runner_obj = self.api_client.pool.testProxyConnection, self.api_client.pool
+    elseif type(self.pool) == "table" and type(self.pool.testProxyConnection) == "function" then
+        runner, runner_obj = self.pool.testProxyConnection, self.pool
+    end
+
+    if not runner then
+        local msg = "当前环境不支持代理探活测试"
+        self.status_text = msg
+        self:rebuild()
+        self:_markDirty("ui")
+        if type(cb) == "function" then cb(false, { ok = false, error = "proxy_test_unavailable" }, msg) end
+        return false, "proxy_test_unavailable"
+    end
+
+    local test_opts = { insecure_tls = auth.insecure_tls == true }
+    if type(auth.proxy_url) == "string" and auth.proxy_url ~= "" then
+        test_opts.proxy_url = auth.proxy_url
+        test_opts.proxy_username = auth.proxy_username
+        test_opts.proxy_password = auth.proxy_password
+    end
+
+    local this = self
+    runner(runner_obj, server_url, test_opts, function(arg1, arg2)
+        local ok_probe, res, summary = Util.formatProxyTestResult(arg1, arg2, auth, this.diag)
+        this.status_text = summary
+        this:rebuild()
+        this:_markDirty("ui")
+        if options.show_dialog ~= false then
+            this._active_dialog = this.modal_sheet.showConfirm({
+                title = ok_probe and "连接测试通过" or "连接测试失败",
+                text = summary, message = summary,
+                confirm_text = "确定", cancel_text = "关闭",
+                text_scale = this.text_scale,
+                ui_manager = options.ui_manager or this.ui_manager,
+                screen = options.screen or this.screen,
+                auto_show = options.auto_show,
+            })
+        end
+        if type(cb) == "function" then
+            cb(ok_probe, res, summary)
+        end
+    end)
+    return true, nil
+end
+
+function SettingsView:setThemeMode(mode)
+    if not VALID_THEME_MODES[mode] then
+        return false, "invalid_theme_mode"
+    end
+    local cfg = self:_loadConfigSafe()
+    local node = self.storage.ensureDeviceNode(cfg, self.device_id, self.hardware_profile)
+    node.device_prefs.theme_mode = mode
+    cfg.display.theme_mode = mode
+    local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
+    if not ok then
+        self.status_text = "保存界面主题失败：" .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+        self:rebuild()
+        return false, err
+    end
+    local rs = self:_getReaderSettings()
+    if rs and type(rs.setSetting) == "function" then
+        pcall(rs.setSetting, rs, "device", nil, "theme_mode", mode)
+    end
+    self.theme.setThemeMode(mode, self.screen)
+    self.config = cfg
+    self.device_prefs = self:_extractDevicePrefs(cfg)
+    self.status_text = "界面主题已切换为：" .. self.theme.getThemeModeLabel(mode)
+    self:rebuild()
+    self:_markDirty("full")
+    if type(self.on_theme_changed) == "function" then
+        self.on_theme_changed(mode, self)
+    end
+    if type(self.on_prefs_changed) == "function" then
+        self.on_prefs_changed("theme_mode", mode, Util.copyTable(self.device_prefs))
+    elseif type(self.on_display_changed) == "function" then
+        self.on_display_changed(Util.copyTable(self.device_prefs))
+    end
+    return true, nil
+end
+
+function SettingsView:getOffloadCapabilities()
+    return OffloadClient.resolveClientCapabilities(self.api_client)
+end
+
+function SettingsView:getServerOffloadConfig()
+    return OffloadClient.normalizeOffloadConfig(self.device_prefs and self.device_prefs.server_offload)
+end
+
+function SettingsView:formatOffloadStatusText(caps, offload_cfg)
+    local c = type(caps) == "table" and caps or self:getOffloadCapabilities()
+    local cfg = OffloadClient.normalizeOffloadConfig(offload_cfg ~= nil and offload_cfg or self:getServerOffloadConfig())
+    if c.offload_enabled ~= true then
+        return "旧版服务端 / 未开启（本机渲染）"
+    end
+    if cfg.mode == "off" then
+        return "服务端支持 · 当前生效：关闭（本机渲染）"
+    end
+    if cfg.mode == "auto" then
+        local auto_preset = self:_hasColorScreen() and "平衡" or "锐利黑白"
+        return "服务端支持 · 当前生效：自动（" .. auto_preset .. "）"
+    end
+    return "服务端支持 · 当前生效：" .. (OFFLOAD_MODE_LABELS[cfg.mode] or tostring(cfg.mode))
+end
+
+function SettingsView:setServerOffload(mode_or_patch)
+    local cur = self:getServerOffloadConfig()
+    local next_cfg = {
+        mode = cur.mode,
+        anti_rainbow = cur.anti_rainbow == true,
+        custom = Util.copyTable(cur.custom),
+    }
+    if type(mode_or_patch) == "string" then
+        if not VALID_OFFLOAD_MODES[mode_or_patch] then
+            return false, "invalid_offload_mode"
+        end
+        next_cfg.mode = mode_or_patch
+    elseif type(mode_or_patch) == "table" then
+        if mode_or_patch.mode ~= nil then
+            if not VALID_OFFLOAD_MODES[mode_or_patch.mode] then
+                return false, "invalid_offload_mode"
+            end
+            next_cfg.mode = mode_or_patch.mode
+        end
+        if mode_or_patch.anti_rainbow ~= nil then
+            next_cfg.anti_rainbow = (mode_or_patch.anti_rainbow == true)
+        end
+        if type(mode_or_patch.custom) == "table" then
+            next_cfg.custom = Util.copyTable(mode_or_patch.custom)
+        end
+    else
+        return false, "invalid_offload_config"
+    end
+
+    local cfg = self:_loadConfigSafe()
+    local node = self.storage.ensureDeviceNode(cfg, self.device_id, self.hardware_profile)
+    node.device_prefs.server_offload = OffloadClient.normalizeOffloadConfig(next_cfg)
+    node.server_offload = OffloadClient.normalizeOffloadConfig(next_cfg)
+    local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
+    if not ok then
+        self.status_text = "保存服务端算力卸载配置失败：" .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+        self:rebuild()
+        return false, err
+    end
+    local rs = self:_getReaderSettings()
+    if rs and type(rs.setSetting) == "function" then
+        pcall(rs.setSetting, rs, "device", nil, "server_offload", node.device_prefs.server_offload)
+    end
+    self.config = cfg
+    self.device_prefs = self:_extractDevicePrefs(cfg)
+    self.status_text = "已更新服务端算力卸载：" .. (OFFLOAD_MODE_LABELS[next_cfg.mode] or next_cfg.mode)
+    self:rebuild()
+    self:_markDirty("ui")
+    if type(self.on_prefs_changed) == "function" then
+        self.on_prefs_changed("server_offload", self:getServerOffloadConfig(), Util.copyTable(self.device_prefs))
+    elseif type(self.on_display_changed) == "function" then
+        self.on_display_changed(Util.copyTable(self.device_prefs))
+    end
+    return true, nil
+end
+
+function SettingsView:setOffloadAntiRainbow(flag)
+    return self:setServerOffload({ anti_rainbow = (flag == true) })
+end
+
+function SettingsView:isRemoteControlEnabled()
+    return type(self.config) == "table"
+        and type(self.config.plugin) == "table"
+        and self.config.plugin.remote_control_enabled == true
+end
+
+-- Local-only toggle (Q1A): writes strictly to cfg.plugin.remote_control_enabled, never syncs to cloud
+-- and never starts KOReader HTTP Inspector or mutates G_reader_settings.httpinspector.autostart.
+function SettingsView:setRemoteControlEnabled(flag)
+    local next_val = (flag == true)
+    local cfg = self:_loadConfigSafe()
+    cfg.plugin.remote_control_enabled = next_val
+    local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
+    if not ok then
+        self.status_text = "保存远程翻页开关失败：" .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+        self:rebuild()
+        return false, err
+    end
+    self.config = cfg
+    self.status_text = next_val and "已允许外部远程翻页 / 遥控（仅本机）" or "已关闭外部远程翻页 / 遥控"
+    self:rebuild()
+    self:_markDirty("ui")
+    if type(self.on_remote_control_changed) == "function" then
+        self.on_remote_control_changed(next_val, self)
+    end
+    return true, nil
+end
+
+function SettingsView:_getHostUI()
+    if type(self.ui) == "table" then
+        return self.ui
+    end
+    if type(self.plugin) == "table" and type(self.plugin.ui) == "table" then
+        return self.plugin.ui
+    end
+    return nil
+end
+
+function SettingsView:getInspectorStatus()
+    local status = RemoteControl.getInspectorStatus(self:_getHostUI(), self.remote_control_opts)
+    self._inspector_status = status
+    return status, RemoteControl.formatStatusText(status)
+end
+
+-- Explicit user-triggered start/stop of official KOReader :8080 HTTP Inspector (zero autostart mutation).
+function SettingsView:toggleInspectorServer()
+    local ok, status, err = RemoteControl.toggleInspectorServer(self:_getHostUI(), self.remote_control_opts)
+    self._inspector_status = status
+    if ok then
+        self.status_text = "8080 远程服务：" .. RemoteControl.formatStatusText(status)
+    else
+        self.status_text = "切换 8080 远程服务失败：" .. Util.sanitizeUiText(err or "unavailable", self.diag, self.config.auth)
+    end
+    self:rebuild()
+    self:_markDirty("ui")
+    return ok, status, err
+end
+
 function SettingsView:importUsbAuth()
     if not self.usb_auth or type(self.usb_auth.scanAndImport) ~= "function" then
         return { imported = false, error = "usb_auth_unavailable" }
@@ -1106,206 +1634,11 @@ function SettingsView:paintTo(bb, x, y)
         self[1]:paintTo(bb, rx, ry)
         return
     end
-
-    -- Pure-Lua / offline fallback painter: paints layout and records child dimens for gesture hit-testing.
-    local theme = self.theme
-    local ts = self.text_scale
-    local pad_x = 16
-    local cur_y = ry
-
-    if theme.paintRect then
-        theme.paintRect(bb, rx, ry, view_w, view_h, theme.WHITE)
-    end
-
-    if not self.embedded and self._header_widget and type(self._header_widget.paintTo) == "function" then
-        local hdr_h = Util.measureWidgetHeight(self._header_widget, math.floor(56 * ts))
-        self._header_widget:paintTo(bb, rx, cur_y)
-        cur_y = cur_y + hdr_h
-        if theme.paintRect then
-            theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THIN, theme.BLACK)
-        end
-        cur_y = cur_y + theme.BORDER_THIN
-    end
-
-    if self.show_top_actions and type(self._action_buttons) == "table" and #self._action_buttons > 0 then
-        local gap = 12
-        local btn_h = Util.measureWidgetHeight(self._action_buttons[1], math.floor(48 * ts))
-        local bx = rx + pad_x
-        local by = cur_y + 8
-        for i = 1, #self._action_buttons do
-            local btn = self._action_buttons[i]
-            local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = 160, h = btn_h }
-            if type(btn.paintTo) == "function" then
-                btn:paintTo(bb, bx, by)
-            end
-            if not btn.dimen or btn.dimen.x ~= bx or btn.dimen.y ~= by then
-                btn.dimen = theme.newGeom and theme.newGeom(bx, by, bsz.w, bsz.h) or { x = bx, y = by, w = bsz.w, h = bsz.h }
-            end
-            bx = bx + bsz.w + gap
-        end
-        cur_y = by + btn_h + 8
-        if theme.paintRect then
-            theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THIN, theme.BLACK)
-        end
-        cur_y = cur_y + theme.BORDER_THIN
-    end
-
-    if type(self._tab_buttons) == "table" and #self._tab_buttons > 0 then
-        local tab_h = Util.measureWidgetHeight(self._tab_buttons[1], math.floor(44 * ts))
-        local tx = rx
-        for i = 1, #self._tab_buttons do
-            local tbtn = self._tab_buttons[i]
-            local tsz = type(tbtn.getSize) == "function" and tbtn:getSize() or { w = math.floor(view_w / #self._tab_buttons), h = tab_h }
-            if type(tbtn.paintTo) == "function" then
-                tbtn:paintTo(bb, tx, cur_y)
-            end
-            if not tbtn.dimen or tbtn.dimen.x ~= tx or tbtn.dimen.y ~= cur_y then
-                tbtn.dimen = theme.newGeom and theme.newGeom(tx, cur_y, tsz.w, tsz.h) or { x = tx, y = cur_y, w = tsz.w, h = tsz.h }
-            end
-            tx = tx + tsz.w
-        end
-        cur_y = cur_y + tab_h
-        if theme.paintRect then
-            theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THICK, theme.BLACK)
-        end
-        cur_y = cur_y + theme.BORDER_THICK
-    end
-
-    cur_y = cur_y + 12
-    local content_w = math.max(100, view_w - pad_x * 2)
-    local visible = self._visible_blocks or {}
-    for i = 1, #visible do
-        local blk = visible[i]
-        local w = blk.widget
-        local bh = tonumber(blk.estimated_h) or 64
-        if type(w) == "table" and type(w.paintTo) == "function" then
-            bh = Util.measureWidgetHeight(w, bh)
-            w:paintTo(bb, rx + pad_x, cur_y)
-        elseif type(w) == "table" and w._kind == "ChipGroup" and type(w.chips) == "table" then
-            if theme.paintBorder then
-                theme.paintBorder(bb, rx + pad_x, cur_y, content_w, bh, theme.BORDER_THIN, theme.BLACK)
-            end
-            if theme.paintText then
-                theme.paintText(bb, rx + pad_x + 10, cur_y + 6, content_w - 20, 24, w.title or "", theme.scaleFont(15, ts), {
-                    fg = theme.BLACK,
-                    bg = theme.WHITE,
-                    bold = true,
-                    align = "left",
-                })
-            end
-            local cx = rx + pad_x + 10
-            local cy = cur_y + 34
-            for j = 1, #w.chips do
-                local chip = w.chips[j]
-                local csz = type(chip.getSize) == "function" and chip:getSize() or { w = 100, h = 36 }
-                if type(chip.paintTo) == "function" then
-                    chip:paintTo(bb, cx, cy)
-                end
-                if not chip.dimen or chip.dimen.x ~= cx or chip.dimen.y ~= cy then
-                    chip.dimen = theme.newGeom and theme.newGeom(cx, cy, csz.w, csz.h) or { x = cx, y = cy, w = csz.w, h = csz.h }
-                end
-                cx = cx + csz.w + 8
-            end
-        elseif type(w) == "table" and theme.paintText then
-            theme.paintText(bb, rx + pad_x + 8, cur_y, content_w - 16, bh, w.text or "", theme.scaleFont(15, ts), {
-                fg = theme.BLACK,
-                bg = theme.WHITE,
-                align = "left",
-            })
-        end
-        cur_y = cur_y + bh + 6
-    end
-
-    if #self._sub_pages > 1 and self._sub_pager_buttons then
-        local prev_btn = self._sub_pager_buttons.prev
-        local next_btn = self._sub_pager_buttons.next
-        local px = rx + pad_x
-        if prev_btn then
-            local psz = type(prev_btn.getSize) == "function" and prev_btn:getSize() or { w = 100, h = 40 }
-            if type(prev_btn.paintTo) == "function" then
-                prev_btn:paintTo(bb, px, cur_y)
-            end
-            if not prev_btn.dimen or prev_btn.dimen.x ~= px or prev_btn.dimen.y ~= cur_y then
-                prev_btn.dimen = theme.newGeom and theme.newGeom(px, cur_y, psz.w, psz.h) or { x = px, y = cur_y, w = psz.w, h = psz.h }
-            end
-            px = px + psz.w + 24
-        end
-        if next_btn then
-            local nsz = type(next_btn.getSize) == "function" and next_btn:getSize() or { w = 100, h = 40 }
-            if type(next_btn.paintTo) == "function" then
-                next_btn:paintTo(bb, px, cur_y)
-            end
-            if not next_btn.dimen or next_btn.dimen.x ~= px or next_btn.dimen.y ~= cur_y then
-                next_btn.dimen = theme.newGeom and theme.newGeom(px, cur_y, nsz.w, nsz.h) or { x = px, y = cur_y, w = nsz.w, h = nsz.h }
-            end
-        end
-    end
+    Util.paintFallback(self, bb, rx, ry, view_w, view_h)
 end
 
 function SettingsView:_dispatchGesture(ev, is_hold)
-    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
-        return false
-    end
-
-    if not self.embedded and self._header_widget then
-        if Util.rectContainsPoint(self._header_widget.dimen, ev.pos) then
-            local fn = is_hold and self._header_widget.onHold or self._header_widget.onTap
-            if type(fn) == "function" and fn(self._header_widget, ev) then
-                return true
-            end
-        end
-        if self._back_button and Util.invokeWidgetGesture(self._back_button, ev, is_hold) then
-            return true
-        end
-    end
-
-    if type(self._action_buttons) == "table" then
-        for i = 1, #self._action_buttons do
-            if Util.invokeWidgetGesture(self._action_buttons[i], ev, is_hold) then
-                return true
-            end
-        end
-    end
-
-    if type(self._tab_buttons) == "table" then
-        for i = 1, #self._tab_buttons do
-            if Util.invokeWidgetGesture(self._tab_buttons[i], ev, is_hold) then
-                return true
-            end
-        end
-    end
-
-    local visible = self._visible_blocks or {}
-    for i = 1, #visible do
-        local blk = visible[i]
-        local frows = blk.focus_rows
-        if type(frows) == "table" then
-            for r = 1, #frows do
-                local row = frows[r]
-                if type(row) == "table" then
-                    for c = 1, #row do
-                        if Util.invokeWidgetGesture(row[c], ev, is_hold) then
-                            return true
-                        end
-                    end
-                end
-            end
-        end
-        if type(blk.widget) == "table" and Util.invokeWidgetGesture(blk.widget, ev, is_hold) then
-            return true
-        end
-    end
-
-    if self._sub_pager_buttons then
-        if self._sub_pager_buttons.prev and Util.invokeWidgetGesture(self._sub_pager_buttons.prev, ev, is_hold) then
-            return true
-        end
-        if self._sub_pager_buttons.next and Util.invokeWidgetGesture(self._sub_pager_buttons.next, ev, is_hold) then
-            return true
-        end
-    end
-
-    return false
+    return Util.dispatchGesture(self, ev, is_hold)
 end
 
 function SettingsView:onTap(ges, maybe_ges)
@@ -1403,6 +1736,10 @@ end
 
 function SettingsView:onCloseWidget()
     self._closed = true
+    if type(self._reader_settings_sync) == "table" and type(self._reader_settings_sync.close) == "function" then
+        pcall(self._reader_settings_sync.close, self._reader_settings_sync)
+    end
+    self._reader_settings_sync = nil
     self:_freeTransientTree()
 end
 

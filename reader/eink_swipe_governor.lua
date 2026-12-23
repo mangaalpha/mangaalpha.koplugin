@@ -89,6 +89,28 @@ local function safeRequire(mod_name)
     return nil
 end
 
+local function indexField(obj, key)
+    return obj[key]
+end
+
+local function getMethod(obj, key)
+    if type(obj) == "nil" or obj == false then
+        return nil
+    end
+    local t = type(obj)
+    if t == "table" then
+        local fn = obj[key]
+        return type(fn) == "function" and fn or nil
+    end
+    if t == "userdata" or t == "cdata" then
+        local ok, fn = pcall(indexField, obj, key)
+        if ok and type(fn) == "function" then
+            return fn
+        end
+    end
+    return nil
+end
+
 local function clamp01(v)
     if v ~= v or v <= 0 then
         return 0
@@ -470,6 +492,8 @@ function EinkSwipeGovernor.new(opts)
         screen = opts.screen,
         ui_manager = opts.ui_manager,
         scheduler = opts.scheduler,
+        reader_settings = opts.reader_settings,
+        want_dark_ui = opts.want_dark_ui,
         refresh_policy = opts.refresh_policy or "every_1",
         swipe_mode = opts.swipe_mode or "off",
         ghost_grid = makeZeroGrid(),
@@ -484,26 +508,78 @@ function EinkSwipeGovernor.new(opts)
 end
 
 function EinkSwipeGovernor:_getDevice(opts)
-    if opts and opts.device ~= nil then
+    if type(opts) == "table" and type(opts.device) ~= "nil" then
         return opts.device
     end
-    if self.device ~= nil then
+    if type(self.device) ~= "nil" then
         return self.device
     end
     return safeRequire("device")
 end
 
 function EinkSwipeGovernor:_getScreen(opts, device)
-    if opts and opts.screen ~= nil then
+    if type(opts) == "table" and type(opts.screen) ~= "nil" then
         return opts.screen
     end
-    if self.screen ~= nil then
+    if type(self.screen) ~= "nil" then
         return self.screen
     end
-    if type(device) == "table" and type(device.screen) == "table" then
+    if type(device) == "table" and type(device.screen) ~= "nil" and device.screen ~= false then
         return device.screen
     end
     return nil
+end
+
+function EinkSwipeGovernor:_getReaderSettings(opts)
+    if type(opts) == "table" and type(opts.reader_settings) ~= "nil" then
+        return opts.reader_settings or nil
+    end
+    if type(self.reader_settings) ~= "nil" then
+        return self.reader_settings or nil
+    end
+    if type(G_reader_settings) ~= "nil" then
+        return G_reader_settings
+    end
+    return nil
+end
+
+function EinkSwipeGovernor:_isDarkUi(opts)
+    if type(opts) == "table" and type(opts.want_dark_ui) == "boolean" then
+        return opts.want_dark_ui
+    end
+    if type(self.want_dark_ui) == "boolean" then
+        return self.want_dark_ui
+    end
+    local Theme = safeRequire("ui.theme")
+    if type(Theme) == "table" and type(Theme.getPolarity) == "function" then
+        local device = self:_getDevice(opts)
+        local screen = self:_getScreen(opts, device)
+        local ok, pol = pcall(Theme.getPolarity, screen)
+        if ok and type(pol) == "table" and pol.want_dark_ui == true then
+            return true
+        end
+    end
+    return false
+end
+
+function EinkSwipeGovernor:_readNightFullRefreshCount(opts)
+    local settings = self:_getReaderSettings(opts)
+    local read_fn = getMethod(settings, "readSetting")
+    if not read_fn then
+        return nil
+    end
+    local ok, raw = pcall(read_fn, settings, "night_full_refresh_count")
+    if not ok then
+        return nil
+    end
+    local n = tonumber(raw)
+    if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then
+        return nil
+    end
+    if math.floor(n) ~= n or n < 1 then
+        return nil
+    end
+    return n
 end
 
 function EinkSwipeGovernor:_getUIManager(opts)
@@ -591,11 +667,17 @@ local function normalizeInputGrid(curr_luma_grid)
 end
 
 --- Evaluate whether the current page turn requires a full e-ink refresh.
-function EinkSwipeGovernor:evaluateTurn(curr_luma_grid, policy)
+function EinkSwipeGovernor:evaluateTurn(curr_luma_grid, policy, opts)
+    if type(policy) == "table" and opts == nil then
+        opts = policy
+        policy = opts.policy
+    end
+    opts = type(opts) == "table" and opts or nil
+
     local eff_policy = policy or self.refresh_policy or "every_1"
     if eff_policy == "koreader" then
         eff_policy = "follow_koreader"
-    elseif eff_policy == "smart" then
+    elseif eff_policy == "smart" or eff_policy == "smart_ghost" then
         eff_policy = "smart_ghosting"
     end
     local curr = normalizeInputGrid(curr_luma_grid)
@@ -721,15 +803,26 @@ function EinkSwipeGovernor:evaluateTurn(curr_luma_grid, policy)
     self.pages_since_full = self.pages_since_full + 1
     self._prev_grid = curr
 
+    local hard_max = EinkSwipeGovernor.GHOSTING_HARD_MAX_PAGES
+    local soft_min_pages = 1
+    local night_refresh_count = nil
+    if self:_isDarkUi(opts) then
+        night_refresh_count = self:_readNightFullRefreshCount(opts)
+        if night_refresh_count ~= nil and night_refresh_count > soft_min_pages then
+            soft_min_pages = night_refresh_count
+        end
+    end
+
     local need_full = false
     local reason = nil
-    if peak_ghost >= EinkSwipeGovernor.GHOSTING_PEAK_THRESHOLD then
+    local allow_soft = (self.pages_since_full >= soft_min_pages)
+    if allow_soft and peak_ghost >= EinkSwipeGovernor.GHOSTING_PEAK_THRESHOLD then
         need_full = true
         reason = "peak"
-    elseif global_ghost >= EinkSwipeGovernor.GHOSTING_GLOBAL_THRESHOLD then
+    elseif allow_soft and global_ghost >= EinkSwipeGovernor.GHOSTING_GLOBAL_THRESHOLD then
         need_full = true
         reason = "global"
-    elseif self.pages_since_full >= EinkSwipeGovernor.GHOSTING_HARD_MAX_PAGES then
+    elseif self.pages_since_full >= hard_max then
         need_full = true
         reason = "hard_max"
     end
@@ -741,6 +834,8 @@ function EinkSwipeGovernor:evaluateTurn(curr_luma_grid, policy)
         peak_ghost = peak_ghost,
         global_ghost = global_ghost,
         pages_since_full = self.pages_since_full,
+        soft_min_pages = math.min(soft_min_pages, hard_max),
+        night_full_refresh_count = night_refresh_count,
     }
 end
 
@@ -800,7 +895,7 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
     local eval_res = nil
     local need_full = opts.need_full_refresh
     if need_full == nil and opts.curr_luma_grid ~= nil then
-        eval_res = self:evaluateTurn(opts.curr_luma_grid, opts.policy)
+        eval_res = self:evaluateTurn(opts.curr_luma_grid, opts.policy, opts)
         need_full = eval_res.need_full_refresh
     end
 

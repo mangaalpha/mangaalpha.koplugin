@@ -25,6 +25,12 @@ function Util.tryRequire(name)
     if ok and type(mod) ~= "nil" then
         return mod
     end
+    if type(name) == "string" and name:find("/", 1, true) then
+        local ok_dot, mod_dot = pcall(require, name:gsub("/", "."))
+        if ok_dot and type(mod_dot) ~= "nil" then
+            return mod_dot
+        end
+    end
     return nil
 end
 
@@ -143,6 +149,13 @@ function Util.sanitizeUiText(raw, diag, auth)
         text = Util.replaceLiteral(text, auth.api_key, "[REDACTED]")
     end
     text = text:gsub("fk115_[A-Za-z0-9_%-]+", "fk115_[REDACTED]")
+    local ProxyTunnel = Util.tryRequire("net/proxy_tunnel")
+    if type(ProxyTunnel) == "table" and type(ProxyTunnel.redactProxyText) == "function" then
+        local ok_p, scrubbed = pcall(ProxyTunnel.redactProxyText, text, auth)
+        if ok_p and type(scrubbed) == "string" then
+            text = scrubbed
+        end
+    end
     if diag and type(diag.redact) == "function" then
         local ok, redacted = pcall(diag.redact, diag, text, auth)
         if ok and type(redacted) == "string" then
@@ -150,6 +163,37 @@ function Util.sanitizeUiText(raw, diag, auth)
         end
     end
     return text
+end
+
+-- Render a masked proxy endpoint summary (never leaks host, IP, username, or password).
+function Util.formatMaskedProxyEndpoint(auth)
+    local a = type(auth) == "table" and auth or {}
+    local raw_url = type(a.proxy_url) == "string" and a.proxy_url:match("^%s*(.-)%s*$") or ""
+    local standalone_pwd = type(a.proxy_password) == "string" and a.proxy_password ~= ""
+    if raw_url == "" then
+        if standalone_pwd then
+            return "未设置 · 密码：已设置"
+        end
+        return "未设置"
+    end
+    local ProxyTunnel = Util.tryRequire("net/proxy_tunnel")
+    local parsed = nil
+    if type(ProxyTunnel) == "table" and type(ProxyTunnel.parseConfig) == "function" then
+        local ok_p, res = pcall(ProxyTunnel.parseConfig, a)
+        if ok_p and type(res) == "table" then
+            parsed = res
+        end
+    end
+    local has_pwd = standalone_pwd or (parsed ~= nil and type(parsed.password) == "string" and parsed.password ~= "")
+    local pwd_label = has_pwd and "已设置" or "未设置"
+    if parsed and type(parsed.scheme) == "string" and type(parsed.port) == "number" then
+        return string.format("%s://***:%d · 密码：%s", parsed.scheme, parsed.port, pwd_label)
+    end
+    local scheme = raw_url:match("^([A-Za-z][A-Za-z0-9+.-]*)://")
+    if scheme then
+        return string.format("%s://*** · 密码：%s", string.lower(scheme), pwd_label)
+    end
+    return string.format("*** · 密码：%s", pwd_label)
 end
 
 function Util.formatBytes(bytes)
@@ -357,6 +401,41 @@ function Fallback.showJumpPageDialog(opts)
     }
 end
 
+function Fallback.showTextInputDialog(opts)
+    local options = type(opts) == "table" and opts or {}
+    local current_text = tostring(options.input or options.value or options.text or "")
+    local dlg = Fallback.MonoDialog:new{
+        _dialog_type = "text_input",
+        title = options.title or "",
+        description = options.description or "",
+        text_type = options.text_type,
+        on_confirm = options.on_confirm,
+        on_cancel = options.on_cancel,
+        on_close = options.on_close,
+    }
+    function dlg:getInputText()
+        return current_text
+    end
+    function dlg:setText(str)
+        current_text = tostring(str or "")
+    end
+    function dlg:submit(override_text)
+        if override_text ~= nil then
+            current_text = tostring(override_text)
+        end
+        if type(options.on_confirm) == "function" then
+            options.on_confirm(current_text, self)
+        end
+        return current_text
+    end
+    function dlg:cancel()
+        if type(options.on_cancel) == "function" then
+            options.on_cancel(self)
+        end
+    end
+    return dlg
+end
+
 function Util.rectContainsPoint(rect, point)
     if type(rect) ~= "table" or type(point) ~= "table" then
         return false
@@ -415,14 +494,76 @@ function Util.invokeWidgetGesture(widget, ev, is_hold)
 end
 
 function Util.resolveTheme(injected)
-    local mod = injected or Util.tryRequire("ui/theme")
+    local mod = injected or package.loaded["ui.theme"] or Util.tryRequire("ui.theme") or Util.tryRequire("ui/theme")
     mod = type(mod) == "table" and mod or {}
+    local black = type(mod.BLACK) ~= "nil" and mod.BLACK or "#000000"
+    local white = type(mod.WHITE) ~= "nil" and mod.WHITE or "#FFFFFF"
+    local fallback_mode = "follow_host"
+    local function normMode(m)
+        if m == "follow_host" or m == "light" or m == "dark" then
+            return m
+        end
+        return "follow_host"
+    end
+    local function syncLoadedThemes(m, screen)
+        local t_dot = package.loaded["ui.theme"]
+        local t_slash = package.loaded["ui/theme"]
+        local res
+        if type(mod.setThemeMode) == "function" then
+            res = mod.setThemeMode(m, screen)
+        else
+            fallback_mode = normMode(m)
+            res = { theme_mode = fallback_mode }
+        end
+        if type(t_dot) == "table" and t_dot ~= mod and type(t_dot.setThemeMode) == "function" then
+            pcall(t_dot.setThemeMode, m, screen)
+        end
+        if type(t_slash) == "table" and t_slash ~= mod and t_slash ~= t_dot and type(t_slash.setThemeMode) == "function" then
+            pcall(t_slash.setThemeMode, m, screen)
+        end
+        return res
+    end
     return {
         RADIUS = type(mod.RADIUS) ~= "nil" and mod.RADIUS or 0,
         BORDER_THIN = type(mod.BORDER_THIN) ~= "nil" and mod.BORDER_THIN or 1,
         BORDER_THICK = type(mod.BORDER_THICK) ~= "nil" and mod.BORDER_THICK or 2,
-        BLACK = type(mod.BLACK) ~= "nil" and mod.BLACK or "#000000",
-        WHITE = type(mod.WHITE) ~= "nil" and mod.WHITE or "#FFFFFF",
+        BLACK = black,
+        WHITE = white,
+        surface = type(mod.surface) == "function" and mod.surface or function()
+            return white
+        end,
+        ink = type(mod.ink) == "function" and mod.ink or function()
+            return black
+        end,
+        accentBg = type(mod.accentBg) == "function" and mod.accentBg or function()
+            return black
+        end,
+        accentInk = type(mod.accentInk) == "function" and mod.accentInk or function()
+            return white
+        end,
+        normalizeThemeMode = type(mod.normalizeThemeMode) == "function" and mod.normalizeThemeMode or normMode,
+        getThemeModeLabel = type(mod.getThemeModeLabel) == "function" and mod.getThemeModeLabel or function(m)
+            local nm = normMode(m)
+            if nm == "light" then return "白天" end
+            if nm == "dark" then return "黑夜" end
+            return "跟随宿主"
+        end,
+        setThemeMode = syncLoadedThemes,
+        getThemeMode = type(mod.getThemeMode) == "function" and mod.getThemeMode or function()
+            return fallback_mode
+        end,
+        getPolarity = type(mod.getPolarity) == "function" and mod.getPolarity or function()
+            return {
+                theme_mode = fallback_mode,
+                host_night_mode = false,
+                want_dark_ui = fallback_mode == "dark",
+                sw_dark_ui = fallback_mode == "dark",
+                compensate_media_invert = false,
+            }
+        end,
+        isHostNightMode = type(mod.isHostNightMode) == "function" and mod.isHostNightMode or function()
+            return false
+        end,
         clampTextScale = type(mod.clampTextScale) == "function" and mod.clampTextScale or Fallback.clampTextScale,
         scaleFont = type(mod.scaleFont) == "function" and mod.scaleFont or Fallback.scaleFont,
         lineHeight = type(mod.lineHeight) == "function" and mod.lineHeight or nil,
@@ -442,6 +583,15 @@ function Util.resolveTheme(injected)
     }
 end
 
+function Util.resolvePalette(theme, screen)
+    local t = type(theme) == "table" and theme or {}
+    local surf = (type(t.surface) == "function") and t.surface(screen) or t.WHITE
+    local ink = (type(t.ink) == "function") and t.ink(screen) or t.BLACK
+    local acc_bg = (type(t.accentBg) == "function") and t.accentBg(screen) or ink
+    local acc_ink = (type(t.accentInk) == "function") and t.accentInk(screen) or surf
+    return surf, ink, acc_bg, acc_ink
+end
+
 function Util.resolveModalSheet(injected)
     local mod = injected or Util.tryRequire("ui/modal_sheet")
     mod = type(mod) == "table" and mod or {}
@@ -452,6 +602,8 @@ function Util.resolveModalSheet(injected)
             and mod.showChoiceDialog or Fallback.showChoiceDialog,
         showJumpPageDialog = type(mod.showJumpPageDialog) == "function"
             and mod.showJumpPageDialog or Fallback.showJumpPageDialog,
+        showTextInputDialog = type(mod.showTextInputDialog) == "function"
+            and mod.showTextInputDialog or Fallback.showTextInputDialog,
     }
 end
 
@@ -477,12 +629,13 @@ end
 -- Widget Block & Root Tree Builders (KOReader + Headless Fallback)
 -- ============================================================================
 
-function Util.makeInfoRowWidget(label, value, width, theme, text_scale)
+function Util.makeInfoRowWidget(label, value, width, theme, text_scale, screen)
     local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
     local VerticalGroup = Util.tryRequire("ui/widget/verticalgroup")
     local TextWidget = Util.tryRequire("ui/widget/textwidget")
     local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
     local Font = Util.tryRequire("ui/font")
+    local surface, ink = Util.resolvePalette(theme, screen)
 
     if not (FrameContainer and VerticalGroup and TextWidget and Blitbuffer and Font) then
         return {
@@ -491,11 +644,15 @@ function Util.makeInfoRowWidget(label, value, width, theme, text_scale)
             value = value,
             text = label .. "：" .. value,
             width = width,
+            bg = surface,
+            fg = ink,
+            border_color = ink,
         }
     end
 
     return FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
+        color = ink,
         bordersize = theme.BORDER_THIN,
         radius = theme.RADIUS,
         padding = 10,
@@ -504,11 +661,13 @@ function Util.makeInfoRowWidget(label, value, width, theme, text_scale)
             align = "left",
             TextWidget:new{
                 text = label,
+                fgcolor = ink,
                 face = Font:getFace("smallinfofont", theme.scaleFont(13, text_scale)),
                 max_width = math.max(80, width - 20),
             },
             TextWidget:new{
                 text = value,
+                fgcolor = ink,
                 face = Font:getFace("cfont", theme.scaleFont(16, text_scale)),
                 bold = true,
                 max_width = math.max(80, width - 20),
@@ -517,13 +676,14 @@ function Util.makeInfoRowWidget(label, value, width, theme, text_scale)
     }
 end
 
-function Util.makeChipGroupWidget(title, chips, width, theme, text_scale)
+function Util.makeChipGroupWidget(title, chips, width, theme, text_scale, screen)
     local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
     local VerticalGroup = Util.tryRequire("ui/widget/verticalgroup")
     local HorizontalGroup = Util.tryRequire("ui/widget/horizontalgroup")
     local TextWidget = Util.tryRequire("ui/widget/textwidget")
     local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
     local Font = Util.tryRequire("ui/font")
+    local surface, ink = Util.resolvePalette(theme, screen)
 
     if not (FrameContainer and VerticalGroup and HorizontalGroup and TextWidget and Blitbuffer and Font) then
         return {
@@ -531,6 +691,9 @@ function Util.makeChipGroupWidget(title, chips, width, theme, text_scale)
             title = title,
             chips = chips,
             width = width,
+            bg = surface,
+            fg = ink,
+            border_color = ink,
         }
     end
 
@@ -539,7 +702,8 @@ function Util.makeChipGroupWidget(title, chips, width, theme, text_scale)
         chip_row[#chip_row + 1] = chips[i]
     end
     return FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
+        color = ink,
         bordersize = theme.BORDER_THIN,
         radius = theme.RADIUS,
         padding = 10,
@@ -548,6 +712,7 @@ function Util.makeChipGroupWidget(title, chips, width, theme, text_scale)
             align = "left",
             TextWidget:new{
                 text = title,
+                fgcolor = ink,
                 face = Font:getFace("cfont", theme.scaleFont(15, text_scale)),
                 bold = true,
                 max_width = math.max(80, width - 20),
@@ -557,12 +722,13 @@ function Util.makeChipGroupWidget(title, chips, width, theme, text_scale)
     }
 end
 
-function Util.makeSectionTitleWidget(title, subtitle, width, theme, text_scale)
+function Util.makeSectionTitleWidget(title, subtitle, width, theme, text_scale, screen)
     local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
     local VerticalGroup = Util.tryRequire("ui/widget/verticalgroup")
     local TextWidget = Util.tryRequire("ui/widget/textwidget")
     local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
     local Font = Util.tryRequire("ui/font")
+    local surface, ink = Util.resolvePalette(theme, screen)
 
     if not (FrameContainer and VerticalGroup and TextWidget and Blitbuffer and Font) then
         return {
@@ -571,6 +737,8 @@ function Util.makeSectionTitleWidget(title, subtitle, width, theme, text_scale)
             subtitle = subtitle,
             text = subtitle and (title .. " — " .. subtitle) or title,
             width = width,
+            bg = surface,
+            fg = ink,
         }
     end
 
@@ -578,6 +746,7 @@ function Util.makeSectionTitleWidget(title, subtitle, width, theme, text_scale)
         align = "left",
         TextWidget:new{
             text = title,
+            fgcolor = ink,
             face = Font:getFace("cfont", theme.scaleFont(16, text_scale)),
             bold = true,
             max_width = math.max(80, width - 20),
@@ -586,12 +755,14 @@ function Util.makeSectionTitleWidget(title, subtitle, width, theme, text_scale)
     if subtitle and subtitle ~= "" then
         group[#group + 1] = TextWidget:new{
             text = subtitle,
+            fgcolor = ink,
             face = Font:getFace("smallinfofont", theme.scaleFont(13, text_scale)),
             max_width = math.max(80, width - 20),
         }
     end
     return FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
+        color = ink,
         bordersize = 0,
         radius = theme.RADIUS,
         padding = 6,
@@ -613,6 +784,7 @@ function Util.buildRootTree(view, visible_blocks)
     local view_w, view_h = view:_resolveViewportSize()
     local theme = view.theme
     local ts = view.text_scale
+    local surface, ink, acc_bg, acc_ink = Util.resolvePalette(theme, view.screen)
 
     if not (FrameContainer and VerticalGroup and HorizontalGroup and TextWidget and Blitbuffer and Font) then
         return {
@@ -622,6 +794,10 @@ function Util.buildRootTree(view, visible_blocks)
             embedded = view.embedded == true,
             radius = theme.RADIUS,
             has_scrollbar = false,
+            surface = surface,
+            ink = ink,
+            accent_bg = acc_bg,
+            accent_ink = acc_ink,
             page = view.current_page,
             sub_page = view._sub_page,
             total_sub_pages = #view._sub_pages,
@@ -648,6 +824,7 @@ function Util.buildRootTree(view, visible_blocks)
         pager_row[#pager_row + 1] = view._sub_pager_buttons.prev
         pager_row[#pager_row + 1] = TextWidget:new{
             text = string.format("  第 %d / %d 页  ", view._sub_page, #view._sub_pages),
+            fgcolor = ink,
             face = Font:getFace("smallinfofont", theme.scaleFont(14, ts)),
         }
         pager_row[#pager_row + 1] = view._sub_pager_buttons.next
@@ -659,7 +836,7 @@ function Util.buildRootTree(view, visible_blocks)
         root_group[#root_group + 1] = view._header_widget
         if LineWidget then
             root_group[#root_group + 1] = LineWidget:new{
-                background = Blitbuffer.COLOR_BLACK,
+                background = ink,
                 dimen = { w = view_w, h = theme.BORDER_THIN },
             }
         end
@@ -674,7 +851,8 @@ function Util.buildRootTree(view, visible_blocks)
             action_row[#action_row + 1] = view._action_buttons[i]
         end
         root_group[#root_group + 1] = FrameContainer:new{
-            background = Blitbuffer.COLOR_WHITE,
+            background = surface,
+            color = ink,
             bordersize = 0,
             radius = theme.RADIUS,
             padding_top = 8,
@@ -686,7 +864,7 @@ function Util.buildRootTree(view, visible_blocks)
         }
         if LineWidget then
             root_group[#root_group + 1] = LineWidget:new{
-                background = Blitbuffer.COLOR_BLACK,
+                background = ink,
                 dimen = { w = view_w, h = theme.BORDER_THIN },
             }
         end
@@ -695,12 +873,13 @@ function Util.buildRootTree(view, visible_blocks)
     root_group[#root_group + 1] = tab_row
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
-            background = Blitbuffer.COLOR_BLACK,
+            background = ink,
             dimen = { w = view_w, h = theme.BORDER_THICK },
         }
     end
     root_group[#root_group + 1] = FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
+        color = ink,
         bordersize = 0,
         radius = theme.RADIUS,
         padding_top = 12,
@@ -712,25 +891,28 @@ function Util.buildRootTree(view, visible_blocks)
     }
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
-            background = Blitbuffer.COLOR_BLACK,
+            background = ink,
             dimen = { w = view_w, h = theme.BORDER_THIN },
         }
     end
     root_group[#root_group + 1] = FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
+        color = ink,
         bordersize = 0,
         radius = theme.RADIUS,
         padding = 10,
         width = view_w,
         TextWidget:new{
             text = view.status_text or view.footer_hint,
+            fgcolor = ink,
             face = Font:getFace("smallinfofont", theme.scaleFont(13, ts)),
             max_width = math.max(100, view_w - 20),
         },
     }
 
     return FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
+        color = ink,
         bordersize = 0,
         radius = theme.RADIUS,
         margin = 0,
@@ -742,284 +924,450 @@ function Util.buildRootTree(view, visible_blocks)
 end
 
 -- ============================================================================
+-- Fallback Painter & Proxy Dialog/Result Helpers (keeps settings_view.lua <= 1,800 L)
+-- ============================================================================
+
+local function setChildDimen(theme, widget, x, y, w, h)
+    if not widget.dimen or widget.dimen.x ~= x or widget.dimen.y ~= y then
+        widget.dimen = theme.newGeom and theme.newGeom(x, y, w, h) or { x = x, y = y, w = w, h = h }
+    end
+end
+
+function Util.paintFallback(view, bb, rx, ry, view_w, view_h)
+    local theme = view.theme
+    local ts = view.text_scale
+    local pad_x = 16
+    local cur_y = ry
+    local surface, ink = Util.resolvePalette(theme, view.screen)
+
+    if theme.paintRect then
+        theme.paintRect(bb, rx, ry, view_w, view_h, surface)
+    end
+
+    if not view.embedded and view._header_widget and type(view._header_widget.paintTo) == "function" then
+        local hdr_h = Util.measureWidgetHeight(view._header_widget, math.floor(56 * ts))
+        view._header_widget:paintTo(bb, rx, cur_y)
+        cur_y = cur_y + hdr_h
+        if theme.paintRect then theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THIN, ink) end
+        cur_y = cur_y + theme.BORDER_THIN
+    end
+
+    if view.show_top_actions and type(view._action_buttons) == "table" and #view._action_buttons > 0 then
+        local btn_h = Util.measureWidgetHeight(view._action_buttons[1], math.floor(48 * ts))
+        local bx, by = rx + pad_x, cur_y + 8
+        for i = 1, #view._action_buttons do
+            local btn = view._action_buttons[i]
+            local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = 160, h = btn_h }
+            if type(btn.paintTo) == "function" then btn:paintTo(bb, bx, by) end
+            setChildDimen(theme, btn, bx, by, bsz.w, bsz.h)
+            bx = bx + bsz.w + 12
+        end
+        cur_y = by + btn_h + 8
+        if theme.paintRect then theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THIN, ink) end
+        cur_y = cur_y + theme.BORDER_THIN
+    end
+
+    if type(view._tab_buttons) == "table" and #view._tab_buttons > 0 then
+        local tab_h = Util.measureWidgetHeight(view._tab_buttons[1], math.floor(44 * ts))
+        local tx = rx
+        for i = 1, #view._tab_buttons do
+            local tbtn = view._tab_buttons[i]
+            local tsz = type(tbtn.getSize) == "function" and tbtn:getSize()
+                or { w = math.floor(view_w / #view._tab_buttons), h = tab_h }
+            if type(tbtn.paintTo) == "function" then tbtn:paintTo(bb, tx, cur_y) end
+            setChildDimen(theme, tbtn, tx, cur_y, tsz.w, tsz.h)
+            tx = tx + tsz.w
+        end
+        cur_y = cur_y + tab_h
+        if theme.paintRect then theme.paintRect(bb, rx, cur_y, view_w, theme.BORDER_THICK, ink) end
+        cur_y = cur_y + theme.BORDER_THICK
+    end
+
+    cur_y = cur_y + 12
+    local content_w = math.max(100, view_w - pad_x * 2)
+    local visible = view._visible_blocks or {}
+    for i = 1, #visible do
+        local blk = visible[i]
+        local w = blk.widget
+        local bh = tonumber(blk.estimated_h) or 64
+        if type(w) == "table" and type(w.paintTo) == "function" then
+            bh = Util.measureWidgetHeight(w, bh)
+            w:paintTo(bb, rx + pad_x, cur_y)
+        elseif type(w) == "table" and w._kind == "ChipGroup" and type(w.chips) == "table" then
+            if theme.paintBorder then
+                theme.paintBorder(bb, rx + pad_x, cur_y, content_w, bh, theme.BORDER_THIN, ink)
+            end
+            if theme.paintText then
+                theme.paintText(bb, rx + pad_x + 10, cur_y + 6, content_w - 20, 24, w.title or "", theme.scaleFont(15, ts), {
+                    fg = ink, bg = surface, bold = true, align = "left",
+                })
+            end
+            local cx, cy = rx + pad_x + 10, cur_y + 34
+            for j = 1, #w.chips do
+                local chip = w.chips[j]
+                local csz = type(chip.getSize) == "function" and chip:getSize() or { w = 100, h = 36 }
+                if type(chip.paintTo) == "function" then chip:paintTo(bb, cx, cy) end
+                setChildDimen(theme, chip, cx, cy, csz.w, csz.h)
+                cx = cx + csz.w + 8
+            end
+        elseif type(w) == "table" and theme.paintText then
+            theme.paintText(bb, rx + pad_x + 8, cur_y, content_w - 16, bh, w.text or "", theme.scaleFont(15, ts), {
+                fg = ink, bg = surface, align = "left",
+            })
+        end
+        cur_y = cur_y + bh + 6
+    end
+
+    if #view._sub_pages > 1 and view._sub_pager_buttons then
+        local px = rx + pad_x
+        for _i, pbtn in ipairs({ view._sub_pager_buttons.prev, view._sub_pager_buttons.next }) do
+            if pbtn then
+                local psz = type(pbtn.getSize) == "function" and pbtn:getSize() or { w = 100, h = 40 }
+                if type(pbtn.paintTo) == "function" then pbtn:paintTo(bb, px, cur_y) end
+                setChildDimen(theme, pbtn, px, cur_y, psz.w, psz.h)
+                px = px + psz.w + 24
+            end
+        end
+    end
+end
+
+function Util.dispatchGesture(view, ev, is_hold)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+    if not view.embedded and view._header_widget then
+        if Util.rectContainsPoint(view._header_widget.dimen, ev.pos) then
+            local fn = is_hold and view._header_widget.onHold or view._header_widget.onTap
+            if type(fn) == "function" and fn(view._header_widget, ev) then
+                return true
+            end
+        end
+        if view._back_button and Util.invokeWidgetGesture(view._back_button, ev, is_hold) then
+            return true
+        end
+    end
+    for _idx, list in ipairs({ view._action_buttons, view._tab_buttons }) do
+        if type(list) == "table" then
+            for i = 1, #list do
+                if Util.invokeWidgetGesture(list[i], ev, is_hold) then
+                    return true
+                end
+            end
+        end
+    end
+    local visible = view._visible_blocks or {}
+    for i = 1, #visible do
+        local blk = visible[i]
+        if type(blk.focus_rows) == "table" then
+            for r = 1, #blk.focus_rows do
+                local row = blk.focus_rows[r]
+                if type(row) == "table" then
+                    for c = 1, #row do
+                        if Util.invokeWidgetGesture(row[c], ev, is_hold) then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        if type(blk.widget) == "table" and Util.invokeWidgetGesture(blk.widget, ev, is_hold) then
+            return true
+        end
+    end
+    if view._sub_pager_buttons then
+        if view._sub_pager_buttons.prev and Util.invokeWidgetGesture(view._sub_pager_buttons.prev, ev, is_hold) then
+            return true
+        end
+        if view._sub_pager_buttons.next and Util.invokeWidgetGesture(view._sub_pager_buttons.next, ev, is_hold) then
+            return true
+        end
+    end
+    return false
+end
+
+function Util.openProxyConfigDialog(view, opts)
+    local options = type(opts) == "table" and opts or {}
+    local auth = type(view.config.auth) == "table" and view.config.auth or {}
+
+    local function openFieldInput(field)
+        local title, desc, init_val, text_type
+        if field == "url" then
+            title, desc, init_val = "代理服务器地址", "支持 http://、socks5://、socks5h://（留空则清除）", auth.proxy_url or ""
+        elseif field == "username" then
+            title, desc, init_val = "代理用户名（可选）", "无需认证可留空", auth.proxy_username or ""
+        else
+            title, desc, init_val, text_type = "代理密码（可选）", "留空则清除已保存密码", "", "password"
+        end
+        local input_dlg = view.modal_sheet.showTextInputDialog({
+            title = title, description = desc, input = init_val, text_type = text_type,
+            confirm_text = "保存", cancel_text = "取消", text_scale = view.text_scale,
+            ui_manager = options.ui_manager or view.ui_manager,
+            screen = options.screen or view.screen, auto_show = options.auto_show,
+            on_confirm = function(raw_val, dlg_ref)
+                local box = { val = tostring(raw_val or "") }
+                if field == "password" and dlg_ref and type(dlg_ref.setText) == "function" then dlg_ref:setText("") end
+                view._active_dialog = nil
+                if field == "url" then
+                    view:saveProxyConfig({ proxy_url = box.val })
+                elseif field == "username" then
+                    view:saveProxyConfig({ proxy_username = box.val })
+                else
+                    view:saveProxyConfig({ proxy_password = box.val })
+                end
+                box.val = nil
+            end,
+            on_cancel = function(dlg_ref)
+                if field == "password" and dlg_ref and type(dlg_ref.setText) == "function" then dlg_ref:setText("") end
+                view._active_dialog = nil
+            end,
+        })
+        view._active_dialog = input_dlg
+        return input_dlg
+    end
+
+    local choices = {
+        { id = "url", value = "url", label = "编辑代理地址（http / socks5 / socks5h）" },
+        { id = "username", value = "username", label = "编辑代理用户名（可选）" },
+        { id = "password", value = "password", label = "编辑代理密码（可选）" },
+        { id = "clear_auth", value = "clear_auth", label = "清除代理认证信息" },
+    }
+    local dlg = view.modal_sheet.showChoiceDialog({
+        title = "配置网络代理", choices = choices, items = choices, text_scale = view.text_scale,
+        ui_manager = options.ui_manager or view.ui_manager,
+        screen = options.screen or view.screen, auto_show = options.auto_show,
+        on_select = function(action_id)
+            view._active_dialog = nil
+            if action_id == "clear_auth" then
+                view:saveProxyConfig({ proxy_username = "", proxy_password = "" })
+            elseif action_id == "url" or action_id == "username" or action_id == "password" then
+                openFieldInput(action_id)
+            end
+        end,
+        on_cancel = function() view._active_dialog = nil end,
+    })
+    view._active_dialog = dlg
+    return dlg
+end
+
+function Util.formatProxyTestResult(arg1, arg2, auth, diag)
+    local res
+    if type(arg1) == "table" then
+        res = Util.copyTable(arg1)
+    elseif type(arg2) == "table" then
+        res = Util.copyTable(arg2)
+        if res.ok == nil then res.ok = (arg1 == true) end
+    else
+        res = { ok = (arg1 == true), error = (arg1 ~= true) and tostring(arg2 or "test_failed") or nil }
+    end
+    local ok_probe = (res.ok == true)
+    local route_label
+    if res.route == "direct" or res.via_proxy == false then
+        route_label = "直连"
+    elseif res.route == "proxy" or res.via_proxy == true then
+        route_label = "代理"
+    else
+        route_label = (auth and auth.proxy_mode == "off") and "直连" or "代理"
+    end
+    local svc_label
+    if res.service == "mangaalpha" then
+        svc_label = "service=mangaalpha（校验通过）"
+    elseif type(res.service) == "string" and res.service ~= "" then
+        svc_label = "service=" .. Util.sanitizeUiText(res.service, diag, auth) .. "（不匹配）"
+    else
+        svc_label = ok_probe and "service=mangaalpha（校验通过）" or "未通过 mangaalpha 校验"
+    end
+    local ms_num = tonumber(res.elapsed_ms)
+    local ms_label = ms_num and string.format("%d ms", math.max(0, math.floor(ms_num + 0.5))) or "-- ms"
+    local summary
+    if ok_probe then
+        summary = string.format("连接成功 · 路由：%s · %s · 耗时 %s", route_label, svc_label, ms_label)
+    else
+        local safe_err = Util.sanitizeUiText(res.error or res.reason or "连接失败", diag, auth)
+        summary = string.format("连接失败 · 路由：%s · %s · 耗时 %s（%s）", route_label, svc_label, ms_label, safe_err)
+    end
+    return ok_probe, res, summary
+end
+
+-- ============================================================================
 -- Section Block Constructors (Account / Display / Plugin)
 -- ============================================================================
 
+local function addInfoBlock(blocks, view, id, label, value, content_w)
+    view:_recordText(label .. "：" .. value)
+    blocks[#blocks + 1] = {
+        id = id,
+        widget = Util.makeInfoRowWidget(label, value, content_w, view.theme, view.text_scale, view.screen),
+        estimated_h = math.floor(72 * view.text_scale),
+        focus_rows = {},
+    }
+end
+
+local function addButtonBlock(blocks, view, id, label, content_w, cb, opts)
+    local o = type(opts) == "table" and opts or {}
+    view:_recordText(label)
+    local enabled = (o.enabled ~= false)
+    local btn = view.theme.MonoButton:new{
+        text = label,
+        width = content_w,
+        enabled = enabled,
+        bordersize = o.bordersize or view.theme.BORDER_THIN,
+        inverted = o.inverted,
+        bold = o.bold,
+        screen = view.screen,
+        text_scale = view.text_scale,
+        show_parent = view,
+        callback = cb,
+    }
+    blocks[#blocks + 1] = {
+        id = id,
+        widget = btn,
+        estimated_h = math.floor((o.base_h or 64) * view.text_scale),
+        focus_rows = enabled and { { btn } } or {},
+    }
+    return btn
+end
+
+local function addToggleBlock(blocks, view, id, label, checked, content_w, cb, opts)
+    local o = type(opts) == "table" and opts or {}
+    local enabled = (o.enabled ~= false)
+    view:_recordText(label)
+    if type(o.subtitle) == "string" and o.subtitle ~= "" then
+        view:_recordText(o.subtitle)
+    end
+    local row = view.theme.MonoToggleRow:new{
+        label = label, title = label, subtitle = o.subtitle, text = label,
+        checked = checked == true, value = checked == true, enabled = enabled,
+        width = content_w, screen = view.screen, text_scale = view.text_scale, show_parent = view,
+        callback = cb,
+    }
+    blocks[#blocks + 1] = {
+        id = id,
+        widget = row,
+        estimated_h = math.floor((o.base_h or (o.subtitle and 84 or 66)) * view.text_scale),
+        focus_rows = enabled and { { row } } or {},
+    }
+    return row
+end
+
+local function addChipGroupBlock(blocks, view, id, title, options, is_active_fn, content_w, on_select, opts)
+    local o = type(opts) == "table" and opts or {}
+    local enabled = (o.enabled ~= false)
+    local pad = o.pad or 36
+    local chip_w = math.floor((content_w - pad) / #options)
+    local chips = {}
+    view:_recordText(title)
+    for i = 1, #options do
+        local opt = options[i]
+        local active = is_active_fn(opt) == true
+        view:_recordText(opt.label)
+        chips[i] = view.theme.MonoChip:new{
+            text = opt.label,
+            selected = active and enabled,
+            active = active and enabled,
+            enabled = enabled,
+            width = chip_w,
+            screen = view.screen,
+            text_scale = view.text_scale,
+            show_parent = view,
+            callback = function() on_select(opt) end,
+        }
+    end
+    blocks[#blocks + 1] = {
+        id = id,
+        widget = Util.makeChipGroupWidget(title, chips, content_w, view.theme, view.text_scale, view.screen),
+        estimated_h = math.floor(96 * view.text_scale),
+        focus_rows = enabled and { chips } or {},
+    }
+    return chips
+end
+
 local function buildAccountBlocks(view, content_w)
     local blocks = {}
-    local ts = view.text_scale
     local auth = type(view.config.auth) == "table" and view.config.auth or {}
 
-    local server_display = Util.formatSafeServerUrl(auth.server_url)
-    local account_display = view:_formatAccountDisplay()
-    local version_display = view.PLUGIN_VERSION
+    addInfoBlock(blocks, view, "account_server", "服务器地址", Util.formatSafeServerUrl(auth.server_url), content_w)
+    addInfoBlock(blocks, view, "account_user", "当前账号", view:_formatAccountDisplay(), content_w)
+    addInfoBlock(blocks, view, "account_version", "插件版本", view.PLUGIN_VERSION, content_w)
 
-    view:_recordText("服务器地址：" .. server_display)
-    view:_recordText("当前账号：" .. account_display)
-    view:_recordText("插件版本：" .. version_display)
-
-    blocks[#blocks + 1] = {
-        id = "account_server",
-        widget = Util.makeInfoRowWidget("服务器地址", server_display, content_w, view.theme, ts),
-        estimated_h = math.floor(72 * ts),
-        focus_rows = {},
-    }
-    blocks[#blocks + 1] = {
-        id = "account_user",
-        widget = Util.makeInfoRowWidget("当前账号", account_display, content_w, view.theme, ts),
-        estimated_h = math.floor(72 * ts),
-        focus_rows = {},
-    }
-    blocks[#blocks + 1] = {
-        id = "account_version",
-        widget = Util.makeInfoRowWidget("插件版本", version_display, content_w, view.theme, ts),
-        estimated_h = math.floor(72 * ts),
-        focus_rows = {},
-    }
-
-    local insecure_flag = auth.insecure_tls == true
-    local tls_label = "允许内网自签 HTTPS"
-    view:_recordText(tls_label)
-    local tls_row = view.theme.MonoToggleRow:new{
-        label = tls_label,
-        title = tls_label,
-        text = tls_label,
-        checked = insecure_flag,
-        value = insecure_flag,
-        width = content_w,
-        text_scale = ts,
-        show_parent = view,
-        callback = function(next_val)
+    view._tls_toggle = addToggleBlock(blocks, view, "account_insecure_tls", "允许内网自签 HTTPS",
+        auth.insecure_tls == true, content_w, function(next_val)
             local target = (type(next_val) == "boolean") and next_val or (view.config.auth.insecure_tls ~= true)
             view:toggleInsecureTls(target)
-        end,
-    }
-    view._tls_toggle = tls_row
-    blocks[#blocks + 1] = {
-        id = "account_insecure_tls",
-        widget = tls_row,
-        estimated_h = math.floor(66 * ts),
-        focus_rows = { { tls_row } },
-    }
+        end)
 
-    local import_label = "扫描导入 mangaalpha.txt"
-    view:_recordText(import_label)
-    local import_btn = view.theme.MonoButton:new{
-        text = import_label,
-        width = content_w,
-        bordersize = view.theme.BORDER_THIN,
-        text_scale = ts,
-        show_parent = view,
-        callback = function()
-            view:importUsbAuth()
-        end,
-    }
-    view._usb_import_button = import_btn
-    blocks[#blocks + 1] = {
-        id = "account_usb_import",
-        widget = import_btn,
-        estimated_h = math.floor(64 * ts),
-        focus_rows = { { import_btn } },
-    }
+    local proxy_mode = auth.proxy_mode or "off"
+    view._proxy_mode_chips = addChipGroupBlock(blocks, view, "account_proxy_mode", "网络代理模式",
+        view.PROXY_MODE_OPTIONS, function(opt) return proxy_mode == opt.key end, content_w,
+        function(opt) view:setProxyMode(opt.key) end)
 
-    local switch_label = "切换服务器 / 重新登录"
-    view:_recordText(switch_label)
-    local switch_btn = view.theme.MonoButton:new{
-        text = switch_label,
-        width = content_w,
-        bordersize = view.theme.BORDER_THIN,
-        text_scale = ts,
-        show_parent = view,
-        callback = function()
-            view:switchServer()
-        end,
-    }
-    view._switch_server_button = switch_btn
-    blocks[#blocks + 1] = {
-        id = "account_switch_server",
-        widget = switch_btn,
-        estimated_h = math.floor(64 * ts),
-        focus_rows = { { switch_btn } },
-    }
-
-    local logout_label = "退出登录"
-    view:_recordText(logout_label)
-    local logout_btn = view.theme.MonoButton:new{
-        text = logout_label,
-        width = content_w,
-        bordersize = view.theme.BORDER_THICK,
-        bold = true,
-        text_scale = ts,
-        show_parent = view,
-        callback = function()
-            view:logout(false)
-        end,
-    }
-    view._logout_button = logout_btn
-    blocks[#blocks + 1] = {
-        id = "account_logout",
-        widget = logout_btn,
-        estimated_h = math.floor(64 * ts),
-        focus_rows = { { logout_btn } },
-    }
+    local proxy_ep_label = "代理服务器地址与认证：" .. Util.formatMaskedProxyEndpoint(auth)
+    view._proxy_config_button = addButtonBlock(blocks, view, "account_proxy_endpoint", proxy_ep_label, content_w,
+        function() view:openProxyConfigDialog() end)
+    view._proxy_test_button = addButtonBlock(blocks, view, "account_proxy_test", "测试连接 / 代理探活", content_w,
+        function() view:testProxyConnection() end)
+    view._usb_import_button = addButtonBlock(blocks, view, "account_usb_import", "扫描导入 mangaalpha.txt", content_w,
+        function() view:importUsbAuth() end)
+    view._switch_server_button = addButtonBlock(blocks, view, "account_switch_server", "切换服务器 / 重新登录", content_w,
+        function() view:switchServer() end)
+    view._logout_button = addButtonBlock(blocks, view, "account_logout", "退出登录", content_w,
+        function() view:logout(false) end, { bordersize = view.theme.BORDER_THICK, bold = true })
 
     return blocks
 end
 
 local function buildDisplayBlocks(view, content_w)
     local blocks = {}
-    local ts = view.text_scale
     local prefs = view.device_prefs
 
-    local density_chips = {}
-    local density_opts = view.DENSITY_OPTIONS
-    local density_w = math.floor((content_w - 36) / #density_opts)
-    view:_recordText("书架网格密度")
-    for i = 1, #density_opts do
-        local opt = density_opts[i]
-        local active = (prefs.grid_density == opt.key)
-        view:_recordText(opt.label)
-        density_chips[i] = view.theme.MonoChip:new{
-            text = opt.label,
-            selected = active,
-            active = active,
-            width = density_w,
-            text_scale = ts,
-            show_parent = view,
-            callback = function()
-                view:setDevicePref("grid_density", opt.key)
-            end,
-        }
-    end
-    blocks[#blocks + 1] = {
-        id = "display_grid_density",
-        widget = Util.makeChipGroupWidget("书架网格密度", density_chips, content_w, view.theme, ts),
-        estimated_h = math.floor(96 * ts),
-        focus_rows = { density_chips },
-    }
+    local cur_theme = view.theme.normalizeThemeMode(prefs.theme_mode)
+    view._theme_mode_chips = addChipGroupBlock(blocks, view, "display_theme_mode", "界面主题",
+        view.THEME_MODE_OPTIONS, function(opt) return cur_theme == opt.key end, content_w,
+        function(opt) view:setThemeMode(opt.key) end)
 
-    local scale_chips = {}
-    local scale_opts = view.TEXT_SCALE_OPTIONS
-    local scale_w = math.floor((content_w - 36) / #scale_opts)
-    view:_recordText("界面字号缩放")
-    for i = 1, #scale_opts do
-        local opt = scale_opts[i]
-        local active = Util.isApproxEqual(prefs.text_scale, opt.value)
-        view:_recordText(opt.label)
-        scale_chips[i] = view.theme.MonoChip:new{
-            text = opt.label,
-            selected = active,
-            active = active,
-            width = scale_w,
-            text_scale = ts,
-            show_parent = view,
-            callback = function()
-                view:setDevicePref("text_scale", opt.value)
-            end,
-        }
-    end
-    blocks[#blocks + 1] = {
-        id = "display_text_scale",
-        widget = Util.makeChipGroupWidget("界面字号缩放", scale_chips, content_w, view.theme, ts),
-        estimated_h = math.floor(96 * ts),
-        focus_rows = { scale_chips },
-    }
+    local offload_caps = view:getOffloadCapabilities()
+    local offload_supported = offload_caps and offload_caps.offload_enabled == true
+    local offload_cfg = view:getServerOffloadConfig()
+    addInfoBlock(blocks, view, "display_offload_status", "服务端算力卸载",
+        view:formatOffloadStatusText(offload_caps, offload_cfg), content_w)
 
-    local refresh_chips = {}
-    local refresh_opts = view.REFRESH_OPTIONS
-    local refresh_w = math.floor((content_w - 44) / #refresh_opts)
-    view:_recordText("书架自动全刷间隔")
-    for i = 1, #refresh_opts do
-        local opt = refresh_opts[i]
-        local active = (tonumber(prefs.auto_full_refresh_pages) == opt.value)
-        view:_recordText(opt.label)
-        refresh_chips[i] = view.theme.MonoChip:new{
-            text = opt.label,
-            selected = active,
-            active = active,
-            width = refresh_w,
-            text_scale = ts,
-            show_parent = view,
-            callback = function()
-                view:setDevicePref("auto_full_refresh_pages", opt.value)
-            end,
-        }
-    end
-    blocks[#blocks + 1] = {
-        id = "display_refresh_interval",
-        widget = Util.makeChipGroupWidget("书架自动全刷间隔", refresh_chips, content_w, view.theme, ts),
-        estimated_h = math.floor(96 * ts),
-        focus_rows = { refresh_chips },
-    }
+    view._offload_mode_chips = addChipGroupBlock(blocks, view, "display_offload_mode", "算力卸载档位",
+        view.OFFLOAD_MODE_OPTIONS, function(opt) return offload_cfg.mode == opt.key end, content_w,
+        function(opt) view:setServerOffload(opt.key) end, { enabled = offload_supported, pad = 52 })
 
-    local lockscreen_label = "休眠锁屏显示当前漫画封面"
-    local lockscreen_sub = "合盖自动展示当前在看漫画封面，退出插件无痕还原"
-    local lockscreen_flag = prefs.lockscreen_manga_cover ~= false
-    view:_recordText(lockscreen_label)
-    view:_recordText(lockscreen_sub)
-    local lockscreen_row = view.theme.MonoToggleRow:new{
-        label = lockscreen_label,
-        title = lockscreen_label,
-        subtitle = lockscreen_sub,
-        text = lockscreen_label,
-        checked = lockscreen_flag,
-        value = lockscreen_flag,
-        width = content_w,
-        text_scale = ts,
-        show_parent = view,
-        callback = function(next_val)
+    view._offload_anti_rainbow_toggle = nil
+    if view:_hasColorScreen() then
+        local ar_enabled = offload_supported and (offload_cfg.mode ~= "off")
+        view._offload_anti_rainbow_toggle = addToggleBlock(blocks, view, "display_offload_anti_rainbow",
+            "彩墨去彩虹纹", offload_cfg.anti_rainbow == true, content_w, function(next_val)
+                local target = (type(next_val) == "boolean") and next_val
+                    or (view:getServerOffloadConfig().anti_rainbow ~= true)
+                view:setOffloadAntiRainbow(target)
+            end, { subtitle = "在彩墨屏启用服务端卸载时抑制网点彩虹纹", enabled = ar_enabled })
+    end
+
+    addChipGroupBlock(blocks, view, "display_grid_density", "书架网格密度", view.DENSITY_OPTIONS,
+        function(opt) return prefs.grid_density == opt.key end, content_w,
+        function(opt) view:setDevicePref("grid_density", opt.key) end)
+
+    addChipGroupBlock(blocks, view, "display_text_scale", "界面字号缩放", view.TEXT_SCALE_OPTIONS,
+        function(opt) return Util.isApproxEqual(prefs.text_scale, opt.value) end, content_w,
+        function(opt) view:setDevicePref("text_scale", opt.value) end)
+
+    addChipGroupBlock(blocks, view, "display_refresh_interval", "书架自动全刷间隔", view.REFRESH_OPTIONS,
+        function(opt) return tonumber(prefs.auto_full_refresh_pages) == opt.value end, content_w,
+        function(opt) view:setDevicePref("auto_full_refresh_pages", opt.value) end, { pad = 44 })
+
+    view._lockscreen_cover_toggle = addToggleBlock(blocks, view, "display_lockscreen_cover",
+        "休眠锁屏显示当前漫画封面", prefs.lockscreen_manga_cover ~= false, content_w, function(next_val)
             local target = (type(next_val) == "boolean") and next_val
                 or (view.device_prefs.lockscreen_manga_cover == false)
             view:setDevicePref("lockscreen_manga_cover", target)
-        end,
-    }
-    view._lockscreen_cover_toggle = lockscreen_row
-    blocks[#blocks + 1] = {
-        id = "display_lockscreen_cover",
-        widget = lockscreen_row,
-        estimated_h = math.floor(84 * ts),
-        focus_rows = { { lockscreen_row } },
-    }
+        end, { subtitle = "合盖自动展示当前在看漫画封面，退出插件无痕还原" })
 
-    local full_refresh_label = "立即全刷清残影"
-    view:_recordText(full_refresh_label)
-    local full_refresh_btn = view.theme.MonoButton:new{
-        text = full_refresh_label,
-        width = content_w,
-        bordersize = view.theme.BORDER_THIN,
-        text_scale = ts,
-        show_parent = view,
-        callback = function()
-            view:triggerFullRefresh()
-        end,
-    }
-    view._full_refresh_button = full_refresh_btn
-    blocks[#blocks + 1] = {
-        id = "display_full_refresh",
-        widget = full_refresh_btn,
-        estimated_h = math.floor(64 * ts),
-        focus_rows = { { full_refresh_btn } },
-    }
-
-    local clear_cache_label = "清理临时缓存"
-    view:_recordText(clear_cache_label)
-    local clear_cache_btn = view.theme.MonoButton:new{
-        text = clear_cache_label,
-        width = content_w,
-        bordersize = view.theme.BORDER_THIN,
-        text_scale = ts,
-        show_parent = view,
-        callback = function()
-            view:clearTempCache()
-        end,
-    }
-    view._display_clear_cache_button = clear_cache_btn
-    blocks[#blocks + 1] = {
-        id = "display_clear_cache",
-        widget = clear_cache_btn,
-        estimated_h = math.floor(64 * ts),
-        focus_rows = { { clear_cache_btn } },
-    }
+    view._full_refresh_button = addButtonBlock(blocks, view, "display_full_refresh", "立即全刷清残影", content_w,
+        function() view:triggerFullRefresh() end)
+    view._display_clear_cache_button = addButtonBlock(blocks, view, "display_clear_cache", "清理临时缓存", content_w,
+        function() view:clearTempCache() end)
 
     return blocks
 end
@@ -1050,200 +1398,75 @@ local function buildPluginBlocks(view, content_w)
         view:_recordText(status_str)
         blocks[#blocks + 1] = {
             id = "plugin_nickelmenu_header",
-            widget = Util.makeSectionTitleWidget("Kobo NickelMenu 直达入口", status_str, content_w, view.theme, ts),
+            widget = Util.makeSectionTitleWidget(
+                "Kobo NickelMenu 直达入口", status_str, content_w, view.theme, ts, view.screen
+            ),
             estimated_h = math.floor(64 * ts),
             focus_rows = {},
         }
 
         if nm_installed then
-            local uninstall_label = "卸载 NickelMenu 入口"
-            view:_recordText(uninstall_label)
-            local uninstall_btn = view.theme.MonoButton:new{
-                text = uninstall_label,
-                width = content_w,
-                bordersize = view.theme.BORDER_THIN,
-                text_scale = ts,
-                show_parent = view,
-                callback = function()
-                    view:uninstallNickelMenu()
-                end,
-            }
-            view._nm_uninstall_button = uninstall_btn
-            blocks[#blocks + 1] = {
-                id = "plugin_nickelmenu_uninstall",
-                widget = uninstall_btn,
-                estimated_h = math.floor(62 * ts),
-                focus_rows = { { uninstall_btn } },
-            }
+            view._nm_uninstall_button = addButtonBlock(blocks, view, "plugin_nickelmenu_uninstall",
+                "卸载 NickelMenu 入口", content_w, function() view:uninstallNickelMenu() end, { base_h = 62 })
         else
-            local install_label = "安装 NickelMenu 直达入口"
-            view:_recordText(install_label)
-            local install_btn = view.theme.MonoButton:new{
-                text = install_label,
-                width = content_w,
-                bordersize = view.theme.BORDER_THICK,
-                inverted = true,
-                bold = true,
-                text_scale = ts,
-                show_parent = view,
-                callback = function()
-                    view:installNickelMenu()
-                end,
-            }
-            view._nm_install_button = install_btn
-            blocks[#blocks + 1] = {
-                id = "plugin_nickelmenu_install",
-                widget = install_btn,
-                estimated_h = math.floor(62 * ts),
-                focus_rows = { { install_btn } },
-            }
+            view._nm_install_button = addButtonBlock(blocks, view, "plugin_nickelmenu_install",
+                "安装 NickelMenu 直达入口", content_w, function() view:installNickelMenu() end,
+                { bordersize = view.theme.BORDER_THICK, inverted = true, bold = true, base_h = 62 })
         end
 
-        local exit_native_label = "直达模式退出返回 Kobo 原生界面"
-        local exit_native_flag = prefs.exit_to_native ~= false
-        view:_recordText(exit_native_label)
-        local exit_toggle = view.theme.MonoToggleRow:new{
-            label = exit_native_label,
-            title = exit_native_label,
-            text = exit_native_label,
-            checked = exit_native_flag,
-            value = exit_native_flag,
-            width = content_w,
-            text_scale = ts,
-            show_parent = view,
-            callback = function(next_val)
+        view._exit_to_native_toggle = addToggleBlock(blocks, view, "plugin_exit_to_native",
+            "直达模式退出返回 Kobo 原生界面", prefs.exit_to_native ~= false, content_w, function(next_val)
                 local target = (type(next_val) == "boolean") and next_val or (view.device_prefs.exit_to_native == false)
                 view:setDevicePref("exit_to_native", target)
-            end,
-        }
-        view._exit_to_native_toggle = exit_toggle
-        blocks[#blocks + 1] = {
-            id = "plugin_exit_to_native",
-            widget = exit_toggle,
-            estimated_h = math.floor(64 * ts),
-            focus_rows = { { exit_toggle } },
-        }
+            end, { base_h = 64 })
 
-        local is_direct = type(view.launcher.isDirectLaunch) == "function"
-            and view.launcher.isDirectLaunch() == true
-        if is_direct then
-            local switch_kr_label = "切换到 KOReader"
-            view:_recordText(switch_kr_label)
-            local switch_kr_btn = view.theme.MonoButton:new{
-                text = switch_kr_label,
-                width = content_w,
-                bordersize = view.theme.BORDER_THIN,
-                text_scale = ts,
-                show_parent = view,
-                callback = function()
-                    view:exitToKoreader()
-                end,
-            }
-            view._switch_koreader_button = switch_kr_btn
-            blocks[#blocks + 1] = {
-                id = "plugin_switch_koreader",
-                widget = switch_kr_btn,
-                estimated_h = math.floor(62 * ts),
-                focus_rows = { { switch_kr_btn } },
-            }
+        if type(view.launcher.isDirectLaunch) == "function" and view.launcher.isDirectLaunch() == true then
+            view._switch_koreader_button = addButtonBlock(blocks, view, "plugin_switch_koreader",
+                "切换到 KOReader", content_w, function() view:exitToKoreader() end, { base_h = 62 })
         end
     end
 
-    local wifi_label = "阅读期间保持 Wi-Fi 不断连"
-    local wifi_sub = "亮屏轻量保活防自动断网，休眠自动停用零耗电"
-    local wifi_flag = prefs.keep_wifi_alive ~= false
-    view:_recordText(wifi_label)
-    view:_recordText(wifi_sub)
-    local wifi_row = view.theme.MonoToggleRow:new{
-        label = wifi_label,
-        title = wifi_label,
-        subtitle = wifi_sub,
-        text = wifi_label,
-        checked = wifi_flag,
-        value = wifi_flag,
-        width = content_w,
-        text_scale = ts,
-        show_parent = view,
-        callback = function(next_val)
+    view._keep_wifi_alive_toggle = addToggleBlock(blocks, view, "plugin_keep_wifi_alive",
+        "阅读期间保持 Wi-Fi 不断连", prefs.keep_wifi_alive ~= false, content_w, function(next_val)
             local target = (type(next_val) == "boolean") and next_val
                 or (view.device_prefs.keep_wifi_alive == false)
             view:setDevicePref("keep_wifi_alive", target)
-        end,
-    }
-    view._keep_wifi_alive_toggle = wifi_row
-    blocks[#blocks + 1] = {
-        id = "plugin_keep_wifi_alive",
-        widget = wifi_row,
-        estimated_h = math.floor(84 * ts),
-        focus_rows = { { wifi_row } },
-    }
+        end, { subtitle = "亮屏轻量保活防自动断网，休眠自动停用零耗电" })
+
+    -- External remote page-turn / HTTP Inspector section (Q1A: local-only, default OFF, never mutates autostart).
+    view._remote_control_toggle = addToggleBlock(blocks, view, "plugin_remote_control_enabled",
+        "允许外部远程翻页 / 遥控", view:isRemoteControlEnabled(), content_w, function(next_val)
+            local target = (type(next_val) == "boolean") and next_val or (not view:isRemoteControlEnabled())
+            view:setRemoteControlEnabled(target)
+        end, { subtitle = "默认关闭，仅本机生效不上云，兼容 KOReader 8080 远程翻页器" })
+
+    local inspector_status, inspector_text = view:getInspectorStatus()
+    addInfoBlock(blocks, view, "plugin_inspector_status",
+        "KOReader 8080 远程服务（仅限受信任局域网）", inspector_text, content_w)
+
+    local insp_port = (type(inspector_status) == "table" and tonumber(inspector_status.port)) or 8080
+    local insp_running = type(inspector_status) == "table" and inspector_status.running == true
+    local insp_available = type(inspector_status) == "table" and inspector_status.available == true
+    local insp_btn_label = string.format("%s %d 远程服务", insp_running and "停止" or "启动", insp_port)
+    view._inspector_toggle_button = addButtonBlock(blocks, view, "plugin_inspector_toggle", insp_btn_label, content_w,
+        function() view:toggleInspectorServer() end, {
+            enabled = insp_available,
+            bordersize = insp_running and view.theme.BORDER_THICK or view.theme.BORDER_THIN,
+            bold = insp_running,
+            base_h = 62,
+        })
 
     local usage = view.storage_usage or view:computeStorageUsage()
-    local cache_summary = string.format(
-        "%s（封面 %s · EPUB临时 %s）",
-        Util.formatBytes(usage.cache_bytes),
-        Util.formatBytes(usage.covers_bytes),
-        Util.formatBytes(usage.epub_temp_bytes)
-    )
-    local downloads_summary = string.format(
-        "%s（独立保留，不受清缓存影响）",
-        Util.formatBytes(usage.downloads_bytes)
-    )
-    view:_recordText("临时缓存 (cache)：" .. cache_summary)
-    view:_recordText("离线下载 (downloads)：" .. downloads_summary)
+    local cache_summary = string.format("%s（封面 %s · EPUB临时 %s）",
+        Util.formatBytes(usage.cache_bytes), Util.formatBytes(usage.covers_bytes), Util.formatBytes(usage.epub_temp_bytes))
+    local downloads_summary = string.format("%s（独立保留，不受清缓存影响）", Util.formatBytes(usage.downloads_bytes))
+    addInfoBlock(blocks, view, "plugin_storage_cache", "临时缓存 (cache)", cache_summary, content_w)
+    addInfoBlock(blocks, view, "plugin_storage_downloads", "离线下载 (downloads)", downloads_summary, content_w)
 
-    blocks[#blocks + 1] = {
-        id = "plugin_storage_cache",
-        widget = Util.makeInfoRowWidget("临时缓存 (cache)", cache_summary, content_w, view.theme, ts),
-        estimated_h = math.floor(72 * ts),
-        focus_rows = {},
-    }
-    blocks[#blocks + 1] = {
-        id = "plugin_storage_downloads",
-        widget = Util.makeInfoRowWidget("离线下载 (downloads)", downloads_summary, content_w, view.theme, ts),
-        estimated_h = math.floor(72 * ts),
-        focus_rows = {},
-    }
-
-    local quick_clear_label = "清理临时缓存"
-    view:_recordText(quick_clear_label)
-    local quick_clear_btn = view.theme.MonoButton:new{
-        text = quick_clear_label,
-        width = content_w,
-        bordersize = view.theme.BORDER_THIN,
-        text_scale = ts,
-        show_parent = view,
-        callback = function()
-            view:clearTempCache()
-        end,
-    }
-    view._plugin_clear_cache_button = quick_clear_btn
-    blocks[#blocks + 1] = {
-        id = "plugin_clear_cache",
-        widget = quick_clear_btn,
-        estimated_h = math.floor(62 * ts),
-        focus_rows = { { quick_clear_btn } },
-    }
-
-    local diag_label = "一键上传脱敏诊断日志"
-    view:_recordText(diag_label)
-    local diag_btn = view.theme.MonoButton:new{
-        text = diag_label,
-        width = content_w,
-        bordersize = view.theme.BORDER_THIN,
-        text_scale = ts,
-        show_parent = view,
-        callback = function()
-            view:uploadDiagReport()
-        end,
-    }
-    view._upload_diag_button = diag_btn
-    blocks[#blocks + 1] = {
-        id = "plugin_upload_diag",
-        widget = diag_btn,
-        estimated_h = math.floor(62 * ts),
-        focus_rows = { { diag_btn } },
-    }
+    view._plugin_clear_cache_button = addButtonBlock(blocks, view, "plugin_clear_cache", "清理临时缓存", content_w,
+        function() view:clearTempCache() end, { base_h = 62 })
+    view._upload_diag_button = addButtonBlock(blocks, view, "plugin_upload_diag", "一键上传脱敏诊断日志", content_w,
+        function() view:uploadDiagReport() end, { base_h = 62 })
 
     return blocks
 end

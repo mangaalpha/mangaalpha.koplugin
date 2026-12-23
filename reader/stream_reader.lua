@@ -29,6 +29,7 @@ local Theme = require("ui.theme")
 local Storage = require("storage")
 local RenderSlots = require("reader.render_slots")
 local ReaderSessionIO = require("reader.reader_session_io")
+local RemoteControl = Theme.safeRequire("remote_control")
 
 local gettext_mod = Theme.safeRequire("gettext")
 local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
@@ -443,9 +444,109 @@ function MangaReader:init()
     self._progress_timer_scheduled = false
 
     self:_bindInputEvents()
+    self:_bindRemoteControl()
     self:_initChrome()
     self:_startWifiKeepalive()
     self:_syncScreensaverCover()
+end
+
+function MangaReader:_isRemoteControlEnabled()
+    if type(self.remote_control_enabled) == "boolean" then
+        return self.remote_control_enabled
+    end
+    if self.storage and type(self.storage.loadConfig) == "function" then
+        local ok, cfg = pcall(self.storage.loadConfig, self.storage_opts)
+        if ok and type(cfg) == "table" and type(cfg.plugin) == "table" then
+            return cfg.plugin.remote_control_enabled == true
+        end
+    end
+    return false
+end
+
+function MangaReader:_bindRemoteControl()
+    if type(RemoteControl) ~= "table" or type(RemoteControl.bindView) ~= "function" then
+        return
+    end
+    RemoteControl.bindView(self, {
+        is_enabled = function(reader)
+            return reader:_isRemoteControlEnabled()
+        end,
+        on_before_turn = function(reader)
+            if reader._zoom_active then
+                reader:exitZoomMode()
+            end
+        end,
+        on_next = function(reader)
+            reader:nextSlot()
+        end,
+        on_prev = function(reader)
+            reader:prevSlot()
+        end,
+        on_goto_view = function(idx, reader)
+            reader:goToSlot(idx)
+        end,
+        on_goto_page = function(page, reader)
+            reader:goToPage(page)
+        end,
+        on_full_refresh = function(reader)
+            local gov = reader.swipe_governor or reader.governor
+            if type(gov) == "table" then
+                if type(gov.onFullRefresh) == "function" then
+                    pcall(gov.onFullRefresh, gov)
+                elseif type(gov.resetGhosting) == "function" then
+                    pcall(gov.resetGhosting, gov)
+                elseif type(gov.reset) == "function" then
+                    pcall(gov.reset, gov)
+                end
+            end
+        end,
+        on_set_rotation = function(mode, reader)
+            reader._applied_rotation_mode = mode
+            local m = reader:getScreenMetrics()
+            reader.dimen = Theme.newGeom(0, 0, m.w, m.h)
+            local cur_slot = reader:getCurrentSlot()
+            local anchor_page = cur_slot and cur_slot.progress_page or 1
+            reader:_clearDecodedStash()
+            if type(reader.rebuildSlots) == "function" and type(reader.manifest) == "table" then
+                reader:rebuildSlots(anchor_page, false)
+            end
+            if reader.chrome and type(reader.chrome.syncFromReader) == "function" then
+                reader.chrome:syncFromReader()
+            end
+            if type(reader.loadCurrentSlot) == "function" and #reader.slots > 0 then
+                reader:loadCurrentSlot({ skip_swipe = true })
+            end
+            reader:_markDirty("full")
+        end,
+    })
+end
+
+-- Q3A: Night mode toggle repaints full screen on nextTick without clearing decoded_stash or swallowing the event.
+function MangaReader:_scheduleNightModeRepaint()
+    if self._closed then
+        return nil
+    end
+    local this = self
+    local function repaint()
+        if not this._closed then
+            this:_markDirty("full")
+        end
+    end
+    local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
+    if type(ui) == "table" and type(ui.nextTick) == "function" then
+        ui:nextTick(repaint)
+    else
+        repaint()
+    end
+    return nil
+end
+
+function MangaReader:onToggleNightMode()
+    return self:_scheduleNightModeRepaint()
+end
+
+function MangaReader:onSetNightMode()
+    return self:_scheduleNightModeRepaint()
 end
 
 function MangaReader:_getScreen()
@@ -1005,6 +1106,8 @@ function MangaReader:exitQuadrantZoom()
     return true
 end
 
+MangaReader.exitZoomMode = MangaReader.exitQuadrantZoom
+
 function MangaReader:triggerFullRefresh()
     if self.swipe_governor and type(self.swipe_governor.resetGhosting) == "function" then
         pcall(self.swipe_governor.resetGhosting, self.swipe_governor)
@@ -1269,6 +1372,8 @@ function MangaReader:_setDirty(mode)
     end
 end
 
+MangaReader._markDirty = MangaReader._setDirty
+
 function MangaReader:_blitCentered(target_bb, src_bb, box_x, box_y, box_w, box_h, align_h, src_align_h, src_align_v)
     local blit_fn = Theme.getMethod(target_bb, "blitFrom")
     if not blit_fn or type(src_bb) == "nil" or src_bb == false then
@@ -1432,6 +1537,9 @@ function MangaReader:_paintZoomMode(bb, ox, oy, sw, sh)
     end
 
     local placed = self:_blitCentered(bb, draw_bb, ox, oy, sw, sh, "center")
+    if placed then
+        Theme.applyMediaInvertCompensation(bb, placed, self:_getScreen())
+    end
     self._last_paint_layout = {
         kind = "quadrant_zoom",
         rect = placed,
@@ -1444,152 +1552,10 @@ function MangaReader:_paintZoomMode(bb, ox, oy, sw, sh)
 end
 
 function MangaReader:_paintSlotStatusOverlay(bb, ox, oy, sw, sh, slot)
-    local scale = Theme.clampTextScale(self.text_scale)
-    local pad_x = math.max(14, math.floor(18 * scale + 0.5))
-    local pad_y = math.max(12, math.floor(16 * scale + 0.5))
-    local state = self._slot_load_state or "loading"
-
-    if state == "error" then
-        local title = _("页面加载失败")
-        local summary = self._slot_error_msg or self:_sanitizeErrorMessage(self.last_error)
-        local title_pt = Theme.scaleFont(16, scale)
-        local msg_pt = Theme.scaleFont(13, scale)
-        local btn_pt = Theme.scaleFont(14, scale)
-        local title_h = Theme.lineHeight(title_pt, true)
-        local msg_h = math.max(Theme.lineHeight(msg_pt, false) * 2, math.floor(38 * scale + 0.5))
-        local btn_h = math.max(38, math.floor(42 * scale + 0.5), Theme.lineHeight(btn_pt, true) + 14)
-
-        local box_w = math.min(sw - 32, math.max(260, math.floor(sw * 0.78)))
-        local inner_w = math.max(180, box_w - 2 * pad_x)
-        local gap_y = math.max(10, math.floor(12 * scale + 0.5))
-        local btn_gap = 10
-        local stacked = (inner_w < 300)
-        local btns_total_h = stacked and (btn_h * 2 + btn_gap) or btn_h
-        local box_h = pad_y + title_h + gap_y + msg_h + gap_y + btns_total_h + pad_y
-        box_h = math.min(sh - 32, box_h)
-
-        local bx = ox + math.floor((sw - box_w) / 2)
-        local by = oy + math.floor((sh - box_h) / 2)
-        self._error_panel_dimen = Theme.newGeom(bx, by, box_w, box_h)
-
-        Theme.paintRect(bb, bx, by, box_w, box_h, Theme.WHITE)
-        Theme.paintBorder(bb, bx, by, box_w, box_h, Theme.BORDER_THIN, Theme.BLACK)
-
-        local cy = by + pad_y
-        Theme.paintText(bb, bx + pad_x, cy, inner_w, title_h, title, title_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
-            bold = true,
-            align = "center",
-        })
-        cy = cy + title_h + gap_y
-        Theme.paintText(bb, bx + pad_x, cy, inner_w, msg_h, summary, msg_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
-            bold = false,
-            align = "center",
-        })
-        cy = cy + msg_h + gap_y
-
-        local this = self
-        local retry_btn = Theme.MonoButton:new{
-            id = "error_retry_wifi",
-            text = _("重连 Wi-Fi 并重试"),
-            font_size = 14,
-            bold = true,
-            selected = (self._error_panel_focus_idx == 1),
-            focused = (self._error_panel_focus_idx == 1),
-            height = btn_h,
-            text_scale = scale,
-            callback = function()
-                this:retryCurrentSlotWithReconnect()
-            end,
-        }
-        local back_btn = Theme.MonoButton:new{
-            id = "error_return_bookshelf",
-            text = _("返回书架"),
-            font_size = 14,
-            bold = false,
-            selected = (self._error_panel_focus_idx == 2),
-            focused = (self._error_panel_focus_idx == 2),
-            height = btn_h,
-            text_scale = scale,
-            callback = function()
-                this:close()
-            end,
-        }
-
-        if stacked then
-            retry_btn.width = inner_w
-            retry_btn:_recomputeSize()
-            retry_btn:paintTo(bb, bx + pad_x, cy)
-            back_btn.width = inner_w
-            back_btn:_recomputeSize()
-            back_btn:paintTo(bb, bx + pad_x, cy + btn_h + btn_gap)
-        else
-            local retry_w = math.max(120, math.floor((inner_w - btn_gap) * 0.62))
-            local back_w = math.max(80, inner_w - btn_gap - retry_w)
-            retry_btn.width = retry_w
-            retry_btn:_recomputeSize()
-            retry_btn:paintTo(bb, bx + pad_x, cy)
-            back_btn.width = back_w
-            back_btn:_recomputeSize()
-            back_btn:paintTo(bb, bx + pad_x + retry_w + btn_gap, cy)
-        end
-
-        self._error_panel_buttons = {
-            retry = retry_btn,
-            back = back_btn,
-        }
-        self._last_paint_layout = {
-            kind = "status_error",
-            rect = self._error_panel_dimen,
-            message = summary,
-            buttons = self._error_panel_buttons,
-            composite_allocated = false,
-        }
-        return
+    local ChromeMod = Theme.safeRequire("reader.reader_chrome")
+    if type(ChromeMod) == "table" and type(ChromeMod.paintSlotStatusOverlay) == "function" then
+        ChromeMod.paintSlotStatusOverlay(self, bb, ox, oy, sw, sh, slot)
     end
-
-    self._error_panel_buttons = nil
-    self._error_panel_dimen = nil
-
-    local msg
-    local kind
-    if state == "reconnecting" then
-        msg = _("正在重新连接 Wi-Fi…")
-        kind = "status_reconnecting"
-    else
-        kind = "status_loading"
-        local total = self:getTotalPages()
-        if slot and total > 0 then
-            msg = string.format(_("正在加载第 %s / %d 页…"), tostring(slot.label or slot.progress_page or 1), total)
-        else
-            msg = _("正在加载页面…")
-        end
-    end
-
-    local pt = Theme.scaleFont(15, scale)
-    local tw, th = Theme.measureText(msg, pt, true)
-    local box_w = math.min(sw - 32, math.max(200, (tw or 180) + 2 * pad_x + 4))
-    local box_h = math.max(48, (th or Theme.lineHeight(pt, true)) + 2 * pad_y + 2)
-    local bx = ox + math.floor((sw - box_w) / 2)
-    local by = oy + math.floor((sh - box_h) / 2)
-
-    Theme.paintRect(bb, bx, by, box_w, box_h, Theme.WHITE)
-    Theme.paintBorder(bb, bx, by, box_w, box_h, Theme.BORDER_THIN, Theme.BLACK)
-    Theme.paintText(bb, bx + pad_x, by + pad_y, math.max(1, box_w - 2 * pad_x), math.max(1, box_h - 2 * pad_y), msg, pt, {
-        fg = Theme.BLACK,
-        bg = Theme.WHITE,
-        bold = true,
-        align = "center",
-    })
-    self._last_paint_layout = {
-        kind = kind,
-        text = msg,
-        rect = Theme.newGeom(bx, by, box_w, box_h),
-        composite_allocated = false,
-    }
 end
 
 function MangaReader:paintTo(bb, x, y)
@@ -1601,7 +1567,8 @@ function MangaReader:paintTo(bb, x, y)
     self.dimen = Theme.newGeom(ox, oy, sw, sh)
 
     local eff = self:getEffectiveSettings()
-    local bg = eff.invert_colors == true and Theme.BLACK or Theme.WHITE
+    local screen = self:_getScreen()
+    local bg = Theme.readerCanvasBg(screen, eff.invert_colors == true)
     Theme.paintRect(bb, ox, oy, sw, sh, bg)
 
     local slot = self:getCurrentSlot()
@@ -1631,8 +1598,14 @@ function MangaReader:paintTo(bb, x, y)
             local half_w = math.floor(sw / 2)
             local left_rect = (type(left_bb) ~= "nil")
                 and self:_blitCentered(bb, left_bb, ox, oy, half_w, sh, "right") or nil
+            if left_rect then
+                Theme.applyMediaInvertCompensation(bb, left_rect, screen)
+            end
             local right_rect = (type(right_bb) ~= "nil")
                 and self:_blitCentered(bb, right_bb, ox + half_w, oy, sw - half_w, sh, "left") or nil
+            if right_rect then
+                Theme.applyMediaInvertCompensation(bb, right_rect, screen)
+            end
             self._last_paint_layout = {
                 kind = "dual",
                 is_rtl = is_rtl,
@@ -1655,6 +1628,9 @@ function MangaReader:paintTo(bb, x, y)
             end
             local src_align_v = (zoom_start == "center") and "center" or "top"
             local placed = self:_blitCentered(bb, entry.bb, ox, oy, sw, sh, "center", src_align_h, src_align_v)
+            if placed then
+                Theme.applyMediaInvertCompensation(bb, placed, screen)
+            end
             self._last_paint_layout = {
                 kind = slot.kind,
                 page = item.page,

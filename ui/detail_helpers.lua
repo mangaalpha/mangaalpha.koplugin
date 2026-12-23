@@ -333,6 +333,211 @@ function Util.freeBlitbuffer(bb)
     end
 end
 
+local function indexField(obj, key)
+    return obj[key]
+end
+
+function Util.getMethod(obj, key)
+    if type(obj) == "nil" or obj == false then
+        return nil
+    end
+    local t = type(obj)
+    if t == "table" then
+        local fn = obj[key]
+        return type(fn) == "function" and fn or nil
+    end
+    if t == "cdata" or t == "userdata" then
+        local ok, fn = pcall(indexField, obj, key)
+        if ok and type(fn) == "function" then
+            return fn
+        end
+    end
+    return nil
+end
+
+function Util.resolvePalette(theme, screen)
+    local t = type(theme) == "table" and theme or nil
+    local surf = (t and type(t.surface) == "function") and t.surface(screen) or nil
+    if type(surf) == "nil" then
+        surf = (t and type(t.WHITE) ~= "nil") and t.WHITE or "#FFFFFF"
+    end
+    local ink = (t and type(t.ink) == "function") and t.ink(screen) or nil
+    if type(ink) == "nil" then
+        ink = (t and type(t.BLACK) ~= "nil") and t.BLACK or "#000000"
+    end
+    local acc_bg = (t and type(t.accentBg) == "function") and t.accentBg(screen) or nil
+    if type(acc_bg) == "nil" then
+        acc_bg = ink
+    end
+    local acc_ink = (t and type(t.accentInk) == "function") and t.accentInk(screen) or nil
+    if type(acc_ink) == "nil" then
+        acc_ink = surf
+    end
+    return surf, ink, acc_bg, acc_ink
+end
+
+function Util.resolveConfigThemeMode(cfg, dev_id, theme)
+    local raw = nil
+    if type(cfg) == "table" then
+        local dev_node = type(cfg.devices) == "table" and dev_id and cfg.devices[dev_id] or nil
+        if type(dev_node) == "table" and type(dev_node.device_prefs) == "table" then
+            local dv = dev_node.device_prefs.theme_mode
+            if type(dv) == "string" and dv ~= "" then
+                raw = dv
+            end
+        end
+        if raw == nil and type(cfg.display) == "table" then
+            local dp = cfg.display.theme_mode
+            if type(dp) == "string" and dp ~= "" then
+                raw = dp
+            end
+        end
+    end
+    if type(theme) == "table" and type(theme.normalizeThemeMode) == "function" then
+        return theme.normalizeThemeMode(raw)
+    end
+    if raw == "light" or raw == "dark" or raw == "follow_host" then
+        return raw
+    end
+    return "follow_host"
+end
+
+function Util.isRemoteControlEnabled(view, storage, storage_opts)
+    if type(view) == "table" and type(view.remote_control_enabled) == "boolean" then
+        return view.remote_control_enabled
+    end
+    if type(storage) == "table" and type(storage.loadConfig) == "function" then
+        local ok, cfg = pcall(storage.loadConfig, storage_opts)
+        if ok and type(cfg) == "table" and type(cfg.plugin) == "table" then
+            return cfg.plugin.remote_control_enabled == true
+        end
+    end
+    return false
+end
+
+-- Schedules polarity refresh after KOReader host DeviceListener flips Screen.night_mode.
+-- Always returns nil so the host ToggleNightMode/SetNightMode event is never swallowed.
+function Util.dispatchNightModeRefresh(ui_mgr, refresh_fn)
+    if type(refresh_fn) ~= "function" then
+        return nil
+    end
+    if type(ui_mgr) == "table" and type(ui_mgr.nextTick) == "function" then
+        ui_mgr:nextTick(refresh_fn)
+    else
+        refresh_fn()
+    end
+    return nil
+end
+
+function Util.wrapFullScreenThemed(inner, width, height, surface)
+    local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
+    if FrameContainer and type(FrameContainer.new) == "function" then
+        local bg = surface
+        if type(bg) == "nil" then
+            local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
+            bg = Blitbuffer and Blitbuffer.COLOR_WHITE or nil
+        end
+        return FrameContainer:new{
+            width = width,
+            height = height,
+            padding = 0,
+            margin = 0,
+            bordersize = 0,
+            radius = 0,
+            background = bg,
+            inner,
+        }
+    end
+    return { _widget_kind = "RootFrame", width = width, height = height, background = surface, child = inner }
+end
+
+function Util.buildTextLineThemed(text, font_size, max_width, surface, ink)
+    local TextWidget = Util.tryRequire("ui/widget/textwidget")
+    local Font = Util.tryRequire("ui/font")
+    if TextWidget and type(TextWidget.new) == "function" and Font and type(Font.getFace) == "function" then
+        return TextWidget:new{
+            text = tostring(text or ""),
+            face = Font:getFace("cfont", font_size or 16),
+            fgcolor = ink,
+            max_width = max_width,
+        }
+    end
+    return { _widget_kind = "TextLine", text = tostring(text or ""), fgcolor = ink, bgcolor = surface }
+end
+
+-- Blit cover_bb onto target bb with zero-copy in-place host night-mode compensation
+-- strictly AFTER blitFrom and BEFORE drawing the cover border (zero copy():invert()).
+function Util.paintCoverBlit(bb, cover_bb, rect, theme, screen)
+    if type(bb) == "nil" or bb == false or type(rect) ~= "table" then
+        return false
+    end
+    local t = type(theme) == "table" and theme or Util.resolveTheme(nil)
+    local surface, ink = Util.resolvePalette(t, screen)
+    local rx = math.floor(tonumber(rect.x) or 0)
+    local ry = math.floor(tonumber(rect.y) or 0)
+    local cw = math.floor(tonumber(rect.w) or 0)
+    local ch = math.floor(tonumber(rect.h) or 0)
+    if cw <= 0 or ch <= 0 then
+        return false
+    end
+    if type(t.paintRect) == "function" then
+        t.paintRect(bb, rx, ry, cw, ch, surface)
+    end
+    local blit_fn = Util.getMethod(bb, "blitFrom")
+    local blitted = false
+    if type(cover_bb) ~= "nil" and cover_bb ~= false and blit_fn then
+        local get_w = Util.getMethod(cover_bb, "getWidth")
+        local get_h = Util.getMethod(cover_bb, "getHeight")
+        local raw_w = get_w and get_w(cover_bb) or cw
+        local raw_h = get_h and get_h(cover_bb) or ch
+        local src_w = math.max(1, math.floor(tonumber(raw_w) or cw))
+        local src_h = math.max(1, math.floor(tonumber(raw_h) or ch))
+        local draw_w = math.min(cw, src_w)
+        local draw_h = math.min(ch, src_h)
+        local dst_x = rx + math.floor((cw - draw_w) / 2)
+        local dst_y = ry + math.floor((ch - draw_h) / 2)
+        local src_x = math.max(0, math.floor((src_w - draw_w) / 2))
+        local src_y = math.max(0, math.floor((src_h - draw_h) / 2))
+        blit_fn(bb, cover_bb, dst_x, dst_y, src_x, src_y, draw_w, draw_h)
+        blitted = true
+        if type(t.applyMediaInvertCompensation) == "function" then
+            t.applyMediaInvertCompensation(bb, { x = dst_x, y = dst_y, w = draw_w, h = draw_h }, screen)
+        end
+    end
+    if type(t.paintBorder) == "function" then
+        t.paintBorder(bb, rx, ry, cw, ch, t.BORDER_THIN or 1, ink)
+    end
+    return blitted
+end
+
+local DetailCoverWidget = {}
+DetailCoverWidget.__index = DetailCoverWidget
+
+function DetailCoverWidget:new(o)
+    local obj = setmetatable(type(o) == "table" and o or {}, self)
+    obj.width = math.max(1, math.floor(tonumber(obj.width) or 140))
+    obj.height = math.max(1, math.floor(tonumber(obj.height) or 200))
+    obj.dimen = { x = 0, y = 0, w = obj.width, h = obj.height }
+    return obj
+end
+
+function DetailCoverWidget:getSize()
+    return { x = 0, y = 0, w = self.width, h = self.height }
+end
+
+function DetailCoverWidget:paintTo(bb, x, y)
+    local rx, ry = math.floor(tonumber(x) or 0), math.floor(tonumber(y) or 0)
+    self.dimen = { x = rx, y = ry, w = self.width, h = self.height }
+    return Util.paintCoverBlit(bb, self.cover_bb, self.dimen, self.theme, self.screen)
+end
+
+function DetailCoverWidget:free()
+    if self.owns_cover == true and type(self.cover_bb) ~= "nil" then
+        Util.freeBlitbuffer(self.cover_bb)
+        self.cover_bb = nil
+    end
+end
+
 function Util.extractSeriesTitle(series, fallback_id)
     if type(series) == "table" then
         local meta = type(series.metadata) == "table" and series.metadata or nil
@@ -704,8 +909,46 @@ function FallbackStaticGrid:getSize()
     return { w = l.card_w and (l.card_w * (l.cols or 3)) or 800, h = l.card_h and (l.card_h * (l.rows or 2)) or 600 }
 end
 
-function FallbackStaticGrid:paintTo()
-    return
+function FallbackStaticGrid:paintTo(bb, x, y)
+    if type(bb) == "nil" or bb == false then
+        return
+    end
+    local t = type(self.theme) == "table" and self.theme or Util.resolveTheme(nil)
+    local surface, ink = Util.resolvePalette(t, self.screen)
+    local l = type(self.layout) == "table" and self.layout or {}
+    local cols = math.max(1, math.floor(tonumber(l.cols) or 3))
+    local rows = math.max(1, math.floor(tonumber(l.rows) or 2))
+    local pad_x = math.floor(tonumber(l.pad_x) or 16)
+    local pad_y = math.floor(tonumber(l.pad_y) or 12)
+    local gap_x = math.floor(tonumber(l.gap_x) or 12)
+    local gap_y = math.floor(tonumber(l.gap_y) or 12)
+    local card_w = math.floor(tonumber(l.card_w) or 200)
+    local card_h = math.floor(tonumber(l.card_h) or 300)
+    local cover_w = math.floor(tonumber(l.cover_w) or card_w)
+    local cover_h = math.floor(tonumber(l.cover_h) or math.floor(card_h * 0.8))
+    local title_h = math.max(0, card_h - cover_h)
+    local rx = math.floor(tonumber(x) or 0)
+    local ry = math.floor(tonumber(y) or 0)
+    local grid_w = math.floor(tonumber(l.content_w) or (pad_x * 2 + cols * card_w + math.max(0, cols - 1) * gap_x))
+    local grid_h = math.floor(tonumber(l.content_h) or (pad_y * 2 + rows * card_h + math.max(0, rows - 1) * gap_y))
+    if type(t.paintRect) == "function" then
+        t.paintRect(bb, rx, ry, grid_w, grid_h, surface)
+    end
+    local max_visible = math.min(#self.items, cols * rows)
+    for i = 1, max_visible do
+        local item = self.items[i]
+        local r = math.floor((i - 1) / cols)
+        local c = (i - 1) % cols
+        local cx = rx + pad_x + c * (card_w + gap_x)
+        local cy = ry + pad_y + r * (card_h + gap_y)
+        local key = type(item) == "table" and (item.cover_key or item.id or tostring(i)) or tostring(i)
+        local cover_bb = self._covers[key] or (type(item) == "table" and self._covers[item.id] or nil)
+        Util.paintCoverBlit(bb, cover_bb, { x = cx, y = cy, w = cover_w, h = cover_h }, t, self.screen)
+        if title_h > 0 and type(t.paintText) == "function" and type(item) == "table" and item.title then
+            t.paintText(bb, cx, cy + cover_h + 2, card_w, math.max(1, title_h - 2), item.title,
+                t.scaleFont(14, self.text_scale), { fg = ink, bg = surface, bold = true, align = "center" })
+        end
+    end
 end
 
 Fallback.StaticGrid = FallbackStaticGrid
@@ -786,16 +1029,36 @@ end
 function Util.resolveTheme(injected)
     local mod = injected or Util.tryRequire("ui/theme")
     mod = type(mod) == "table" and mod or {}
+    local black = type(mod.BLACK) ~= "nil" and mod.BLACK or "#000000"
+    local white = type(mod.WHITE) ~= "nil" and mod.WHITE or "#FFFFFF"
     return {
         RADIUS = mod.RADIUS ~= nil and mod.RADIUS or 0,
         BORDER_THIN = mod.BORDER_THIN ~= nil and mod.BORDER_THIN or 1,
         BORDER_THICK = mod.BORDER_THICK ~= nil and mod.BORDER_THICK or 2,
+        BLACK = black,
+        WHITE = white,
         clampTextScale = type(mod.clampTextScale) == "function" and mod.clampTextScale or Fallback.clampTextScale,
         scaleFont = type(mod.scaleFont) == "function" and mod.scaleFont or Fallback.scaleFont,
         lineHeight = type(mod.lineHeight) == "function" and mod.lineHeight or nil,
         newGeom = type(mod.newGeom) == "function" and mod.newGeom or nil,
         getScreenMetrics = type(mod.getScreenMetrics) == "function" and mod.getScreenMetrics or Fallback.getScreenMetrics,
         formatItemBadge = type(mod.formatItemBadge) == "function" and mod.formatItemBadge or Fallback.formatItemBadge,
+        normalizeThemeMode = type(mod.normalizeThemeMode) == "function" and mod.normalizeThemeMode or nil,
+        setThemeMode = type(mod.setThemeMode) == "function" and mod.setThemeMode or nil,
+        getThemeMode = type(mod.getThemeMode) == "function" and mod.getThemeMode or nil,
+        isHostNightMode = type(mod.isHostNightMode) == "function" and mod.isHostNightMode or nil,
+        resolvePolarity = type(mod.resolvePolarity) == "function" and mod.resolvePolarity or nil,
+        getPolarity = type(mod.getPolarity) == "function" and mod.getPolarity or nil,
+        surface = type(mod.surface) == "function" and mod.surface or function() return white end,
+        ink = type(mod.ink) == "function" and mod.ink or function() return black end,
+        accentBg = type(mod.accentBg) == "function" and mod.accentBg or function() return black end,
+        accentInk = type(mod.accentInk) == "function" and mod.accentInk or function() return white end,
+        applyMediaInvertCompensation = type(mod.applyMediaInvertCompensation) == "function"
+            and mod.applyMediaInvertCompensation or nil,
+        paintRect = type(mod.paintRect) == "function" and mod.paintRect or nil,
+        paintBorder = type(mod.paintBorder) == "function" and mod.paintBorder or nil,
+        paintText = type(mod.paintText) == "function" and mod.paintText or nil,
+        getMethod = type(mod.getMethod) == "function" and mod.getMethod or Util.getMethod,
         MonoButton = type(mod.MonoButton) == "table" and mod.MonoButton or Fallback.MonoButton,
         MonoChip = type(mod.MonoChip) == "table" and mod.MonoChip or Fallback.MonoChip,
         MonoToggleRow = type(mod.MonoToggleRow) == "table" and mod.MonoToggleRow or Fallback.MonoToggleRow,
@@ -828,11 +1091,11 @@ function Util.resolveModalSheet(injected)
 end
 
 function Util.resolveScreen(opts)
-    if opts and opts.screen ~= nil then
-        return opts.screen
+    if opts and type(opts.screen) ~= "nil" then
+        return opts.screen or nil
     end
     local dev = (opts and opts.device) or Util.tryRequire("device")
-    if type(dev) == "table" and type(dev.screen) == "table" then
+    if type(dev) == "table" and type(dev.screen) ~= "nil" and dev.screen ~= false then
         return dev.screen
     end
     return nil
@@ -865,6 +1128,7 @@ function Util.buildHeaderFrame(view)
 
     local metrics = view.metrics
     local theme = view.theme
+    local surface, ink = Util.resolvePalette(theme, view.screen)
     local ts = view.text_scale
     local pad_h = 14
     local pad_v = 8
@@ -886,6 +1150,7 @@ function Util.buildHeaderFrame(view)
         TextWidget:new{
             text = "  " .. view.series_title,
             face = Font:getFace("cfont", theme.scaleFont(18, ts)),
+            fgcolor = ink,
             bold = true,
             max_width = math.max(60, left_w - back_w - 8),
         },
@@ -893,6 +1158,7 @@ function Util.buildHeaderFrame(view)
     left_col[#left_col + 1] = TextWidget:new{
         text = view.stats_text,
         face = Font:getFace("smallinfofont", theme.scaleFont(13, ts)),
+        fgcolor = ink,
         max_width = left_w,
     }
     if view._synopsis_button then
@@ -901,6 +1167,8 @@ function Util.buildHeaderFrame(view)
         left_col[#left_col + 1] = TextBoxWidget:new{
             text = view.synopsis_preview,
             face = Font:getFace("smallinfofont", theme.scaleFont(13, ts)),
+            fgcolor = ink,
+            bgcolor = surface,
             width = left_w,
         }
     end
@@ -918,12 +1186,12 @@ function Util.buildHeaderFrame(view)
         top_row[#top_row + 1] = HorizontalSpan:new{ width = spacer_w }
     else
         top_row[#top_row + 1] = FrameContainer:new{
-            background = Blitbuffer.COLOR_WHITE,
+            background = surface,
             bordersize = 0,
             margin = 0,
             padding = 0,
             padding_left = spacer_w,
-            TextWidget:new{ text = "", face = Font:getFace("smallinfofont", 10) },
+            TextWidget:new{ text = "", face = Font:getFace("smallinfofont", 10), fgcolor = ink },
         }
     end
     top_row[#top_row + 1] = view._continue_button
@@ -942,7 +1210,7 @@ function Util.buildHeaderFrame(view)
     end
 
     return FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
         bordersize = 0,
         radius = theme.RADIUS,
         padding = 0,
@@ -963,6 +1231,7 @@ function Util.buildRootTree(view, prebuilt_header_frame)
 
     local metrics = view.metrics
     local theme = view.theme
+    local surface, ink, acc_bg, acc_ink = Util.resolvePalette(theme, view.screen)
     local header_frame = prebuilt_header_frame or Util.buildHeaderFrame(view)
 
     if not (FrameContainer and VerticalGroup and Blitbuffer and header_frame) then
@@ -971,11 +1240,17 @@ function Util.buildRootTree(view, prebuilt_header_frame)
             width = metrics.w,
             height = metrics.h,
             radius = theme.RADIUS,
+            background = surface,
+            foreground = ink,
+            accent_bg = acc_bg,
+            accent_ink = acc_ink,
             has_bottom_tabs = false,
             has_header_cover = false,
             has_author_list = false,
             has_tag_cloud = false,
             header = {
+                background = surface,
+                foreground = ink,
                 back_button = view._back_button,
                 title = view.series_title,
                 stats_text = view.stats_text,
@@ -995,21 +1270,21 @@ function Util.buildRootTree(view, prebuilt_header_frame)
     root_group[#root_group + 1] = header_frame
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
-            background = Blitbuffer.COLOR_BLACK,
+            background = ink,
             dimen = { w = metrics.w, h = theme.BORDER_THIN },
         }
     end
     root_group[#root_group + 1] = view.grid
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
-            background = Blitbuffer.COLOR_BLACK,
+            background = ink,
             dimen = { w = metrics.w, h = theme.BORDER_THIN },
         }
     end
     root_group[#root_group + 1] = view.pager_bar
 
     return FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
+        background = surface,
         bordersize = 0,
         radius = theme.RADIUS,
         margin = 0,
@@ -1020,8 +1295,90 @@ function Util.buildRootTree(view, prebuilt_header_frame)
     }
 end
 
+local StatusBarWidget = resolveFocusManagerBase():extend{
+    width = 1072,
+    height = 42,
+    text_scale = 1.0,
+    left_text = "",
+    right_text = "",
+    get_texts = nil,
+    theme = nil,
+    screen = nil,
+    get_screen = nil,
+    is_focusable = false,
+    focusable = false,
+}
+
+function StatusBarWidget:init()
+    self.width = math.max(120, math.floor(tonumber(self.width) or 1072))
+    self.height = math.max(36, math.floor(tonumber(self.height) or 42))
+    local theme = self.theme
+    if theme and type(theme.newGeom) == "function" then
+        self._size = theme.newGeom(0, 0, self.width, self.height)
+        self.dimen = self._size:copy()
+    else
+        self._size = { x = 0, y = 0, w = self.width, h = self.height }
+        self.dimen = { x = 0, y = 0, w = self.width, h = self.height }
+    end
+    self:refreshTexts()
+end
+
+function StatusBarWidget:refreshTexts()
+    if type(self.get_texts) == "function" then
+        local left_s, right_s = self.get_texts()
+        self.left_text = tostring(left_s or "")
+        self.right_text = tostring(right_s or "")
+    end
+end
+
+function StatusBarWidget:getSize()
+    if self._size and type(self._size.copy) == "function" then
+        return self._size:copy()
+    end
+    return { x = 0, y = 0, w = self.width, h = self.height }
+end
+
+function StatusBarWidget:paintTo(bb, x, y)
+    self:refreshTexts()
+    local rx = math.floor(x or 0)
+    local ry = math.floor(y or 0)
+    local w = self.width
+    local h = self.height
+    local theme = self.theme
+    if theme and type(theme.newGeom) == "function" then
+        self.dimen = theme.newGeom(rx, ry, w, h)
+    else
+        self.dimen = { x = rx, y = ry, w = w, h = h }
+    end
+    if type(bb) == "nil" or bb == false or type(theme) ~= "table" then
+        return
+    end
+    local scr = type(self.get_screen) == "function" and self.get_screen() or self.screen
+    local surface, ink = Util.resolvePalette(theme, scr)
+    local border_thin = theme.BORDER_THIN or 1
+    if type(theme.paintRect) == "function" then
+        theme.paintRect(bb, rx, ry, w, h, surface)
+        theme.paintRect(bb, rx, ry + h - border_thin, w, border_thin, ink)
+    end
+    if type(theme.paintText) == "function" then
+        local pad_x = math.floor(14 * (self.text_scale or 1.0) + 0.5)
+        local inner_w = math.max(20, w - 2 * pad_x)
+        local pt = type(theme.scaleFont) == "function" and theme.scaleFont(14, self.text_scale) or 14
+        local left_w = math.floor(inner_w * 0.45)
+        local right_w = inner_w - left_w
+        theme.paintText(bb, rx + pad_x, ry, left_w, h - border_thin, self.left_text, pt, {
+            fg = ink, bg = surface, bold = true, align = "left",
+        })
+        theme.paintText(bb, rx + pad_x + left_w, ry, right_w, h - border_thin, self.right_text, pt, {
+            fg = ink, bg = surface, bold = false, align = "right",
+        })
+    end
+end
+
 return {
     Util = Util,
     Fallback = Fallback,
+    DetailCoverWidget = DetailCoverWidget,
+    StatusBarWidget = StatusBarWidget,
     resolveFocusManagerBase = resolveFocusManagerBase,
 }

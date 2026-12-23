@@ -22,6 +22,7 @@ the Free Software Foundation, either version 3 of the License, or
 
 local Storage = require("storage")
 local HttpWorker = require("http_worker")
+local RemoteControl = require("remote_control")
 local DetailHelpers = require("ui.detail_helpers")
 
 local Util = DetailHelpers.Util
@@ -175,11 +176,163 @@ function DetailView:init()
         self.dimen = { x = 0, y = 0, w = self.metrics.w, h = self.metrics.h }
     end
 
+    if self.theme_mode ~= nil and type(self.theme.setThemeMode) == "function" then
+        self.theme.setThemeMode(self.theme_mode, self.screen)
+    end
+
     self:_initKeyEvents()
+    self:_bindRemoteControl()
     self:rebuild()
 
     if self.auto_load == true then
         self:load()
+    end
+end
+
+function DetailView:_isRemoteControlEnabled()
+    return Util.isRemoteControlEnabled(self, self.storage, self.storage_opts)
+end
+
+function DetailView:setRemoteControlEnabled(enabled)
+    self.remote_control_enabled = (enabled == true)
+    return self.remote_control_enabled
+end
+
+function DetailView:_bindRemoteControl()
+    if type(RemoteControl) == "table" and type(RemoteControl.bindView) == "function" then
+        RemoteControl.bindView(self, {
+            is_enabled = function(s) return s:_isRemoteControlEnabled() end,
+            on_next = function(s) s:onNextPage() end,
+            on_prev = function(s) s:onPrevPage() end,
+            on_goto_page = function(page, s) s:goToPage(page) end,
+            on_goto_view = function(page, s) s:goToPage(page) end,
+            on_full_refresh = function(s) s._page_turns_since_full = 0 end,
+            on_set_rotation = function(_r, s)
+                s:rebuild()
+                s:_markDirty("full")
+            end,
+        })
+    end
+end
+
+function DetailView:_onNightModeEvent()
+    return Util.dispatchNightModeRefresh(self.ui_manager, function()
+        if self._closed then
+            return
+        end
+        if self.theme and type(self.theme.getPolarity) == "function" then
+            self.theme.getPolarity(self.screen)
+        end
+        self:rebuild()
+        self:_markDirty("full")
+    end)
+end
+
+function DetailView:onToggleNightMode()
+    return self:_onNightModeEvent()
+end
+
+function DetailView:onSetNightMode()
+    return self:_onNightModeEvent()
+end
+
+function DetailView:paintCover(bb, cover_bb, rect)
+    return Util.paintCoverBlit(bb, cover_bb, rect, self.theme, self.screen)
+end
+
+function DetailView:paintTo(bb, x, y)
+    local rx = math.floor(tonumber(x) or 0)
+    local ry = math.floor(tonumber(y) or 0)
+    if type(self[1]) == "table" and type(self[1].paintTo) == "function" then
+        self[1]:paintTo(bb, rx, ry)
+        return
+    end
+    if type(bb) == "nil" or bb == false then
+        return
+    end
+    local metrics = self.metrics or self.theme.getScreenMetrics(self.screen)
+    local w = metrics.w or 1072
+    local h = metrics.h or 1448
+    local surface, ink = Util.resolvePalette(self.theme, self.screen)
+    if type(self.theme.paintRect) == "function" then
+        self.theme.paintRect(bb, rx, ry, w, h, surface)
+    end
+    local pad_h = 14
+    local cur_y = ry + 8
+    local back_w = 0
+    if self._back_button and type(self._back_button.paintTo) == "function" then
+        self._back_button:paintTo(bb, rx + pad_h, cur_y)
+        local bsz = type(self._back_button.getSize) == "function" and self._back_button:getSize() or { w = 96, h = 40 }
+        back_w = (bsz.w or 96) + 8
+    end
+    local cta_w = 0
+    if self._continue_button and type(self._continue_button.paintTo) == "function" then
+        local csz = type(self._continue_button.getSize) == "function" and self._continue_button:getSize() or { w = 160, h = 44 }
+        cta_w = (csz.w or 160) + 12
+        self._continue_button:paintTo(bb, rx + w - pad_h - (csz.w or 160), cur_y)
+    end
+    local title_w = math.max(60, w - pad_h * 2 - back_w - cta_w)
+    local title_pt = self.theme.scaleFont(18, self.text_scale)
+    local title_h = math.max(28, math.ceil(title_pt * 1.5))
+    if type(self.theme.paintText) == "function" then
+        self.theme.paintText(bb, rx + pad_h + back_w, cur_y, title_w, title_h, self.series_title or "", title_pt, {
+            fg = ink, bg = surface, bold = true, align = "left",
+        })
+        cur_y = cur_y + title_h + 4
+        local stats_pt = self.theme.scaleFont(13, self.text_scale)
+        local stats_h = math.max(20, math.ceil(stats_pt * 1.4))
+        self.theme.paintText(bb, rx + pad_h, cur_y, math.max(60, w - pad_h * 2 - cta_w), stats_h, self.stats_text or "", stats_pt, {
+            fg = ink, bg = surface, bold = false, align = "left",
+        })
+        cur_y = cur_y + stats_h + 4
+    else
+        cur_y = cur_y + 56
+    end
+    if self._synopsis_button and type(self._synopsis_button.paintTo) == "function" then
+        self._synopsis_button:paintTo(bb, rx + pad_h, cur_y)
+        local ssz = type(self._synopsis_button.getSize) == "function" and self._synopsis_button:getSize() or { h = 36 }
+        cur_y = cur_y + (ssz.h or 36) + 4
+    end
+    if self.version_bar_mode == "chips" and type(self._version_chips) == "table" and #self._version_chips > 0 then
+        local cx = rx + pad_h
+        local row_h = 0
+        for i = 1, #self._version_chips do
+            local chip = self._version_chips[i]
+            if type(chip.paintTo) == "function" then
+                chip:paintTo(bb, cx, cur_y)
+                local csz = type(chip.getSize) == "function" and chip:getSize() or { w = 80, h = 32 }
+                cx = cx + (csz.w or 80) + 6
+                row_h = math.max(row_h, csz.h or 32)
+            end
+        end
+        cur_y = cur_y + row_h + 6
+    elseif self.version_bar_mode == "modal" and self._version_modal_button
+        and type(self._version_modal_button.paintTo) == "function" then
+        self._version_modal_button:paintTo(bb, rx + pad_h, cur_y)
+        local msz = type(self._version_modal_button.getSize) == "function" and self._version_modal_button:getSize() or { h = 36 }
+        cur_y = cur_y + (msz.h or 36) + 6
+    end
+    local border_thin = self.theme.BORDER_THIN or 1
+    if type(self.theme.paintRect) == "function" then
+        self.theme.paintRect(bb, rx, cur_y, w, border_thin, ink)
+    end
+    cur_y = cur_y + border_thin
+    local pager_h = 56
+    if self.pager_bar and type(self.pager_bar.getSize) == "function" then
+        local psz = self.pager_bar:getSize()
+        if type(psz) == "table" and tonumber(psz.h) and psz.h > 0 then
+            pager_h = math.ceil(psz.h)
+        end
+    end
+    if self.grid and type(self.grid.paintTo) == "function" then
+        self.grid:paintTo(bb, rx, cur_y)
+    end
+    local divider2_y = math.max(cur_y, ry + h - pager_h - border_thin)
+    if type(self.theme.paintRect) == "function" then
+        self.theme.paintRect(bb, rx, divider2_y, w, border_thin, ink)
+    end
+    if self.pager_bar and type(self.pager_bar.paintTo) == "function" then
+        self.pager_bar:paintTo(bb, rx, divider2_y + border_thin)
     end
 end
 
@@ -526,6 +679,7 @@ function DetailView:_buildVersionControls()
                 selected = is_cur,
                 active = is_cur,
                 text_scale = self.text_scale,
+                screen = self.screen,
                 show_parent = self,
                 callback = function()
                     self:switchVersion(ver.series_id)
@@ -539,6 +693,7 @@ function DetailView:_buildVersionControls()
             text = btn_text,
             bordersize = self.theme.BORDER_THIN,
             text_scale = self.text_scale,
+            screen = self.screen,
             show_parent = self,
             callback = function()
                 self:openVersionModal()
@@ -576,6 +731,12 @@ end
 function DetailView:rebuild()
     self:_freeTransientHeader()
     self.metrics = self.theme.getScreenMetrics(self.screen)
+    local Geom = Util.tryRequire("ui/geometry")
+    if Geom and type(Geom.new) == "function" then
+        self.dimen = Geom:new{ x = 0, y = 0, w = self.metrics.w, h = self.metrics.h }
+    else
+        self.dimen = { x = 0, y = 0, w = self.metrics.w, h = self.metrics.h }
+    end
     self.series_title = Util.extractSeriesTitle(self.series, self.series_id)
     local total_count, read_count = Util.extractSeriesCounts(self.series, self.books, self.total_elements)
     self.total_books_count = total_count
@@ -596,6 +757,7 @@ function DetailView:rebuild()
         font_size = 15,
         padding_v = math.floor(5 * self.text_scale + 0.5),
         text_scale = self.text_scale,
+        screen = self.screen,
         show_parent = self,
         callback = function()
             self:onClose()
@@ -616,6 +778,7 @@ function DetailView:rebuild()
         bordersize = self.theme.BORDER_THICK,
         enabled = self.continue_book ~= nil,
         text_scale = self.text_scale,
+        screen = self.screen,
         show_parent = self,
         callback = function()
             self:openContinueBook()
@@ -634,6 +797,7 @@ function DetailView:rebuild()
             padding_h = 0,
             padding_v = 1,
             text_scale = self.text_scale,
+            screen = self.screen,
             show_parent = self,
             callback = function()
                 self:openSynopsisDialog()
@@ -650,6 +814,7 @@ function DetailView:rebuild()
         total_pages = self.total_pages,
         width = self.metrics.w,
         text_scale = self.text_scale,
+        screen = self.screen,
         on_prev = function()
             self:onPrevPage()
         end,
@@ -698,6 +863,8 @@ function DetailView:rebuild()
             items = self.books,
             layout = self.grid_layout,
             text_scale = self.text_scale,
+            theme = self.theme,
+            screen = self.screen,
             on_select = function(a, b)
                 local item, idx
                 if type(a) == "table" then
@@ -734,6 +901,8 @@ function DetailView:rebuild()
             end,
         }
     elseif type(self.grid.setItems) == "function" then
+        self.grid.screen = self.screen
+        self.grid.theme = self.theme
         local layout_changed = self._last_grid_cols ~= self.grid_layout.cols
             or self._last_grid_rows ~= self.grid_layout.rows
             or self._last_grid_page_size ~= self.grid_layout.page_size
@@ -812,6 +981,7 @@ function DetailView:openSynopsisDialog()
         content = self.synopsis_full,
         width = math.floor(self.metrics.w * 0.86),
         text_scale = self.text_scale,
+        screen = self.screen,
         ui_manager = self.ui_manager,
         buttons = {
             {
@@ -853,6 +1023,7 @@ function DetailView:openVersionModal()
         selected_key = self.series_id,
         selected_value = self.series_id,
         text_scale = self.text_scale,
+        screen = self.screen,
         on_select = function(choice, extra)
             local target_id
             if type(choice) == "table" then
@@ -888,6 +1059,7 @@ function DetailView:openJumpPageDialog()
         page = self.page,
         total_pages = self.total_pages,
         text_scale = self.text_scale,
+        screen = self.screen,
         on_jump = handleJump,
         on_confirm = handleJump,
     })

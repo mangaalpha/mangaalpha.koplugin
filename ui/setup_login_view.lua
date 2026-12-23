@@ -16,6 +16,9 @@ Pure 1-bit monochrome, 0dp corners, zero animation, FocusManager D-pad ready (UD
 
 -- INVARIANT(§1.3, §1.4, §1.5, §1.6)
 
+local DetailHelpers = require("ui/detail_helpers")
+local UIUtil = DetailHelpers.Util
+
 local H = {}
 
 function H.safeRequire(mod_name)
@@ -191,6 +194,10 @@ FallbackTheme.MonoHeader = makeSimpleWidgetClass("MonoHeader")
 
 local FallbackModalSheet = {}
 
+function FallbackModalSheet.showChoiceDialog(opts)
+    return opts
+end
+
 function FallbackModalSheet.showTextInputDialog(opts)
     local UIManager = H.safeRequire("ui/uimanager")
     local InputDialog = H.safeRequire("ui/widget/inputdialog")
@@ -285,6 +292,44 @@ function H.maskSecret(secret)
     return string.rep("*", math.min(8, math.max(4, #secret)))
 end
 
+function H.maskProxyUrlForDisplay(raw)
+    if type(raw) ~= "string" or raw == "" then
+        return _("未设置")
+    end
+    local scheme, rest = raw:match("^([A-Za-z][A-Za-z0-9+.-]*://)(.+)$")
+    if scheme and rest then
+        local hostport = rest:match("^.+@([^@]+)$")
+        if hostport then
+            return scheme .. "***@" .. hostport
+        end
+    end
+    return raw
+end
+
+function H.normalizeProxyMode(raw)
+    if type(raw) == "string" then
+        local low = string.lower(H.trim(raw))
+        if low == "off" or low == "auto" or low == "always" then
+            return low
+        end
+    end
+    return "off"
+end
+
+function H.formatProxyModeShort(mode)
+    local norm = H.normalizeProxyMode(mode)
+    if norm == "auto" then return _("自动") end
+    if norm == "always" then return _("始终") end
+    return _("关")
+end
+
+function H.formatProxyModeLabel(mode)
+    local norm = H.normalizeProxyMode(mode)
+    if norm == "auto" then return _("自动回退") end
+    if norm == "always" then return _("始终") end
+    return _("关")
+end
+
 function H.formatUsbAuthError(err_code)
     if err_code == "utf16_unsupported" then
         return _("检测到 mangaalpha.txt 为 UTF-16 编码，暂不支持。请用记事本另存为 UTF-8 编码后重试。")
@@ -319,26 +364,15 @@ function H.appendRow(layout, row)
     end
 end
 
-function H.buildTextLine(text, font_size, max_width)
-    local TextWidget = H.safeRequire("ui/widget/textwidget")
-    local Font = H.safeRequire("ui/font")
-    if TextWidget and type(TextWidget.new) == "function" and Font and type(Font.getFace) == "function" then
-        return TextWidget:new{
-            text = tostring(text or ""),
-            face = Font:getFace("cfont", font_size or 16),
-            max_width = max_width,
-        }
-    end
-    return { _widget_kind = "TextLine", text = tostring(text or "") }
+function H.buildTextLine(text, font_size, max_width, surface, ink)
+    return UIUtil.buildTextLineThemed(text, font_size, max_width, surface, ink)
 end
 
 function H.buildVerticalGroup(items)
     local VerticalGroup = H.safeRequire("ui/widget/verticalgroup")
     if VerticalGroup and type(VerticalGroup.new) == "function" then
         local cfg = { align = "left" }
-        for i = 1, #items do
-            cfg[i] = items[i]
-        end
+        for i = 1, #items do cfg[i] = items[i] end
         return VerticalGroup:new(cfg)
     end
     return { _widget_kind = "VerticalGroup", children = items }
@@ -348,30 +382,18 @@ function H.buildHorizontalGroup(items)
     local HorizontalGroup = H.safeRequire("ui/widget/horizontalgroup")
     if HorizontalGroup and type(HorizontalGroup.new) == "function" then
         local cfg = { align = "center" }
-        for i = 1, #items do
-            cfg[i] = items[i]
-        end
+        for i = 1, #items do cfg[i] = items[i] end
         return HorizontalGroup:new(cfg)
     end
     return { _widget_kind = "HorizontalGroup", children = items }
 end
 
-function H.wrapFullScreen(inner, width, height)
-    local FrameContainer = H.safeRequire("ui/widget/container/framecontainer")
-    local Blitbuffer = H.safeRequire("ffi/blitbuffer")
-    if FrameContainer and type(FrameContainer.new) == "function" then
-        return FrameContainer:new{
-            width = width,
-            height = height,
-            padding = 12,
-            margin = 0,
-            bordersize = 0,
-            radius = 0,
-            background = Blitbuffer and Blitbuffer.COLOR_WHITE or nil,
-            inner,
-        }
+function H.wrapFullScreen(inner, width, height, surface)
+    local root = UIUtil.wrapFullScreenThemed(inner, width, height, surface)
+    if type(root) == "table" and root._widget_kind ~= "RootFrame" then
+        root.padding = 12
     end
-    return { _widget_kind = "RootFrame", width = width, height = height, child = inner }
+    return root
 end
 
 -- ============================================================================
@@ -414,6 +436,7 @@ function SetupLoginView:init()
     self._usb_auth = self.usb_auth or H.safeRequire("usb_auth")
     self._launcher = self.launcher or H.safeRequire("launcher")
     self._http_worker = self.http_worker or H.safeRequire("http_worker")
+    self._proxy_tunnel = self.proxy_tunnel or H.safeRequire("net/proxy_tunnel")
     self._diag = self.diag
     if self.storage_opts == nil and type(self.plugin) == "table" and self.plugin.storage_opts ~= nil then
         self.storage_opts = self.plugin.storage_opts
@@ -428,18 +451,35 @@ function SetupLoginView:init()
     self.password = ""
     self.api_key = ""
     self.insecure_tls = self.insecure_tls == true
+    local explicit_proxy_mode = self.proxy_mode ~= nil
+    self.proxy_mode = H.normalizeProxyMode(self.proxy_mode)
+    self.proxy_url = H.trim(self.proxy_url or "")
+    self.proxy_username = type(self.proxy_username) == "string" and H.trim(self.proxy_username) or ""
+    self.proxy_password = type(self.proxy_password) == "string" and self.proxy_password or ""
     self.text_scale = self._theme.clampTextScale(self.text_scale or 1.0)
     self.status_message = self.status_message or _("请选择配对方式连接到 MangaAlpha 服务端。")
 
-    -- Pre-fill existing server_url and insecure_tls when switching servers.
-    if self.server_url == "" and self._storage and type(self._storage.loadConfig) == "function" then
+    -- Pre-fill existing server_url, insecure_tls, and network proxy config from local storage.
+    if self._storage and type(self._storage.loadConfig) == "function" then
         local ok_cfg, cfg = pcall(self._storage.loadConfig, self.storage_opts)
         if ok_cfg and type(cfg) == "table" and type(cfg.auth) == "table" then
-            if type(cfg.auth.server_url) == "string" and cfg.auth.server_url ~= "" then
+            if self.server_url == "" and type(cfg.auth.server_url) == "string" and cfg.auth.server_url ~= "" then
                 self.server_url = cfg.auth.server_url
             end
             if self.insecure_tls == false and cfg.auth.insecure_tls == true then
                 self.insecure_tls = true
+            end
+            if not explicit_proxy_mode and cfg.auth.proxy_mode ~= nil then
+                self.proxy_mode = H.normalizeProxyMode(cfg.auth.proxy_mode)
+            end
+            if self.proxy_url == "" and type(cfg.auth.proxy_url) == "string" and cfg.auth.proxy_url ~= "" then
+                self.proxy_url = H.trim(cfg.auth.proxy_url)
+            end
+            if self.proxy_username == "" and type(cfg.auth.proxy_username) == "string" then
+                self.proxy_username = H.trim(cfg.auth.proxy_username)
+            end
+            if self.proxy_password == "" and type(cfg.auth.proxy_password) == "string" then
+                self.proxy_password = cfg.auth.proxy_password
             end
         end
     end
@@ -468,11 +508,11 @@ function SetupLoginView:_getDevice()
 end
 
 function SetupLoginView:_getScreen()
-    if self.screen ~= nil then
+    if type(self.screen) ~= "nil" then
         return self.screen or nil
     end
     local dev = self:_getDevice()
-    if type(dev) == "table" and type(dev.screen) == "table" then
+    if type(dev) == "table" and type(dev.screen) ~= "nil" and dev.screen ~= false then
         return dev.screen
     end
     return nil
@@ -487,6 +527,10 @@ function SetupLoginView:_getApiClient()
         self.api_client = ApiClient.new({
             server_url = self.server_url,
             insecure_tls = self.insecure_tls,
+            proxy_mode = self.proxy_mode,
+            proxy_url = self.proxy_url,
+            proxy_username = self.proxy_username,
+            proxy_password = self.proxy_password,
             storage = self._storage,
             storage_opts = self.storage_opts,
             diag_logger = self._diag,
@@ -494,6 +538,39 @@ function SetupLoginView:_getApiClient()
         return self.api_client
     end
     return nil
+end
+
+function SetupLoginView:_buildProxyConfigTable()
+    return {
+        mode = self.proxy_mode,
+        proxy_mode = self.proxy_mode,
+        url = self.proxy_url,
+        proxy_url = self.proxy_url,
+        username = self.proxy_username,
+        proxy_username = self.proxy_username,
+        password = self.proxy_password,
+        proxy_password = self.proxy_password,
+    }
+end
+
+function SetupLoginView:_syncProxyToClient(client)
+    local c = client or self.api_client
+    if type(c) ~= "table" then
+        return
+    end
+    local proxy_cfg = self:_buildProxyConfigTable()
+    if type(c.setProxyConfig) == "function" then
+        c:setProxyConfig(proxy_cfg)
+    elseif type(c.applyAuthConfig) == "function" then
+        c:applyAuthConfig({
+            server_url = self.server_url,
+            insecure_tls = self.insecure_tls == true,
+            proxy_mode = self.proxy_mode,
+            proxy_url = self.proxy_url,
+            proxy_username = self.proxy_username,
+            proxy_password = self.proxy_password,
+        })
+    end
 end
 
 function SetupLoginView:_resolveDeviceLabel()
@@ -626,6 +703,46 @@ function SetupLoginView:onBack()
     return true
 end
 
+function SetupLoginView:_onNightModeEvent()
+    return UIUtil.dispatchNightModeRefresh(self:_getUIManager(), function()
+        if self._closed then return end
+        if self._theme and type(self._theme.getPolarity) == "function" then
+            self._theme.getPolarity(self:_getScreen())
+        end
+        self:_rebuildUI()
+        local ui_mgr = self:_getUIManager()
+        if ui_mgr and type(ui_mgr.setDirty) == "function" then
+            ui_mgr:setDirty(self, "full")
+        end
+    end)
+end
+
+function SetupLoginView:onToggleNightMode()
+    return self:_onNightModeEvent()
+end
+
+function SetupLoginView:onSetNightMode()
+    return self:_onNightModeEvent()
+end
+
+function SetupLoginView:getProxyButtonText()
+    return _("网络代理：") .. H.formatProxyModeShort(self.proxy_mode)
+end
+
+function SetupLoginView:_runWhenConnected(fn)
+    -- Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
+    if self._http_worker and type(self._http_worker.runWhenConnected) == "function" then
+        self._http_worker.runWhenConnected(fn, { _network_mgr = self.network_mgr })
+        return
+    end
+    local net_mgr = self.network_mgr or H.safeRequire("ui/network/manager")
+    if net_mgr and type(net_mgr.runWhenConnected) == "function" then
+        net_mgr:runWhenConnected(fn)
+    else
+        fn()
+    end
+end
+
 function SetupLoginView:_setStatus(msg)
     self.status_message = tostring(msg or "")
     self:_rebuildUI()
@@ -655,7 +772,8 @@ function SetupLoginView:_setAuthMode(mode)
     end
 end
 
-function SetupLoginView:_openFieldEditor(title, initial_val, hint, is_password, on_save)
+function SetupLoginView:_openFieldEditor(title, initial_val, hint, is_password, on_save, opts)
+    local raw_opts = type(opts) == "table" and opts or {}
     self._modal.showTextInputDialog({
         title = title,
         input = initial_val or "",
@@ -665,23 +783,274 @@ function SetupLoginView:_openFieldEditor(title, initial_val, hint, is_password, 
         hint = hint or "",
         text_type = is_password and "password" or nil,
         is_password = is_password == true,
+        screen = self:_getScreen(),
+        ui_manager = self.ui_manager,
         on_confirm = function(val)
-            if self._closed then
-                return
-            end
-            on_save(H.trim(val))
-            self:_rebuildUI()
-            local ui_mgr = self:_getUIManager()
-            if ui_mgr and type(ui_mgr.setDirty) == "function" then
-                ui_mgr:setDirty(self, "ui")
+            if self._closed then return end
+            on_save(raw_opts.raw == true and tostring(val or "") or H.trim(val))
+            if raw_opts.skip_rebuild ~= true then
+                self:_rebuildUI()
+                local ui_mgr = self:_getUIManager()
+                if ui_mgr and type(ui_mgr.setDirty) == "function" then
+                    ui_mgr:setDirty(self, "ui")
+                end
             end
         end,
     })
 end
 
+function SetupLoginView:_validateProxyUrl(raw_url)
+    local clean = H.trim(raw_url or "")
+    if clean == "" then
+        return "", nil
+    end
+    local pt = self._proxy_tunnel
+    if type(pt) == "table" and type(pt.parseConfig) == "function" then
+        local parsed, err = pt.parseConfig(clean)
+        if not parsed then
+            return nil, err or "invalid_proxy_url"
+        end
+        return clean, nil
+    end
+    if not clean:match("^https?://[^/%s]+") and not clean:match("^socks5h?://[^/%s]+") then
+        return nil, "invalid_proxy_url"
+    end
+    return clean, nil
+end
+
+function SetupLoginView:_redactProxyMessage(msg)
+    local pt = self._proxy_tunnel
+    if type(pt) == "table" and type(pt.redactProxyText) == "function" then
+        return pt.redactProxyText(msg, self:_buildProxyConfigTable())
+    end
+    return tostring(msg or "")
+end
+
+function SetupLoginView:updateProxyConfig(fields)
+    if type(fields) ~= "table" then
+        return false, "invalid_proxy_fields"
+    end
+    local next_mode = fields.proxy_mode ~= nil and H.normalizeProxyMode(fields.proxy_mode) or self.proxy_mode
+    local next_url = self.proxy_url
+    if fields.proxy_url ~= nil then
+        local valid_url, url_err = self:_validateProxyUrl(fields.proxy_url)
+        if not valid_url then
+            local msg = _("代理地址格式无效，请使用 http://host:port、socks5://host:port 或 socks5h://host:port。")
+            self:_logSafe("WARN", "rejected invalid network proxy url")
+            self:_setStatus(msg)
+            return false, url_err or "invalid_proxy_url"
+        end
+        next_url = valid_url
+    end
+    local next_user = fields.proxy_username ~= nil and H.trim(fields.proxy_username) or self.proxy_username
+    local next_pass = fields.proxy_password ~= nil and tostring(fields.proxy_password) or self.proxy_password
+
+    local auth_patch = {
+        proxy_mode = next_mode,
+        proxy_url = next_url,
+        proxy_username = next_user,
+        proxy_password = next_pass,
+    }
+    if self._storage and type(self._storage.saveAuth) == "function" then
+        local saved, save_err = self._storage.saveAuth(auth_patch, self.storage_opts)
+        if not saved then
+            local msg = _("保存网络代理配置失败：") .. tostring(save_err or "save_auth_failed")
+            self:_logSafe("WARN", "saveAuth failed for network proxy config")
+            self:_setStatus(msg)
+            return false, save_err or "save_auth_failed"
+        end
+    end
+
+    self.proxy_mode = next_mode
+    self.proxy_url = next_url
+    self.proxy_username = next_user
+    self.proxy_password = next_pass
+    self:_invalidateDiagSecretsCache()
+    self:_syncProxyToClient()
+    self:_logSafe("INFO", "updated network proxy config mode=" .. next_mode)
+    self:_setStatus(_("已保存网络代理配置（模式：") .. H.formatProxyModeLabel(next_mode) .. "）。")
+    return true, nil
+end
+
+function SetupLoginView:setProxyMode(mode)
+    return self:updateProxyConfig({ proxy_mode = mode })
+end
+
+function SetupLoginView:setProxyUrl(url)
+    return self:updateProxyConfig({ proxy_url = url })
+end
+
+function SetupLoginView:setProxyUsername(username)
+    return self:updateProxyConfig({ proxy_username = username })
+end
+
+function SetupLoginView:setProxyPassword(password)
+    return self:updateProxyConfig({ proxy_password = password })
+end
+
+function SetupLoginView:openProxyModeDialog()
+    local choices = {
+        { label = _("关（直连）"), text = _("关（直连）"), value = "off", selected = self.proxy_mode == "off" },
+        { label = _("自动回退（直连失败后走代理）"), text = _("自动回退（直连失败后走代理）"), value = "auto", selected = self.proxy_mode == "auto" },
+        { label = _("始终（强制通过代理）"), text = _("始终（强制通过代理）"), value = "always", selected = self.proxy_mode == "always" },
+    }
+    return self._modal.showChoiceDialog({
+        title = _("选择网络代理模式"),
+        choices = choices,
+        items = choices,
+        selected = self.proxy_mode,
+        selected_value = self.proxy_mode,
+        text_scale = self.text_scale,
+        screen = self:_getScreen(),
+        ui_manager = self.ui_manager,
+        on_select = function(choice)
+            local val = type(choice) == "table" and (choice.value or choice.key) or choice
+            if val ~= nil then
+                self:setProxyMode(val)
+            end
+        end,
+    })
+end
+
+function SetupLoginView:openProxyConfigDialog()
+    local mode_label = H.formatProxyModeLabel(self.proxy_mode)
+    local url_display = H.maskProxyUrlForDisplay(self.proxy_url)
+    local user_display = self.proxy_username ~= "" and self.proxy_username or _("未填写")
+    local pass_display = H.maskSecret(self.proxy_password)
+    local choices = {
+        { label = _("代理模式：") .. mode_label, value = "mode" },
+        { label = _("代理地址：") .. url_display, value = "url" },
+        { label = _("代理用户名（可选）：") .. user_display, value = "username" },
+        { label = _("代理密码（可选）：") .. pass_display, value = "password" },
+        { label = _("测试代理连通性"), value = "test" },
+    }
+    return self._modal.showChoiceDialog({
+        title = _("网络代理配置"),
+        choices = choices,
+        items = choices,
+        text_scale = self.text_scale,
+        screen = self:_getScreen(),
+        ui_manager = self.ui_manager,
+        on_select = function(choice)
+            local action = type(choice) == "table" and (choice.value or choice.key) or choice
+            if action == "mode" then
+                self:openProxyModeDialog()
+            elseif action == "url" then
+                self:_openFieldEditor(
+                    _("输入代理地址"), self.proxy_url, "http://host:port 或 socks5://host:port",
+                    false, function(val) self:setProxyUrl(val) end, { skip_rebuild = true }
+                )
+            elseif action == "username" then
+                self:_openFieldEditor(
+                    _("输入代理用户名（可选）"), self.proxy_username, _("留空表示无需认证"),
+                    false, function(val) self:setProxyUsername(val) end, { skip_rebuild = true }
+                )
+            elseif action == "password" then
+                self:_openFieldEditor(
+                    _("输入代理密码（可选）"), "", _("留空可清除已保存代理密码"),
+                    true, function(val) self:setProxyPassword(val) end, { skip_rebuild = true, raw = true }
+                )
+            elseif action == "test" then
+                self:testProxyConnection()
+            end
+        end,
+    })
+end
+
+function SetupLoginView:testProxyConnection(cb)
+    local norm_url, url_err = H.normalizeServerUrl(self.server_url)
+    if not norm_url then
+        local msg = _("请先填写有效的服务器地址后再测试代理连通性。")
+        self:_setStatus(msg)
+        if type(cb) == "function" then
+            cb(false, { ok = false, error = url_err or "invalid_server_url" })
+        end
+        return false, url_err or "invalid_server_url"
+    end
+    local clean_proxy, proxy_err = self:_validateProxyUrl(self.proxy_url)
+    if not clean_proxy or clean_proxy == "" then
+        local msg = proxy_err
+            and _("代理地址格式无效，请检查后重试。")
+            or _("请先填写代理地址后再测试代理连通性。")
+        self:_setStatus(msg)
+        if type(cb) == "function" then
+            cb(false, { ok = false, error = proxy_err or "missing_proxy_url" })
+        end
+        return false, proxy_err or "missing_proxy_url"
+    end
+    local client = self:_getApiClient()
+    if not client or type(client.testProxyConnection) ~= "function" then
+        local msg = _("网络代理测试不可用。")
+        self:_setStatus(msg)
+        if type(cb) == "function" then
+            cb(false, { ok = false, error = "proxy_test_unavailable" })
+        end
+        return false, "proxy_test_unavailable"
+    end
+
+    self._busy = true
+    self:_setStatus(_("正在测试网络代理连通性…"))
+
+    local function runTest()
+        if self._closed then
+            return
+        end
+        self:_syncProxyToClient(client)
+        local test_opts = {
+            proxy_url = clean_proxy,
+            proxy_username = self.proxy_username ~= "" and self.proxy_username or nil,
+            proxy_password = self.proxy_password ~= "" and self.proxy_password or nil,
+            insecure_tls = self.insecure_tls == true,
+        }
+        client:testProxyConnection(norm_url, test_opts, function(a, b)
+            self._busy = false
+            if self._closed then
+                return
+            end
+            local res
+            if type(a) == "table" then
+                res = a
+            elseif type(b) == "table" then
+                res = b
+                if res.ok == nil and type(a) == "boolean" then
+                    res.ok = a
+                end
+            else
+                res = { ok = (a == true), error = (a ~= true and b ~= nil) and tostring(b) or nil }
+            end
+            local via_proxy = (res.via_proxy == true) or (res.route == "proxy")
+            local route_label = via_proxy and _("代理路由") or _("直连")
+            local elapsed_ms = math.max(0, math.floor(tonumber(res.elapsed_ms) or 0))
+            local service = type(res.service) == "string" and res.service or nil
+            local msg
+            if res.ok == true then
+                local fp = (service == "mangaalpha")
+                    and _("服务指纹正常 (mangaalpha)")
+                    or (service and (_("服务指纹：") .. service) or _("服务指纹已校验"))
+                msg = string.format(_("连通测试成功（%s · %s · 耗时 %d ms）"), route_label, fp, elapsed_ms)
+                self:_logSafe("INFO", "network proxy connectivity test succeeded")
+            else
+                local raw_err = res.error or res.reason or "proxy_test_failed"
+                local safe_err = self:_redactProxyMessage(raw_err)
+                msg = string.format(_("连通测试失败（%s · 耗时 %d ms）：%s"), route_label, elapsed_ms, safe_err)
+                self:_logSafe("WARN", "network proxy connectivity test failed")
+            end
+            self:_setStatus(msg)
+            if type(cb) == "function" then
+                cb(res.ok == true, res, msg)
+            end
+        end)
+    end
+
+    self:_runWhenConnected(runTest)
+    return true, nil
+end
+
 function SetupLoginView:_rebuildUI()
     self:_freeTransientWidgets()
-    local metrics = self._theme.getScreenMetrics(self:_getScreen())
+    local scr = self:_getScreen()
+    local surface, ink = UIUtil.resolvePalette(self._theme, scr)
+    local metrics = self._theme.getScreenMetrics(scr)
     local screen_w = metrics.width or metrics.w or 1072
     local screen_h = metrics.height or metrics.h or 1448
     local content_w = math.max(240, screen_w - 24)
@@ -699,7 +1068,7 @@ function SetupLoginView:_rebuildUI()
     -- 1. Header bar with Exit (+ optional Switch to KOReader under direct-launch).
     local exit_btn = self._theme.MonoButton:new{
         text = _("退出"),
-        text_scale = ts,
+        text_scale = ts, screen = scr,
         callback = function()
             self:exitView()
         end,
@@ -709,7 +1078,7 @@ function SetupLoginView:_rebuildUI()
     if self:_isDirectLaunch() then
         local switch_btn = self._theme.MonoButton:new{
             text = _("切换到 KOReader"),
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:exitView({ switch_to_koreader = true })
             end,
@@ -723,7 +1092,7 @@ function SetupLoginView:_rebuildUI()
         right_buttons = header_right,
         right = header_right,
         width = content_w,
-        text_scale = ts,
+        text_scale = ts, screen = scr,
     }
     H.appendRow(focus_rows, header_focus_row)
 
@@ -732,7 +1101,7 @@ function SetupLoginView:_rebuildUI()
         text = _("一键扫描 mangaalpha.txt（推荐免打字）"),
         width = content_w,
         border = self._theme.BORDER_THICK,
-        text_scale = ts,
+        text_scale = ts, screen = scr,
         callback = function()
             self:scanUsbAuth()
         end,
@@ -744,7 +1113,7 @@ function SetupLoginView:_rebuildUI()
         text = _("账号密码换签密钥"),
         selected = self.auth_mode == "password",
         active = self.auth_mode == "password",
-        text_scale = ts,
+        text_scale = ts, screen = scr,
         callback = function()
             self:_setAuthMode("password")
         end,
@@ -753,7 +1122,7 @@ function SetupLoginView:_rebuildUI()
         text = _("手动输入 API Key"),
         selected = self.auth_mode == "apikey",
         active = self.auth_mode == "apikey",
-        text_scale = ts,
+        text_scale = ts, screen = scr,
         callback = function()
             self:_setAuthMode("apikey")
         end,
@@ -764,7 +1133,7 @@ function SetupLoginView:_rebuildUI()
     local server_btn = self._theme.MonoButton:new{
         text = _("服务器地址：") .. (self.server_url ~= "" and self.server_url or _("点此输入 https://...")),
         width = content_w,
-        text_scale = ts,
+        text_scale = ts, screen = scr,
         callback = function()
             self:_openFieldEditor(
                 _("输入服务器地址"),
@@ -798,7 +1167,7 @@ function SetupLoginView:_rebuildUI()
         checked = self.insecure_tls == true,
         value = self.insecure_tls == true,
         width = content_w,
-        text_scale = ts,
+        text_scale = ts, screen = scr,
         callback = handleTlsToggle,
         on_toggle = handleTlsToggle,
     }
@@ -811,7 +1180,9 @@ function SetupLoginView:_rebuildUI()
         self:_trackTransientWidget(H.buildTextLine(
             _("提示：可将含服务器地址与 fk115_ 密钥的 mangaalpha.txt 放入根目录，导入即焚。"),
             self._theme.scaleFont(14, ts),
-            content_w
+            content_w,
+            surface,
+            ink
         )),
         H.buildHorizontalGroup({ pwd_chip, key_chip }),
         server_btn,
@@ -822,7 +1193,7 @@ function SetupLoginView:_rebuildUI()
         local user_btn = self._theme.MonoButton:new{
             text = _("用户名：") .. (self.username ~= "" and self.username or _("点此输入")),
             width = content_w,
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:_openFieldEditor(_("输入用户名"), self.username, "admin", false, function(val)
                     self.username = val
@@ -832,7 +1203,7 @@ function SetupLoginView:_rebuildUI()
         local pwd_btn = self._theme.MonoButton:new{
             text = _("密码：") .. (self.password ~= "" and H.maskSecret(self.password) or _("点此输入")),
             width = content_w,
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:_openFieldEditor(_("输入密码"), "", "", true, function(val)
                     self.password = val
@@ -844,7 +1215,7 @@ function SetupLoginView:_rebuildUI()
             width = content_w,
             border = self._theme.BORDER_THICK,
             enabled = not self._busy,
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:submitPasswordLogin()
             end,
@@ -859,7 +1230,7 @@ function SetupLoginView:_rebuildUI()
         local key_btn = self._theme.MonoButton:new{
             text = _("API Key：") .. H.maskSecret(self.api_key),
             width = content_w,
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:_openFieldEditor(_("输入 API Key"), self.api_key, "fk115_...", false, function(val)
                     self.api_key = val
@@ -871,7 +1242,7 @@ function SetupLoginView:_rebuildUI()
             width = content_w,
             border = self._theme.BORDER_THICK,
             enabled = not self._busy,
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:submitApiKeyLogin()
             end,
@@ -882,17 +1253,76 @@ function SetupLoginView:_rebuildUI()
         body_widgets[#body_widgets + 1] = verify_btn
     end
 
-    -- 6. Status message footer.
+    -- 6. Compact bottom network proxy entry button.
+    local proxy_btn = self._theme.MonoButton:new{
+        text = self:getProxyButtonText(),
+        width = content_w,
+        border = self._theme.BORDER_THIN,
+        text_scale = ts, screen = scr,
+        callback = function()
+            self:openProxyConfigDialog()
+        end,
+    }
+    self._proxy_button = proxy_btn
+    H.appendRow(focus_rows, { proxy_btn })
+    body_widgets[#body_widgets + 1] = proxy_btn
+
+    -- 7. Status message footer.
     body_widgets[#body_widgets + 1] = self:_trackTransientWidget(H.buildTextLine(
         self.status_message,
         self._theme.scaleFont(15, ts),
-        content_w
+        content_w,
+        surface,
+        ink
     ))
 
+    self._body_widgets = body_widgets
     self._focus_layout = focus_rows
     self.layout = focus_rows
     self:_clampFocusSelection()
-    self[1] = H.wrapFullScreen(H.buildVerticalGroup(body_widgets), screen_w, screen_h)
+    self[1] = H.wrapFullScreen(H.buildVerticalGroup(body_widgets), screen_w, screen_h, surface)
+end
+
+function SetupLoginView:paintTo(bb, x, y)
+    local rx = math.floor(tonumber(x) or 0)
+    local ry = math.floor(tonumber(y) or 0)
+    if type(self[1]) == "table" and type(self[1].paintTo) == "function" then
+        self[1]:paintTo(bb, rx, ry)
+        return
+    end
+    if type(bb) == "nil" or bb == false then
+        return
+    end
+    local scr = self:_getScreen()
+    local surface, ink = UIUtil.resolvePalette(self._theme, scr)
+    local metrics = self._theme.getScreenMetrics(scr)
+    local screen_w = metrics.width or metrics.w or 1072
+    local screen_h = metrics.height or metrics.h or 1448
+    if type(self._theme.paintRect) == "function" then
+        self._theme.paintRect(bb, rx, ry, screen_w, screen_h, surface)
+    end
+    local widgets = self._body_widgets
+    if type(widgets) ~= "table" then
+        return
+    end
+    local cur_y = ry + 12
+    for i = 1, #widgets do
+        local w = widgets[i]
+        if type(w) == "table" then
+            if type(w.paintTo) == "function" then
+                w:paintTo(bb, rx + 12, cur_y)
+                local sz = type(w.getSize) == "function" and w:getSize() or { h = 44 }
+                cur_y = cur_y + (sz.h or 44) + 6
+            elseif w._widget_kind == "TextLine" and type(self._theme.paintText) == "function" then
+                local pt = self._theme.scaleFont(15, self.text_scale)
+                local lh = math.max(24, math.ceil(pt * 1.5))
+                self._theme.paintText(bb, rx + 12, cur_y, math.max(1, screen_w - 24), lh, w.text or "", pt, {
+                    fg = ink, bg = surface, align = "left",
+                })
+                cur_y = cur_y + lh + 6
+            end
+        end
+    end
 end
 
 function SetupLoginView:getFocusLayout()
@@ -1040,6 +1470,7 @@ function SetupLoginView:submitPasswordLogin(server_url, username, password, inse
         if type(client.setInsecureTls) == "function" then
             client:setInsecureTls(use_insecure)
         end
+        self:_syncProxyToClient(client)
 
         local pwd_to_send = transient_pwd
         transient_pwd = nil
@@ -1063,6 +1494,10 @@ function SetupLoginView:submitPasswordLogin(server_url, username, password, inse
                 server_url = norm_url,
                 api_key = data.api_key,
                 insecure_tls = use_insecure,
+                proxy_mode = self.proxy_mode,
+                proxy_url = self.proxy_url,
+                proxy_username = self.proxy_username,
+                proxy_password = self.proxy_password,
             }
             -- Persist minted API key atomically via Storage.saveAuth.
             if self._storage and type(self._storage.saveAuth) == "function" then
@@ -1093,17 +1528,7 @@ function SetupLoginView:submitPasswordLogin(server_url, username, password, inse
         end)
     end
 
-    -- Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
-    if self._http_worker and type(self._http_worker.runWhenConnected) == "function" then
-        self._http_worker.runWhenConnected(runLogin, { _network_mgr = self.network_mgr })
-    else
-        local net_mgr = self.network_mgr or H.safeRequire("ui/network/manager")
-        if net_mgr and type(net_mgr.runWhenConnected) == "function" then
-            net_mgr:runWhenConnected(runLogin)
-        else
-            runLogin()
-        end
-    end
+    self:_runWhenConnected(runLogin)
     return true, nil
 end
 
@@ -1167,6 +1592,7 @@ function SetupLoginView:submitApiKeyLogin(server_url, api_key, insecure_tls, cb)
         if type(client.setInsecureTls) == "function" then
             client:setInsecureTls(use_insecure)
         end
+        self:_syncProxyToClient(client)
 
         client:checkAuthStatus(function(ok, status_data, meta)
             self._busy = false
@@ -1195,6 +1621,10 @@ function SetupLoginView:submitApiKeyLogin(server_url, api_key, insecure_tls, cb)
                 server_url = norm_url,
                 api_key = clean_key,
                 insecure_tls = use_insecure,
+                proxy_mode = self.proxy_mode,
+                proxy_url = self.proxy_url,
+                proxy_username = self.proxy_username,
+                proxy_password = self.proxy_password,
             }
             -- Persist verified API key atomically via Storage.saveAuth.
             if self._storage and type(self._storage.saveAuth) == "function" then
@@ -1226,23 +1656,14 @@ function SetupLoginView:submitApiKeyLogin(server_url, api_key, insecure_tls, cb)
         end)
     end
 
-    -- Strictly wake network via HttpWorker.runWhenConnected (never runWhenOnline).
-    if self._http_worker and type(self._http_worker.runWhenConnected) == "function" then
-        self._http_worker.runWhenConnected(runCheck, { _network_mgr = self.network_mgr })
-    else
-        local net_mgr = self.network_mgr or H.safeRequire("ui/network/manager")
-        if net_mgr and type(net_mgr.runWhenConnected) == "function" then
-            net_mgr:runWhenConnected(runCheck)
-        else
-            runCheck()
-        end
-    end
+    self:_runWhenConnected(runCheck)
     return true, nil
 end
 
 function SetupLoginView:exitView(exit_opts)
     self.password = ""
     self.api_key = ""
+    self.proxy_password = ""
     local resolved_opts = {}
     if type(exit_opts) == "table" then
         for k, v in pairs(exit_opts) do
@@ -1275,6 +1696,7 @@ function SetupLoginView:onCloseWidget()
     self._closed = true
     self.password = ""
     self.api_key = ""
+    self.proxy_password = ""
     self:_freeTransientWidgets()
 end
 

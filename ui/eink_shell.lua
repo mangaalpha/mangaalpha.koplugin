@@ -24,8 +24,12 @@ the Free Software Foundation, either version 3 of the License, or
 
 local ShellFallbacks = require("ui/shell_fallbacks")
 local ShellCatalogIO = require("ui/shell_catalog_io")
+local DetailHelpers = require("ui/detail_helpers")
+local RemoteControl = require("remote_control")
 
 local H = ShellFallbacks.H
+local UIUtil = DetailHelpers.Util
+local StatusBarWidget = DetailHelpers.StatusBarWidget
 local _ = H.resolveGettext()
 local BaseWidget = ShellFallbacks.resolveBaseClass()
 local FallbackTheme = ShellFallbacks.FallbackTheme
@@ -72,92 +76,6 @@ local function isValidSortKey(key)
         end
     end
     return false
-end
-
-local StatusBarWidget = BaseWidget:extend{
-    width = 1072,
-    height = 42,
-    text_scale = 1.0,
-    left_text = "",
-    right_text = "",
-    get_texts = nil,
-    theme = nil,
-    is_focusable = false,
-    focusable = false,
-}
-
-function StatusBarWidget:init()
-    self.width = math.max(120, math.floor(tonumber(self.width) or 1072))
-    self.height = math.max(36, math.floor(tonumber(self.height) or 42))
-    local theme = self.theme
-    if theme and type(theme.newGeom) == "function" then
-        self._size = theme.newGeom(0, 0, self.width, self.height)
-    else
-        self._size = { x = 0, y = 0, w = self.width, h = self.height }
-    end
-    self.dimen = { x = 0, y = 0, w = self.width, h = self.height }
-    if theme and type(theme.newGeom) == "function" then
-        self.dimen = theme.newGeom(0, 0, self.width, self.height)
-    end
-    self:refreshTexts()
-end
-
-function StatusBarWidget:refreshTexts()
-    if type(self.get_texts) == "function" then
-        local left_s, right_s = self.get_texts()
-        self.left_text = tostring(left_s or "")
-        self.right_text = tostring(right_s or "")
-    end
-end
-
-function StatusBarWidget:getSize()
-    if self._size and type(self._size.copy) == "function" then
-        return self._size:copy()
-    end
-    return { x = 0, y = 0, w = self.width, h = self.height }
-end
-
-function StatusBarWidget:paintTo(bb, x, y)
-    self:refreshTexts()
-    local rx = math.floor(x or 0)
-    local ry = math.floor(y or 0)
-    local w = self.width
-    local h = self.height
-    local theme = self.theme
-    if theme and type(theme.newGeom) == "function" then
-        self.dimen = theme.newGeom(rx, ry, w, h)
-    else
-        self.dimen = { x = rx, y = ry, w = w, h = h }
-    end
-    if not bb or not theme then
-        return
-    end
-    local white = theme.WHITE or "#FFFFFF"
-    local black = theme.BLACK or "#000000"
-    local border_thin = theme.BORDER_THIN or 1
-    if type(theme.paintRect) == "function" then
-        theme.paintRect(bb, rx, ry, w, h, white)
-        theme.paintRect(bb, rx, ry + h - border_thin, w, border_thin, black)
-    end
-    if type(theme.paintText) == "function" then
-        local pad_x = math.floor(14 * (self.text_scale or 1.0) + 0.5)
-        local inner_w = math.max(20, w - 2 * pad_x)
-        local pt = type(theme.scaleFont) == "function" and theme.scaleFont(14, self.text_scale) or 14
-        local left_w = math.floor(inner_w * 0.45)
-        local right_w = inner_w - left_w
-        theme.paintText(bb, rx + pad_x, ry, left_w, h - border_thin, self.left_text, pt, {
-            fg = black,
-            bg = white,
-            bold = true,
-            align = "left",
-        })
-        theme.paintText(bb, rx + pad_x + left_w, ry, right_w, h - border_thin, self.right_text, pt, {
-            fg = black,
-            bg = white,
-            bold = false,
-            align = "right",
-        })
-    end
 end
 
 -- Custom :new MUST invoke InputContainer/FocusManager:_init()
@@ -207,11 +125,11 @@ function EinkShell:_getDevice()
 end
 
 function EinkShell:_getScreen()
-    if self.screen ~= nil then
+    if type(self.screen) ~= "nil" then
         return self.screen or nil
     end
     local dev = self:_getDevice()
-    if type(dev) == "table" and type(dev.screen) == "table" then
+    if type(dev) == "table" and type(dev.screen) ~= "nil" and dev.screen ~= false then
         return dev.screen
     end
     return nil
@@ -297,6 +215,10 @@ function EinkShell:_loadConfigAndPrefs(restore_shelf_state)
         server_url = type(auth.server_url) == "string" and auth.server_url or "",
         api_key = type(auth.api_key) == "string" and auth.api_key or "",
         insecure_tls = auth.insecure_tls == true,
+        proxy_mode = type(auth.proxy_mode) == "string" and auth.proxy_mode or nil,
+        proxy_url = type(auth.proxy_url) == "string" and auth.proxy_url or nil,
+        proxy_username = type(auth.proxy_username) == "string" and auth.proxy_username or nil,
+        proxy_password = type(auth.proxy_password) == "string" and auth.proxy_password or nil,
     }
 
     local dev_node = type(cfg.devices) == "table" and cfg.devices[self.device_id] or nil
@@ -304,6 +226,16 @@ function EinkShell:_loadConfigAndPrefs(restore_shelf_state)
 
     self.grid_density = (type(prefs.grid_density) == "string" and prefs.grid_density ~= "") and prefs.grid_density or "standard"
     self.text_scale = self._theme.clampTextScale(prefs.text_scale ~= nil and prefs.text_scale or 1.0)
+    self.theme_mode = UIUtil.resolveConfigThemeMode(cfg, self.device_id, self._theme)
+    if self._theme and type(self._theme.setThemeMode) == "function" then
+        self._theme.setThemeMode(self.theme_mode, self:_getScreen())
+    end
+    if self._explicit_remote_control ~= nil then
+        self.remote_control_enabled = (self._explicit_remote_control == true)
+    else
+        local plugin_cfg = type(cfg.plugin) == "table" and cfg.plugin or nil
+        self.remote_control_enabled = (plugin_cfg ~= nil and plugin_cfg.remote_control_enabled == true)
+    end
     local raw_refresh = prefs.shelf_full_refresh_every
     if raw_refresh == nil then
         raw_refresh = prefs.auto_full_refresh_pages
@@ -390,6 +322,8 @@ function EinkShell:init()
         self.storage_opts = self.plugin.storage_opts
     end
     self._explicit_auth = self.auth
+    self._explicit_remote_control = (type(self.remote_control_enabled) == "boolean")
+        and self.remote_control_enabled or nil
 
     self.device_id = self:_resolveDeviceId()
     self._closed = false
@@ -430,6 +364,7 @@ function EinkShell:init()
     self.total_pages = 1
     self.total_elements = 0
     self.page_turn_count = 0
+    self._page_turns_since_full = 0
     self.last_refresh_mode = nil
     self.is_offline = false
     self.offline_banner = nil
@@ -443,6 +378,17 @@ function EinkShell:init()
         pcall(BaseWidget.init, self)
     end
     self:_bindKeyEvents()
+    if type(RemoteControl) == "table" and type(RemoteControl.bindView) == "function" then
+        RemoteControl.bindView(self, {
+            is_enabled = function(s) return s:_isRemoteControlEnabled() end,
+            on_next = function(s) s:onNextPage() end,
+            on_prev = function(s) s:onPrevPage() end,
+            on_goto_page = function(p, s) if s.mode == "shelf" and s.active_tab ~= "settings" then s:jumpToPage(p) end end,
+            on_goto_view = function(p, s) if s.mode == "shelf" and s.active_tab ~= "settings" then s:jumpToPage(p) end end,
+            on_full_refresh = function(s) s._page_turns_since_full = 0; s.page_turn_count = 0 end,
+            on_set_rotation = function(_r, s) s:rebuild(); s:_markDirty("full") end,
+        })
+    end
 
     -- 0ms offline-first opening: NEVER block on NetworkMgr:runWhenConnected / runWhenOnline.
     if not self:_hasValidAuth() then
@@ -517,6 +463,63 @@ function EinkShell:onBack()
     end
     self:exitBookshelf()
     return true
+end
+
+function EinkShell:_isRemoteControlEnabled()
+    return UIUtil.isRemoteControlEnabled(self, self._storage, self.storage_opts)
+end
+
+function EinkShell:setRemoteControlEnabled(enabled)
+    self._explicit_remote_control = nil
+    self.remote_control_enabled = (enabled == true)
+    return self.remote_control_enabled
+end
+
+function EinkShell:applyThemeMode(mode)
+    local norm = (self._theme and type(self._theme.normalizeThemeMode) == "function")
+        and self._theme.normalizeThemeMode(mode)
+        or ((mode == "light" or mode == "dark" or mode == "follow_host") and mode or "follow_host")
+    self.theme_mode = norm
+    if self._theme and type(self._theme.setThemeMode) == "function" then
+        self._theme.setThemeMode(norm, self:_getScreen())
+    end
+    if not self._closed then
+        self:rebuild()
+        self:_markDirty("full")
+    end
+    return norm
+end
+
+function EinkShell:rebuild()
+    if self.mode == "shelf" then
+        self:_computeGridLayout()
+        self:_rebuildShelfUI()
+    elseif self.setup_view and type(self.setup_view._rebuildUI) == "function" then
+        self.setup_view:_rebuildUI()
+    end
+end
+
+function EinkShell:_onNightModeEvent()
+    return UIUtil.dispatchNightModeRefresh(self:_getUIManager(), function()
+        if self._closed then return end
+        if self._theme and type(self._theme.getPolarity) == "function" then
+            self._theme.getPolarity(self:_getScreen())
+        end
+        if self.mode == "shelf" then
+            self:_rebuildShelfUI()
+        elseif self.setup_view and type(self.setup_view._rebuildUI) == "function" then
+            self.setup_view:_rebuildUI()
+        end
+        self:_markDirty("full")
+    end)
+end
+
+function EinkShell:onToggleNightMode()
+    return self:_onNightModeEvent()
+end
+
+function EinkShell:onSetNightMode()
+    return self:_onNightModeEvent()
 end
 
 -- ============================================================================
@@ -877,7 +880,8 @@ function EinkShell:_enterSetupMode(extra_opts)
         self.layout = self.setup_view:getFocusLayout()
     else
         self.setup_view = nil
-        self[1] = self:_trackTransientWidget(H.buildTextLine(_("登录视图不可用"), 18, 600))
+        local surface, ink = UIUtil.resolvePalette(self._theme, self:_getScreen())
+        self[1] = self:_trackTransientWidget(UIUtil.buildTextLineThemed(_("登录视图不可用"), 18, 600, surface, ink))
         self.layout = {}
     end
     self:_clampFocusSelection()
@@ -897,6 +901,10 @@ function EinkShell:_onAuthenticated(new_auth)
             server_url = new_auth.server_url or "",
             api_key = new_auth.api_key or "",
             insecure_tls = new_auth.insecure_tls == true,
+            proxy_mode = new_auth.proxy_mode,
+            proxy_url = new_auth.proxy_url,
+            proxy_username = new_auth.proxy_username,
+            proxy_password = new_auth.proxy_password,
         }
         self._explicit_auth = nil
     else
@@ -971,12 +979,18 @@ function EinkShell:_setDirty(mode, region)
     end
 end
 
+function EinkShell:_markDirty(mode, region)
+    return self:_setDirty(mode, region)
+end
+
 function EinkShell:_recordPageTurn()
     self.page_turn_count = self.page_turn_count + 1
+    self._page_turns_since_full = (self._page_turns_since_full or 0) + 1
     if self.shelf_full_refresh_every > 0
         and (self.page_turn_count % self.shelf_full_refresh_every) == 0
     then
         self._pending_refresh_mode = "full"
+        self._page_turns_since_full = 0
     else
         self._pending_refresh_mode = "ui"
     end
@@ -1057,6 +1071,8 @@ function EinkShell:_buildStatusBar(screen_w)
         height = h,
         text_scale = ts,
         theme = self._theme,
+        screen = self:_getScreen(),
+        get_screen = function() return self:_getScreen() end,
         get_texts = function()
             return self:_formatStatusTime(), self:_formatStatusRight()
         end,
@@ -1067,6 +1083,7 @@ end
 
 function EinkShell:_buildSubFilterBar(screen_w)
     local ts = self.text_scale
+    local scr = self:_getScreen()
     local left_widgets = {}
     local right_widgets = {}
     local title_text = ""
@@ -1076,7 +1093,7 @@ function EinkShell:_buildSubFilterBar(screen_w)
             text = _("最近添加"),
             selected = self.home_mode == "recent",
             active = self.home_mode == "recent",
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:setHomeMode("recent")
             end,
@@ -1085,7 +1102,7 @@ function EinkShell:_buildSubFilterBar(screen_w)
             text = _("继续阅读"),
             selected = self.home_mode == "continue",
             active = self.home_mode == "continue",
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:setHomeMode("continue")
             end,
@@ -1093,14 +1110,14 @@ function EinkShell:_buildSubFilterBar(screen_w)
     elseif self.active_tab == "library" then
         left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
             text = self:_getSelectedLibraryLabel() .. " ▾",
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:openLibraryPicker()
             end,
         }
         left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
             text = self:_getSelectedSortLabel() .. " ▾",
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:openSortPicker()
             end,
@@ -1109,7 +1126,7 @@ function EinkShell:_buildSubFilterBar(screen_w)
             text = _("合并同名"),
             selected = self.merge_bangumi == true,
             active = self.merge_bangumi == true,
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:toggleMergeBangumi()
             end,
@@ -1119,7 +1136,7 @@ function EinkShell:_buildSubFilterBar(screen_w)
                 text = _("清除搜索:") .. " " .. self.search_query .. " ×",
                 selected = true,
                 active = true,
-                text_scale = ts,
+                text_scale = ts, screen = scr,
                 callback = function()
                     self:clearSearch()
                 end,
@@ -1131,7 +1148,7 @@ function EinkShell:_buildSubFilterBar(screen_w)
         end
         left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
             text = _("← 返回收藏"),
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:leaveCollection()
             end,
@@ -1143,7 +1160,7 @@ function EinkShell:_buildSubFilterBar(screen_w)
         end
         left_widgets[#left_widgets + 1] = self._theme.MonoButton:new{
             text = _("← 返回列表"),
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:leaveReadList()
             end,
@@ -1162,7 +1179,7 @@ function EinkShell:_buildSubFilterBar(screen_w)
         right_buttons = right_widgets,
         right = right_widgets,
         width = screen_w,
-        text_scale = ts,
+        text_scale = ts, screen = scr,
     }
 
     local focus_row = {}
@@ -1184,7 +1201,7 @@ function EinkShell:_buildOfflineBanner(screen_w)
         text = _("当前未连接网络 · 点此连接 Wi-Fi 刷新在线书库"),
         width = screen_w,
         border = self._theme.BORDER_THIN,
-        text_scale = self.text_scale,
+        text_scale = self.text_scale, screen = self:_getScreen(),
         callback = function()
             self:reconnectAndRefresh()
         end,
@@ -1194,11 +1211,12 @@ function EinkShell:_buildOfflineBanner(screen_w)
 end
 
 function EinkShell:_ensureGrid()
+    local scr = self:_getScreen()
     if not self.grid then
         self.grid = self._widgets.StaticGrid:new{
             items = self.items,
             layout = self.grid_layout,
-            text_scale = self.text_scale,
+            text_scale = self.text_scale, screen = scr,
             ui_manager = self.ui_manager,
             on_select = function(item)
                 self:_onGridItemSelect(item)
@@ -1210,12 +1228,16 @@ function EinkShell:_ensureGrid()
                 self:_onCoverDirtyFlush(rect)
             end,
         }
+    else
+        self.grid.screen = scr
     end
     return self.grid
 end
 
 function EinkShell:_buildPagerBar(screen_w)
+    local scr = self:_getScreen()
     if self.pager_bar and type(self.pager_bar.setPage) == "function" then
+        self.pager_bar.screen = scr
         self.pager_bar:setPage(self.ui_page, self.total_pages)
         return self.pager_bar
     end
@@ -1223,7 +1245,7 @@ function EinkShell:_buildPagerBar(screen_w)
         page = self.ui_page,
         total_pages = self.total_pages,
         width = screen_w,
-        text_scale = self.text_scale,
+        text_scale = self.text_scale, screen = scr,
         on_prev = function()
             self:prevPage()
         end,
@@ -1239,6 +1261,7 @@ end
 
 function EinkShell:_buildTabBar(screen_w)
     local ts = self.text_scale
+    local scr = self:_getScreen()
     local n_tabs = #EinkShell.TABS
     local base_w = math.max(48, math.floor(screen_w / n_tabs))
     local rem = math.max(0, screen_w - base_w * n_tabs)
@@ -1253,7 +1276,7 @@ function EinkShell:_buildTabBar(screen_w)
             width = base_w + (i <= rem and 1 or 0),
             padding_h = 2,
             border = is_active and self._theme.BORDER_THICK or self._theme.BORDER_THIN,
-            text_scale = ts,
+            text_scale = ts, screen = scr,
             callback = function()
                 self:switchTab(tab_id)
             end,
@@ -1315,9 +1338,19 @@ function EinkShell:_ensureEmbeddedSettings(screen_w, viewport_h)
         on_display_changed = function(prefs)
             self:_handleSettingsDisplayChanged(prefs)
         end,
+        on_theme_mode_changed = function(mode)
+            self:applyThemeMode(mode)
+        end,
+        on_remote_control_changed = function(enabled)
+            self:setRemoteControlEnabled(enabled)
+        end,
         on_prefs_changed = function(key, val, prefs)
             if key == "exit_to_native" then
                 self.exit_to_native = (val ~= false)
+            elseif key == "theme_mode" then
+                self:applyThemeMode(val)
+            elseif key == "remote_control_enabled" then
+                self:setRemoteControlEnabled(val)
             elseif key == "grid_density"
                 or key == "text_scale"
                 or key == "auto_full_refresh_pages"
@@ -1362,7 +1395,9 @@ end
 
 function EinkShell:_rebuildShelfUI()
     self:_freeTransientWidgets()
-    local metrics = self.screen_metrics or self._theme.getScreenMetrics(self:_getScreen())
+    local scr = self:_getScreen()
+    local surface, ink = UIUtil.resolvePalette(self._theme, scr)
+    local metrics = self.screen_metrics or self._theme.getScreenMetrics(scr)
     local screen_w = metrics.width or metrics.w or 1072
     local screen_h = metrics.height or metrics.h or 1448
 
@@ -1397,13 +1432,13 @@ function EinkShell:_rebuildShelfUI()
             stages[#stages + 1] = sv
         else
             stages[#stages + 1] = self:_trackTransientWidget(
-                H.buildTextLine(_("设置页面模块暂不可用。"), 18, screen_w - 24)
+                UIUtil.buildTextLineThemed(_("设置页面模块暂不可用。"), 18, screen_w - 24, surface, ink)
             )
         end
         stages[#stages + 1] = tab_bar
 
         self._current_stages = stages
-        self[1] = H.wrapFullScreen(H.buildVerticalGroup(stages), screen_w, screen_h)
+        self[1] = UIUtil.wrapFullScreenThemed(H.buildVerticalGroup(stages), screen_w, screen_h, surface)
         self.layout = self:getFocusLayout()
         self:_clampFocusSelection()
         return
@@ -1414,7 +1449,7 @@ function EinkShell:_rebuildShelfUI()
     local status_widget = nil
     if type(self.status_message) == "string" and self.status_message ~= "" then
         status_widget = self:_trackTransientWidget(
-            H.buildTextLine(self.status_message, self._theme.scaleFont(15, self.text_scale), screen_w - 24)
+            UIUtil.buildTextLineThemed(self.status_message, self._theme.scaleFont(15, self.text_scale), screen_w - 24, surface, ink)
         )
     end
     local pager = self:_buildPagerBar(screen_w)
@@ -1455,7 +1490,7 @@ function EinkShell:_rebuildShelfUI()
     stages[#stages + 1] = tab_bar
 
     self._current_stages = stages
-    self[1] = H.wrapFullScreen(H.buildVerticalGroup(stages), screen_w, screen_h)
+    self[1] = UIUtil.wrapFullScreenThemed(H.buildVerticalGroup(stages), screen_w, screen_h, surface)
     self.layout = self:getFocusLayout()
     self:_clampFocusSelection()
 end
@@ -1503,11 +1538,13 @@ function EinkShell:paintTo(bb, x, y)
         return
     end
     -- Offline/headless fallback painter for unit tests without KOReader FrameContainer/VerticalGroup.
-    local metrics = self.screen_metrics or self._theme.getScreenMetrics(self:_getScreen())
+    local scr = self:_getScreen()
+    local surface, ink = UIUtil.resolvePalette(self._theme, scr)
+    local metrics = self.screen_metrics or self._theme.getScreenMetrics(scr)
     local screen_w = metrics.width or metrics.w or 1072
     local screen_h = metrics.height or metrics.h or 1448
     if type(self._theme.paintRect) == "function" then
-        self._theme.paintRect(bb, rx, ry, screen_w, screen_h, self._theme.WHITE or "#FFFFFF")
+        self._theme.paintRect(bb, rx, ry, screen_w, screen_h, surface)
     end
     local stages = self._current_stages
     if type(stages) ~= "table" then
@@ -1520,6 +1557,15 @@ function EinkShell:paintTo(bb, x, y)
             if type(st.paintTo) == "function" then
                 st:paintTo(bb, rx, cur_y)
                 cur_y = cur_y + H.measureWidgetH(st)
+            elseif st._widget_kind == "TextLine" then
+                local pt = self._theme.scaleFont(15, self.text_scale)
+                local lh = math.max(24, math.ceil(pt * 1.5))
+                if type(self._theme.paintText) == "function" then
+                    self._theme.paintText(bb, rx + 12, cur_y, math.max(1, screen_w - 24), lh, st.text or "", pt, {
+                        fg = ink, bg = surface, align = "left",
+                    })
+                end
+                cur_y = cur_y + lh
             elseif st._widget_kind == "HorizontalGroup" and type(st.children) == "table" then
                 local cx = rx
                 local row_h = 0
@@ -1629,13 +1675,7 @@ end
 -- Exit Routing & Widget Teardown
 -- ============================================================================
 
--- Release all cover Blitbuffers and close shell when KOReader ReaderUI opens (e.g. EPUB handoff).
-function EinkShell:onShowingReader()
-    if self._closed then
-        return true
-    end
-    self._closing_for_reader = true
-    self._closed = true
+function EinkShell:_teardownResources()
     self:_unscheduleStatusBarClock()
     self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
@@ -1647,6 +1687,16 @@ function EinkShell:onShowingReader()
     if self.setup_view and type(self.setup_view.onCloseWidget) == "function" then
         pcall(self.setup_view.onCloseWidget, self.setup_view)
     end
+end
+
+-- Release all cover Blitbuffers and close shell when KOReader ReaderUI opens (e.g. EPUB handoff).
+function EinkShell:onShowingReader()
+    if self._closed then
+        return true
+    end
+    self._closing_for_reader = true
+    self._closed = true
+    self:_teardownResources()
     local ui_mgr = self:_getUIManager()
     if ui_mgr and type(ui_mgr.close) == "function" then
         ui_mgr:close(self)
@@ -1661,17 +1711,7 @@ function EinkShell:exitBookshelf(exit_opts)
     self._exited = true
     self._closed = true
 
-    self:_unscheduleStatusBarClock()
-    self:_stopWifiKeepalive()
-    self:cancelInFlightRequests()
-    self:_freeAllCovers()
-    self:_freeTransientWidgets()
-    if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
-        pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
-    end
-    if self.setup_view and type(self.setup_view.onCloseWidget) == "function" then
-        pcall(self.setup_view.onCloseWidget, self.setup_view)
-    end
+    self:_teardownResources()
     self:_notifyPluginShellClosed()
 
     local ui_mgr = self:_getUIManager()
@@ -1718,17 +1758,7 @@ end
 
 function EinkShell:onCloseWidget()
     self._closed = true
-    self:_unscheduleStatusBarClock()
-    self:_stopWifiKeepalive()
-    self:cancelInFlightRequests()
-    self:_freeAllCovers()
-    self:_freeTransientWidgets()
-    if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
-        pcall(self._embedded_settings.onCloseWidget, self._embedded_settings)
-    end
-    if self.setup_view and type(self.setup_view.onCloseWidget) == "function" then
-        pcall(self.setup_view.onCloseWidget, self.setup_view)
-    end
+    self:_teardownResources()
     if not self._closing_for_reader then
         self:_notifyPluginShellClosed()
     end

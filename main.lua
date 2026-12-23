@@ -213,10 +213,117 @@ function MangaAlpha:_loadSecretsForDiag()
     if type(creds) ~= "table" then
         return nil
     end
-    return {
+    local out = {
         api_key = creds.api_key,
         server_url = creds.server_url,
     }
+    if type(creds.proxy_url) == "string" and creds.proxy_url ~= "" then
+        out.proxy_url = creds.proxy_url
+    end
+    if type(creds.proxy_username) == "string" and creds.proxy_username ~= "" then
+        out.proxy_username = creds.proxy_username
+    end
+    if type(creds.proxy_password) == "string" and creds.proxy_password ~= "" then
+        out.proxy_password = creds.proxy_password
+    end
+    return out
+end
+
+local function isLoopbackUrl(url)
+    if type(url) ~= "string" or url == "" then
+        return false
+    end
+    local authority = url:match("^[A-Za-z][A-Za-z0-9+.-]*://([^/?#]+)")
+    if not authority then
+        return false
+    end
+    local hostport = authority:match("@(.+)$") or authority
+    local host = hostport:match("^%[([^%]]+)%]") or hostport:match("^([^:]+)") or ""
+    host = string.lower(host)
+    return host == "127.0.0.1" or host == "localhost" or host == "::1"
+end
+
+function MangaAlpha:_loadStoredConfig()
+    local storage = self:_getStorage()
+    if not storage or type(storage.loadConfig) ~= "function" then
+        return nil
+    end
+    local ok_cfg, cfg = pcall(storage.loadConfig, self.storage_opts)
+    if ok_cfg and type(cfg) == "table" then
+        return cfg
+    end
+    return nil
+end
+
+function MangaAlpha:_getHostScreen()
+    if self.screen ~= nil then
+        return self.screen
+    end
+    if type(self.ui) == "table" and self.ui.screen ~= nil then
+        return self.ui.screen
+    end
+    local dev_mod = safeRequire("device")
+    if type(dev_mod) == "table" and dev_mod.screen ~= nil then
+        return dev_mod.screen
+    end
+    return nil
+end
+
+function MangaAlpha:_applySavedThemeMode(cfg_override)
+    local cfg = type(cfg_override) == "table" and cfg_override or self:_loadStoredConfig()
+    local mode = nil
+    if type(cfg) == "table" then
+        if type(cfg.devices) == "table" then
+            local candidates = {}
+            if type(self._active_shell) == "table"
+                and type(self._active_shell.device_id) == "string"
+                and self._active_shell.device_id ~= "" then
+                candidates[#candidates + 1] = self._active_shell.device_id
+            end
+            local dev_id = self:_resolveDeviceId()
+            if type(dev_id) == "string" and dev_id ~= "" then
+                candidates[#candidates + 1] = dev_id
+            end
+            local dev_mod = safeRequire("device")
+            if type(dev_mod) == "table" and type(dev_mod.model) == "string" and dev_mod.model ~= "" then
+                candidates[#candidates + 1] = dev_mod.model
+            end
+            candidates[#candidates + 1] = "default-device"
+            candidates[#candidates + 1] = "default"
+            for i = 1, #candidates do
+                local node = cfg.devices[candidates[i]]
+                if type(node) == "table" and type(node.device_prefs) == "table"
+                    and type(node.device_prefs.theme_mode) == "string" and node.device_prefs.theme_mode ~= "" then
+                    mode = node.device_prefs.theme_mode
+                    break
+                end
+            end
+        end
+        if mode == nil then
+            local disp = rawget(cfg, "display")
+            if type(disp) == "table" and type(disp.theme_mode) == "string" and disp.theme_mode ~= "" then
+                mode = disp.theme_mode
+            end
+        end
+    end
+    local Theme = self.theme or package.loaded["ui.theme"] or safeRequire("ui.theme") or safeRequire("ui/theme")
+    local screen = self:_getHostScreen()
+    local resolved = mode or "follow_host"
+    if type(Theme) == "table" and type(Theme.normalizeThemeMode) == "function" then
+        resolved = Theme.normalizeThemeMode(mode)
+    end
+    if type(Theme) == "table" and type(Theme.setThemeMode) == "function" then
+        pcall(Theme.setThemeMode, resolved, screen)
+    end
+    local t_dot = package.loaded["ui.theme"]
+    if type(t_dot) == "table" and t_dot ~= Theme and type(t_dot.setThemeMode) == "function" then
+        pcall(t_dot.setThemeMode, resolved, screen)
+    end
+    local t_slash = package.loaded["ui/theme"]
+    if type(t_slash) == "table" and t_slash ~= Theme and t_slash ~= t_dot and type(t_slash.setThemeMode) == "function" then
+        pcall(t_slash.setThemeMode, resolved, screen)
+    end
+    return resolved
 end
 
 function MangaAlpha:_resolveDeviceId()
@@ -693,6 +800,10 @@ function MangaAlpha:_getApiClient()
             server_url = auth.server_url,
             api_key = auth.api_key,
             insecure_tls = auth.insecure_tls == true,
+            proxy_mode = auth.proxy_mode,
+            proxy_url = auth.proxy_url,
+            proxy_username = auth.proxy_username,
+            proxy_password = auth.proxy_password,
             device_id = self:_resolveDeviceId(),
             storage = storage,
             storage_opts = self.storage_opts,
@@ -768,6 +879,142 @@ function MangaAlpha:_scanUsbAuth(tag)
         end
     end
     return ok, res
+end
+
+function MangaAlpha:_getCloudReaderSettings(api_client, opts)
+    if type(opts) == "table" and type(opts.reader_settings_client) == "table" then
+        return opts.reader_settings_client
+    end
+    if type(self.cloud_reader_settings) == "table" and type(self.cloud_reader_settings.pullFromCloud) == "function" then
+        return self.cloud_reader_settings
+    end
+    -- Honor explicit reader_settings injection only if it implements pullFromCloud (not host G_reader_settings).
+    if type(self.reader_settings) == "table" and type(self.reader_settings.pullFromCloud) == "function" then
+        return self.reader_settings
+    end
+    if type(self._cloud_reader_settings) == "table" then
+        self._cloud_reader_settings.api_client = api_client or self._cloud_reader_settings.api_client
+        return self._cloud_reader_settings
+    end
+    local ReaderSettings = safeRequire("reader/reader_settings")
+    if type(ReaderSettings) ~= "table" or type(ReaderSettings.new) ~= "function" then
+        return nil
+    end
+    local ok_rs, rs = pcall(ReaderSettings.new, {
+        storage = self:_getStorage(),
+        storage_opts = self.storage_opts,
+        api_client = api_client,
+        device_id = self:_resolveDeviceId(),
+        device = safeRequire("device"),
+        screen = self:_getHostScreen(),
+        ui_manager = UIManager,
+    })
+    if ok_rs and type(rs) == "table" then
+        self._cloud_reader_settings = rs
+        return rs
+    end
+    return nil
+end
+
+--- Non-blocking, idempotent & re-entrancy-guarded auth capability probe + cloud settings pull.
+-- Pulls koreader.* cloud settings only after checkAuthStatus confirms koreader_settings capability.
+function MangaAlpha:syncAuthCapabilitiesAndSettings(opts)
+    local options = type(opts) == "table" and opts or {}
+    local cb = type(options.cb) == "function" and options.cb or nil
+    local api_client = options.api_client or self:_getApiClient()
+    if type(api_client) ~= "table" or type(api_client.checkAuthStatus) ~= "function" then
+        if cb then cb(false, "check_auth_status_unavailable") end
+        return false, "check_auth_status_unavailable"
+    end
+
+    local server_url = type(api_client.server_url) == "string" and api_client.server_url or ""
+    local api_key = type(api_client.api_key) == "string" and api_client.api_key or ""
+    if options.allow_unconfigured ~= true and (server_url == "" or api_key == "") then
+        if cb then cb(false, "unconfigured") end
+        return false, "unconfigured"
+    end
+
+    if self._cloud_sync_server_url ~= server_url then
+        self._cloud_sync_done = false
+        self._cloud_sync_server_url = server_url
+    end
+    if self._cloud_sync_in_flight == true then
+        if cb then cb(false, "in_flight") end
+        return false, "in_flight"
+    end
+    if self._cloud_sync_done == true and options.force ~= true then
+        if cb then cb(true, { skipped = true }) end
+        return false, "already_synced"
+    end
+
+    if options.skip_network_check ~= true and not isLoopbackUrl(server_url) then
+        local is_connected = false
+        if NetworkMgr and type(NetworkMgr.isConnected) == "function" then
+            local ok_c, conn = pcall(function()
+                return NetworkMgr:isConnected()
+            end)
+            is_connected = ok_c and (conn == true) or false
+        end
+        if not is_connected then
+            if cb then cb(false, "offline") end
+            return false, "offline"
+        end
+    end
+
+    self._cloud_sync_in_flight = true
+    local this = self
+    local diag = self:_getDiag()
+    local ok_call = diag:xpcall("auth_status.sync", function()
+        api_client:checkAuthStatus(function(ok, status_data, meta)
+            if this._closed_widget == true then
+                this._cloud_sync_in_flight = false
+                if cb then cb(false, "closed") end
+                return
+            end
+            if not ok then
+                this._cloud_sync_in_flight = false
+                if cb then cb(false, status_data, meta) end
+                return
+            end
+            local caps = (type(status_data) == "table" and type(status_data.parsed_capabilities) == "table")
+                and status_data.parsed_capabilities
+                or (type(api_client.parsed_capabilities) == "table" and api_client.parsed_capabilities or nil)
+            local raw_caps = (type(status_data) == "table" and type(status_data.capabilities) == "table")
+                and status_data.capabilities or nil
+            local supports_settings = (type(caps) == "table" and caps.koreader_settings == true)
+                or (type(raw_caps) == "table" and raw_caps.koreader_settings == true)
+
+            if not supports_settings then
+                this._cloud_sync_in_flight = false
+                this._cloud_sync_done = true
+                if cb then cb(true, { pulled = false, status = status_data }, meta) end
+                return
+            end
+
+            local rs = this:_getCloudReaderSettings(api_client, options)
+            if not rs or type(rs.pullFromCloud) ~= "function" then
+                this._cloud_sync_in_flight = false
+                this._cloud_sync_done = true
+                if cb then cb(true, { pulled = false, status = status_data }, meta) end
+                return
+            end
+
+            rs:pullFromCloud(function(pull_ok, pull_data, pull_meta)
+                this._cloud_sync_in_flight = false
+                if pull_ok then
+                    this._cloud_sync_done = true
+                    this:_applySavedThemeMode(type(pull_data) == "table" and pull_data or nil)
+                end
+                if cb then cb(pull_ok, pull_data, pull_meta) end
+            end)
+        end)
+    end)
+    if not ok_call then
+        self._cloud_sync_in_flight = false
+        if cb then cb(false, "check_auth_status_error") end
+        return false, "check_auth_status_error"
+    end
+    return true, nil
 end
 
 function MangaAlpha:_flushProgressOutbox(reason)
@@ -864,10 +1111,17 @@ function MangaAlpha:init()
     local init_launcher = self:_getLauncher()
     self._direct_launch = extractDirectLaunchFlag(nil, nil, init_launcher, false)
     self._launch_context = nil
+    self._closed_widget = false
+    self._cloud_sync_in_flight = false
+    self._cloud_sync_done = false
+    self._cloud_sync_server_url = nil
     self:_getRamTierInfo()
 
     -- 0. Crash/power-loss safety net: restore any leftover host screensaver backup immediately.
     self:restoreLockscreenCover()
+
+    -- 0b. Restore saved interface theme polarity early (non-blocking).
+    self:_applySavedThemeMode()
 
     -- 1. Register Dispatcher hotkey/gesture action.
     self:onDispatcherRegisterActions()
@@ -923,6 +1177,39 @@ function MangaAlpha:openBookshelf(launch_opts)
     -- Re-scan USB/MTP mangaalpha.txt on every bookshelf entry (Kindle Scribe / Android MTP).
     self:_scanUsbAuth("usb_auth.open_bookshelf")
 
+    local stored_cfg = self:_loadStoredConfig()
+    self:_applySavedThemeMode(stored_cfg)
+
+    local api_client = self:_getApiClient()
+    if type(stored_cfg) == "table" and type(stored_cfg.auth) == "table" and type(api_client) == "table" then
+        local a = stored_cfg.auth
+        local auth_patch = {
+            proxy_mode = a.proxy_mode,
+            proxy_url = a.proxy_url,
+            proxy_username = a.proxy_username,
+            proxy_password = a.proxy_password,
+        }
+        if type(a.server_url) == "string" and a.server_url ~= "" then
+            auth_patch.server_url = a.server_url
+        end
+        if type(a.api_key) == "string" and a.api_key ~= "" then
+            auth_patch.api_key = a.api_key
+        end
+        if a.insecure_tls ~= nil then
+            auth_patch.insecure_tls = a.insecure_tls == true
+        end
+        if type(api_client.applyAuthConfig) == "function" then
+            pcall(api_client.applyAuthConfig, api_client, auth_patch)
+        elseif type(api_client.setProxyConfig) == "function" then
+            pcall(api_client.setProxyConfig, api_client, {
+                mode = a.proxy_mode,
+                url = a.proxy_url,
+                username = a.proxy_username,
+                password = a.proxy_password,
+            })
+        end
+    end
+
     local effective_ctx = launch_opts or self._launch_context
     local direct_launch = self._direct_launch and true or false
     if type(launch_opts) == "table" and launch_opts.direct_launch ~= nil then
@@ -935,7 +1222,7 @@ function MangaAlpha:openBookshelf(launch_opts)
         plugin_dir = self.path,
         diag = diag,
         storage = self:_getStorage(),
-        api_client = self:_getApiClient(),
+        api_client = api_client,
         launcher = self:_getLauncher(),
         usb_auth = self:_getUsbAuth(),
         direct_launch = direct_launch,
@@ -982,6 +1269,7 @@ function MangaAlpha:openBookshelf(launch_opts)
 
     if ok and shell then
         self._active_shell = shell
+        self:syncAuthCapabilitiesAndSettings({ api_client = api_client })
         return shell
     end
     return nil
@@ -1044,12 +1332,23 @@ function MangaAlpha:onNetworkConnected()
         end
     end
     self:_flushProgressOutbox("network_connected")
+    if self._cloud_sync_done ~= true then
+        self:syncAuthCapabilitiesAndSettings({ skip_network_check = true })
+    end
 end
 
 -- Close ONLY the ApiClient instance created by this plugin instance.
 -- NEVER call global HttpWorker.closeAll() here: tearing down FileManager on ReaderUI launch
 -- would otherwise kill active pools owned by an ongoing online EPUB session.
 function MangaAlpha:onCloseWidget()
+    self._closed_widget = true
+    self._cloud_sync_in_flight = false
+    self._cloud_sync_done = false
+    self._cloud_sync_server_url = nil
+    if type(self._cloud_reader_settings) == "table" and type(self._cloud_reader_settings.close) == "function" then
+        pcall(self._cloud_reader_settings.close, self._cloud_reader_settings)
+    end
+    self._cloud_reader_settings = nil
     self:restoreLockscreenCover()
     local client = self._api_client
     self._api_client = nil

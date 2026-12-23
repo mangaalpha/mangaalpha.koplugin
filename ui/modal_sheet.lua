@@ -20,6 +20,7 @@ Dual-mode 1-bit e-ink modals (UD-01, UD-05, UD-06):
 
 local Theme = require("ui.theme")
 local BottomSheet = require("ui.bottom_sheet")
+local RemoteControl = require("remote_control")
 
 local gettext_mod = Theme.safeRequire("gettext")
 local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
@@ -97,13 +98,64 @@ function H.collectFocusRowsFromWidget(rows, widget)
     end
 end
 
-function H.normalizeButton(btn_spec, text_scale)
+function H.paintChildWithScreen(child, bb, x, y, screen)
+    if type(child) ~= "table" or type(child.paintTo) ~= "function" then
+        return
+    end
+    local inherited = (type(screen) ~= "nil") and (type(child.screen) == "nil")
+    if inherited then
+        child.screen = screen
+    end
+    local ok, err = pcall(child.paintTo, child, bb, x, y)
+    if inherited then
+        child.screen = nil
+    end
+    if not ok then
+        error(err)
+    end
+end
+
+function H.isRemoteEnabled(widget)
+    if type(widget) ~= "table" then
+        return false
+    end
+    local f = widget.is_remote_enabled
+    if type(f) == "function" then
+        local ok, res = pcall(f, widget)
+        return ok and res == true
+    elseif type(f) == "boolean" then
+        return f
+    end
+    f = widget.remote_control_enabled
+    if type(f) == "function" then
+        local ok, res = pcall(f, widget)
+        return ok and res == true
+    elseif type(f) == "boolean" then
+        return f
+    end
+    f = widget.remote_enabled
+    if type(f) == "function" then
+        local ok, res = pcall(f, widget)
+        return ok and res == true
+    elseif type(f) == "boolean" then
+        return f
+    end
+    if type(widget.config) == "table"
+        and type(widget.config.plugin) == "table"
+        and type(widget.config.plugin.remote_control_enabled) == "boolean" then
+        return widget.config.plugin.remote_control_enabled
+    end
+    return false
+end
+
+function H.normalizeButton(btn_spec, text_scale, screen)
     if type(btn_spec) ~= "table" then
         return nil
     end
     if type(btn_spec.paintTo) == "function" and type(btn_spec.getSize) == "function" then
         return btn_spec
     end
+    local btn_screen = (type(btn_spec.screen) ~= "nil") and btn_spec.screen or screen
     return Theme.MonoButton:new{
         text = btn_spec.text or "",
         selected = btn_spec.selected == true,
@@ -112,12 +164,13 @@ function H.normalizeButton(btn_spec, text_scale)
         height = btn_spec.height,
         bold = btn_spec.bold == true,
         text_scale = btn_spec.text_scale or text_scale,
+        screen = btn_screen,
         callback = btn_spec.callback,
         hold_callback = btn_spec.hold_callback,
     }
 end
 
-function H.normalizeButtonRows(buttons, text_scale)
+function H.normalizeButtonRows(buttons, text_scale, screen)
     local out_rows = {}
     if type(buttons) ~= "table" or #buttons == 0 then
         return out_rows
@@ -133,7 +186,7 @@ function H.normalizeButtonRows(buttons, text_scale)
             if type(src_row) == "table" then
                 local row = {}
                 for c = 1, #src_row do
-                    local btn = H.normalizeButton(src_row[c], text_scale)
+                    local btn = H.normalizeButton(src_row[c], text_scale, screen)
                     if btn then
                         row[#row + 1] = btn
                     end
@@ -146,7 +199,7 @@ function H.normalizeButtonRows(buttons, text_scale)
     else
         local row = {}
         for i = 1, #buttons do
-            local btn = H.normalizeButton(buttons[i], text_scale)
+            local btn = H.normalizeButton(buttons[i], text_scale, screen)
             if btn then
                 row[#row + 1] = btn
             end
@@ -355,7 +408,7 @@ function MonoDialog:init()
     local default_max_h = math.max(200, math.floor(metrics.h * 0.84))
     self.max_height = math.max(160, math.min(metrics.h - 16, math.floor(tonumber(self.max_height) or default_max_h)))
 
-    self.button_rows = H.normalizeButtonRows(self.buttons, self.text_scale)
+    self.button_rows = H.normalizeButtonRows(self.buttons, self.text_scale, self.screen)
     self._frame_inset = self.outer_border + self.inner_gap + self.inner_border
     self._inner_pad = math.floor(14 * self.text_scale + 0.5)
 
@@ -365,6 +418,13 @@ function MonoDialog:init()
         self.key_events = {}
     end
     self.key_events.Close = { { back_keys }, event = "Close" }
+
+    -- Swallow external remote navigation events so modal dialogs never pass turns to underlying views.
+    RemoteControl.bindView(self, {
+        block_passthrough = true,
+        ui_manager = self.ui_manager,
+        screen = self.screen,
+    })
 
     self:_recomputeSize()
     H.syncFocusSelection(self)
@@ -555,12 +615,15 @@ function MonoDialog:paintTo(bb, x, y)
     local bh = self._box_size.h
     local bx = ox + math.floor((self._metrics.w - bw) / 2)
     local by = oy + math.floor((self._metrics.h - bh) / 2)
+    local scr = self.screen
+    local surface = Theme.surface(scr)
+    local ink = Theme.ink(scr)
     self.dimen = Theme.newGeom(ox, oy, self._metrics.w, self._metrics.h)
     self.box_dimen = Theme.newGeom(bx, by, bw, bh)
 
-    -- Pure white 0dp box (NO gray scrim over background) + 2px outer -> 4px white gap -> 1px inner border.
-    Theme.paintRect(bb, bx, by, bw, bh, Theme.WHITE)
-    Theme.paintBorder(bb, bx, by, bw, bh, self.outer_border, Theme.BLACK)
+    -- Pure 1-bit 0dp box (NO gray scrim over background) + 2px outer -> 4px surface gap -> 1px inner border.
+    Theme.paintRect(bb, bx, by, bw, bh, surface)
+    Theme.paintBorder(bb, bx, by, bw, bh, self.outer_border, ink)
     local inner_off = self.outer_border + self.inner_gap
     Theme.paintBorder(
         bb,
@@ -569,7 +632,7 @@ function MonoDialog:paintTo(bb, x, y)
         math.max(1, bw - 2 * inner_off),
         math.max(1, bh - 2 * inner_off),
         self.inner_border,
-        Theme.BLACK
+        ink
     )
 
     local content_x = bx + self._frame_inset + self._inner_pad
@@ -579,20 +642,20 @@ function MonoDialog:paintTo(bb, x, y)
     if self._title_h > 0 then
         local title_pt = Theme.scaleFont(18, self.text_scale)
         Theme.paintText(bb, content_x, cur_y, inner_w, self._title_h - 4, self.title, title_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surface,
             bold = true,
             align = "left",
         })
-        Theme.paintRect(bb, content_x, cur_y + self._title_h - 1, inner_w, Theme.BORDER_THIN, Theme.BLACK)
+        Theme.paintRect(bb, content_x, cur_y + self._title_h - 1, inner_w, Theme.BORDER_THIN, ink)
         cur_y = cur_y + self._title_h + 8
     end
 
     if self._message_h > 0 then
         local msg_pt = Theme.scaleFont(15, self.text_scale)
         Theme.paintText(bb, content_x, cur_y, inner_w, self._message_h, self.message, msg_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surface,
             bold = false,
             align = "left",
             multiline = true,
@@ -601,7 +664,7 @@ function MonoDialog:paintTo(bb, x, y)
     end
 
     if self.content_widget and type(self.content_widget.paintTo) == "function" then
-        self.content_widget:paintTo(bb, content_x, cur_y)
+        H.paintChildWithScreen(self.content_widget, bb, content_x, cur_y, scr)
         cur_y = cur_y + H.blockHeight(self.content_widget) + 10
     end
 
@@ -625,7 +688,7 @@ function MonoDialog:paintTo(bb, x, y)
             btn.height = row_h
             btn:_recomputeSize()
             local cx = content_x + (c - 1) * (cell_w + btn_gap)
-            btn:paintTo(bb, cx, btn_y)
+            H.paintChildWithScreen(btn, bb, cx, btn_y, scr)
         end
         btn_y = btn_y + row_h + btn_gap
     end
@@ -656,6 +719,7 @@ function ModalSheet.showConfirm(opts)
         text = options.cancel_text or _("取消"),
         selected = false,
         text_scale = text_scale,
+        screen = options.screen,
         callback = function()
             dialog:close()
             if type(options.on_cancel) == "function" then
@@ -667,6 +731,7 @@ function ModalSheet.showConfirm(opts)
         text = options.confirm_text or _("确认"),
         selected = true,
         text_scale = text_scale,
+        screen = options.screen,
         callback = function()
             dialog:close()
             if type(options.on_confirm) == "function" then
@@ -698,6 +763,7 @@ local ChoiceListBody = Theme.BaseWidget:extend{
     width = 360,
     page_blocks = nil,
     gap = 6,
+    screen = nil,
     is_focusable = false,
 }
 
@@ -758,7 +824,7 @@ function ChoiceListBody:paintTo(bb, x, y)
         if type(blk._recomputeSize) == "function" then
             blk:_recomputeSize()
         end
-        blk:paintTo(bb, rx, cur_y)
+        H.paintChildWithScreen(blk, bb, rx, cur_y, self.screen)
         cur_y = cur_y + H.blockHeight(blk) + self.gap
     end
     self.dimen = Theme.newGeom(rx, ry, self.width, math.max(1, cur_y - ry))
@@ -804,6 +870,7 @@ function ModalSheet.showChoiceDialog(opts)
             width = inner_w,
             height = choice_h,
             text_scale = text_scale,
+            screen = options.screen,
             callback = function()
                 dialog:close()
                 if type(options.on_select) == "function" then
@@ -820,12 +887,14 @@ function ModalSheet.showChoiceDialog(opts)
         width = inner_w,
         page_blocks = pages[1],
         gap = 6,
+        screen = options.screen,
     }
 
     local prev_btn = Theme.MonoButton:new{
         text = _("上一页"),
         text_scale = text_scale,
         enabled = false,
+        screen = options.screen,
         callback = function()
             dialog:prevPage()
         end,
@@ -835,11 +904,13 @@ function ModalSheet.showChoiceDialog(opts)
         text_scale = text_scale,
         enabled = true,
         bold = true,
+        screen = options.screen,
     }
     local next_btn = Theme.MonoButton:new{
         text = _("下一页"),
         text_scale = text_scale,
         enabled = #pages > 1,
+        screen = options.screen,
         callback = function()
             dialog:nextPage()
         end,
@@ -847,6 +918,7 @@ function ModalSheet.showChoiceDialog(opts)
     local cancel_btn = Theme.MonoButton:new{
         text = options.cancel_text or _("取消"),
         text_scale = text_scale,
+        screen = options.screen,
         callback = function()
             dialog:close()
             if type(options.on_cancel) == "function" then
@@ -877,6 +949,10 @@ function ModalSheet.showChoiceDialog(opts)
         on_close = options.on_close,
         ui_manager = options.ui_manager,
         screen = options.screen,
+        remote_control_enabled = options.remote_control_enabled,
+        is_remote_enabled = options.is_remote_enabled,
+        remote_enabled = options.remote_enabled,
+        config = options.config,
     }
 
     dialog._choice_pages = pages
@@ -970,6 +1046,27 @@ function ModalSheet.showChoiceDialog(opts)
         return base_keypress(self, key)
     end
 
+    local function canChoiceRemoteTurn(dlg)
+        return (not dlg._closed) and H.isRemoteEnabled(dlg) and dlg:getPageCount() > 1
+    end
+
+    RemoteControl.bindView(dialog, {
+        block_passthrough = function(dlg)
+            return not canChoiceRemoteTurn(dlg)
+        end,
+        is_enabled = function(dlg)
+            return canChoiceRemoteTurn(dlg)
+        end,
+        on_next = function(dlg)
+            dlg:nextPage()
+        end,
+        on_prev = function(dlg)
+            dlg:prevPage()
+        end,
+        ui_manager = dialog.ui_manager,
+        screen = dialog.screen,
+    })
+
     dialog:setPage(1)
     H.maybeShow(dialog, options)
     return dialog
@@ -983,6 +1080,7 @@ local JumpPageBody = Theme.BaseWidget:extend{
     input_str = "1",
     error_message = nil,
     rows = nil,
+    screen = nil,
     is_focusable = false,
 }
 
@@ -1050,14 +1148,17 @@ function JumpPageBody:paintTo(bb, x, y)
     local rx = math.floor(x or 0)
     local ry = math.floor(y or 0)
     local cur_y = ry
+    local scr = self.screen
+    local surface = Theme.surface(scr)
+    local ink = Theme.ink(scr)
 
     -- Numeric readout box
-    Theme.paintRect(bb, rx, cur_y, self.width, self._disp_h, Theme.WHITE)
-    Theme.paintBorder(bb, rx, cur_y, self.width, self._disp_h, Theme.BORDER_THICK, Theme.BLACK)
+    Theme.paintRect(bb, rx, cur_y, self.width, self._disp_h, surface)
+    Theme.paintBorder(bb, rx, cur_y, self.width, self._disp_h, Theme.BORDER_THICK, ink)
     local label = string.format("%s / %d", (self.input_str ~= "" and self.input_str or "-"), self.total_pages)
     Theme.paintText(bb, rx + 6, cur_y, self.width - 12, self._disp_h, label, Theme.scaleFont(18, self.text_scale), {
-        fg = Theme.BLACK,
-        bg = Theme.WHITE,
+        fg = ink,
+        bg = surface,
         bold = true,
         align = "center",
     })
@@ -1065,8 +1166,8 @@ function JumpPageBody:paintTo(bb, x, y)
 
     if self._err_h > 0 then
         Theme.paintText(bb, rx, cur_y, self.width, self._err_h, self.error_message, Theme.scaleFont(13, self.text_scale), {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surface,
             bold = true,
             align = "center",
         })
@@ -1089,7 +1190,7 @@ function JumpPageBody:paintTo(bb, x, y)
             btn.width = cell_w
             btn.height = row_h
             btn:_recomputeSize()
-            btn:paintTo(bb, rx + (c - 1) * (cell_w + gap), cur_y)
+            H.paintChildWithScreen(btn, bb, rx + (c - 1) * (cell_w + gap), cur_y, scr)
         end
         cur_y = cur_y + row_h + gap
     end
@@ -1112,6 +1213,7 @@ function ModalSheet.showJumpPageDialog(opts)
         return Theme.MonoButton:new{
             text = label,
             text_scale = text_scale,
+            screen = options.screen,
             callback = cb,
         }
     end
@@ -1151,12 +1253,14 @@ function ModalSheet.showJumpPageDialog(opts)
         total_pages = total_pages,
         input_str = tostring(current_page),
         rows = keypad_rows,
+        screen = options.screen,
     }
 
     local cancel_btn = Theme.MonoButton:new{
         text = options.cancel_text or _("取消"),
         selected = false,
         text_scale = text_scale,
+        screen = options.screen,
         callback = function()
             dialog:close()
             if type(options.on_cancel) == "function" then
@@ -1168,6 +1272,7 @@ function ModalSheet.showJumpPageDialog(opts)
         text = options.confirm_text or _("跳转"),
         selected = true,
         text_scale = text_scale,
+        screen = options.screen,
         callback = function()
             dialog:confirm()
         end,
@@ -1373,6 +1478,11 @@ function ModalSheet.showTextInputDialog(opts)
             },
         }
         native_dlg.is_native_input_dialog = true
+        RemoteControl.bindView(native_dlg, {
+            block_passthrough = true,
+            ui_manager = ui,
+            screen = options.screen,
+        })
         function native_dlg:submit(override_text)
             local txt = override_text ~= nil and tostring(override_text)
                 or (type(self.getInputText) == "function" and self:getInputText() or "")
@@ -1407,6 +1517,7 @@ function ModalSheet.showTextInputDialog(opts)
         text = options.cancel_text or _("取消"),
         selected = false,
         text_scale = text_scale,
+        screen = options.screen,
         callback = function()
             dialog:cancel()
         end,
@@ -1415,6 +1526,7 @@ function ModalSheet.showTextInputDialog(opts)
         text = confirm_text,
         selected = true,
         text_scale = text_scale,
+        screen = options.screen,
         callback = function()
             dialog:submit()
         end,

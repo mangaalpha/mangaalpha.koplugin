@@ -210,6 +210,7 @@ local DashedPlaceholderBox = Theme.BaseWidget:extend{
     dash_len = 6,
     gap_len = 4,
     text_scale = 1.0,
+    screen = nil,
     radius = Theme.RADIUS,
     is_focusable = false,
     focusable = false,
@@ -222,7 +223,7 @@ function DashedPlaceholderBox:init()
     self.gap_len = math.max(1, math.floor(tonumber(self.gap_len) or 4))
     self.text_scale = Theme.clampTextScale(self.text_scale)
     self.radius = Theme.RADIUS
-    self.bg = Theme.WHITE
+    self.bg = Theme.surface(self.screen)
     self.border = Theme.BORDER_THIN
     self._size = Theme.newGeom(0, 0, self.width, self.height)
     self.dimen = self._size:copy()
@@ -237,17 +238,21 @@ function DashedPlaceholderBox:paintTo(bb, x, y)
     local ry = math.floor(y or 0)
     local w = self.width
     local h = self.height
+    local scr = self.screen
+    local surface = Theme.surface(scr)
+    local ink = Theme.ink(scr)
+    self.bg = surface
     self.dimen = Theme.newGeom(rx, ry, w, h)
 
-    Theme.paintRect(bb, rx, ry, w, h, Theme.WHITE)
+    Theme.paintRect(bb, rx, ry, w, h, surface)
 
     local step = self.dash_len + self.gap_len
     -- Top & bottom 1px dashed edges
     local dx = 0
     while dx < w do
         local seg_w = math.min(self.dash_len, w - dx)
-        Theme.paintRect(bb, rx + dx, ry, seg_w, Theme.BORDER_THIN, Theme.BLACK)
-        Theme.paintRect(bb, rx + dx, ry + h - Theme.BORDER_THIN, seg_w, Theme.BORDER_THIN, Theme.BLACK)
+        Theme.paintRect(bb, rx + dx, ry, seg_w, Theme.BORDER_THIN, ink)
+        Theme.paintRect(bb, rx + dx, ry + h - Theme.BORDER_THIN, seg_w, Theme.BORDER_THIN, ink)
         dx = dx + step
     end
 
@@ -255,16 +260,16 @@ function DashedPlaceholderBox:paintTo(bb, x, y)
     local dy = 0
     while dy < h do
         local seg_h = math.min(self.dash_len, h - dy)
-        Theme.paintRect(bb, rx, ry + dy, Theme.BORDER_THIN, seg_h, Theme.BLACK)
-        Theme.paintRect(bb, rx + w - Theme.BORDER_THIN, ry + dy, Theme.BORDER_THIN, seg_h, Theme.BLACK)
+        Theme.paintRect(bb, rx, ry + dy, Theme.BORDER_THIN, seg_h, ink)
+        Theme.paintRect(bb, rx + w - Theme.BORDER_THIN, ry + dy, Theme.BORDER_THIN, seg_h, ink)
         dy = dy + step
     end
 
     if type(self.text) == "string" and self.text ~= "" and w > 12 and h > 16 then
         local pt = Theme.scaleFont(13, self.text_scale)
         Theme.paintText(bb, rx + 4, ry + 4, w - 8, h - 8, self.text, pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surface,
             bold = false,
             align = "center",
         })
@@ -429,6 +434,7 @@ local GridCard = Theme.BaseWidget:extend{
     local_state = Theme.LOCAL_STATES.NONE,
     title_text = "",
     text_scale = 1.0,
+    screen = nil,
     on_select = nil,
     on_hold = nil,
     radius = Theme.RADIUS,
@@ -489,13 +495,18 @@ function GridCard:paintTo(bb, x, y)
     local cw = self.cover_w
     local ch = self.cover_h
     local th = self.title_h
+    local scr = self.screen
+    local surface = Theme.surface(scr)
+    local ink = Theme.ink(scr)
+    local accent_bg = Theme.accentBg(scr)
+    local accent_ink = Theme.accentInk(scr)
     self.dimen = Theme.newGeom(rx, ry, self.card_w, self.card_h)
     self.cover_rect = Theme.newGeom(rx, ry, cw, ch)
 
-    -- Element 1: 7:10 cover Blitbuffer OR 1px black dashed placeholder box
-    Theme.paintRect(bb, rx, ry, cw, ch, Theme.WHITE)
+    -- Element 1: 7:10 cover Blitbuffer OR 1px dashed placeholder box
+    Theme.paintRect(bb, rx, ry, cw, ch, surface)
     local blit_fn = Theme.getMethod(bb, "blitFrom")
-    if self.cover_bb and blit_fn then
+    if type(self.cover_bb) ~= "nil" and self.cover_bb ~= false and blit_fn then
         local get_w = Theme.getMethod(self.cover_bb, "getWidth")
         local get_h = Theme.getMethod(self.cover_bb, "getHeight")
         local src_w = get_w and get_w(self.cover_bb) or cw
@@ -507,12 +518,19 @@ function GridCard:paintTo(bb, x, y)
         local src_x = math.max(0, math.floor((src_w - draw_w) / 2))
         local src_y = math.max(0, math.floor((src_h - draw_h) / 2))
         blit_fn(bb, self.cover_bb, dst_x, dst_y, src_x, src_y, draw_w, draw_h)
-        Theme.paintBorder(bb, rx, ry, cw, ch, Theme.BORDER_THIN, Theme.BLACK)
+        -- Zero-copy in-place framebuffer invert compensation (0 B alloc; never mutate cover_bb).
+        Theme.applyMediaInvertCompensation(bb, { x = dst_x, y = dst_y, w = draw_w, h = draw_h }, scr)
+        Theme.paintBorder(bb, rx, ry, cw, ch, Theme.BORDER_THIN, ink)
     elseif self.placeholder then
+        local prev_ps = self.placeholder.screen
+        if type(scr) ~= "nil" then
+            self.placeholder.screen = scr
+        end
         self.placeholder:paintTo(bb, rx, ry)
+        self.placeholder.screen = prev_ps
     end
 
-    -- Element 2: Single compact bottom-right badge inside cover bounds
+    -- Element 2: Single compact bottom-right badge inside cover bounds (drawn AFTER invert compensation)
     if type(self.badge_text) == "string" and self.badge_text ~= "" then
         local badge_pt = Theme.scaleFont(12, self.text_scale)
         local tw, text_h = Theme.measureText(self.badge_text, badge_pt, true)
@@ -520,11 +538,11 @@ function GridCard:paintTo(bb, x, y)
         local bh = math.min(math.max(18, math.floor(ch * 0.25)), text_h + 6)
         local bx = rx + cw - bw - 3
         local by = ry + ch - bh - 3
-        Theme.paintRect(bb, bx - 1, by - 1, bw + 2, bh + 2, Theme.WHITE)
-        Theme.paintRect(bb, bx, by, bw, bh, Theme.BLACK)
+        Theme.paintRect(bb, bx - 1, by - 1, bw + 2, bh + 2, surface)
+        Theme.paintRect(bb, bx, by, bw, bh, accent_bg)
         Theme.paintText(bb, bx + 2, by, math.max(1, bw - 4), bh, self.badge_text, badge_pt, {
-            fg = Theme.WHITE,
-            bg = Theme.BLACK,
+            fg = accent_ink,
+            bg = accent_bg,
             bold = true,
             align = "center",
         })
@@ -533,10 +551,10 @@ function GridCard:paintTo(bb, x, y)
     -- Element 3: 2-line bold centered title below cover (zero progress bar, zero author, zero rating)
     if th > 0 then
         local title_pt = Theme.scaleFont(14, self.text_scale)
-        Theme.paintRect(bb, rx, ry + ch, self.card_w, th, Theme.WHITE)
+        Theme.paintRect(bb, rx, ry + ch, self.card_w, th, surface)
         Theme.paintText(bb, rx + 2, ry + ch + 3, math.max(1, self.card_w - 4), math.max(1, th - 4), self.title_text, title_pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surface,
             bold = true,
             align = "center",
             multiline = true,
@@ -544,9 +562,11 @@ function GridCard:paintTo(bb, x, y)
     end
 
     if self.focused then
-        Theme.paintBorder(bb, rx, ry, self.card_w, self.card_h, Theme.BORDER_THICK, Theme.BLACK)
+        Theme.paintBorder(bb, rx, ry, self.card_w, self.card_h, Theme.BORDER_THICK, ink)
     end
 end
+
+Widgets.GridCard = GridCard
 
 local function extractItemKey(item, idx)
     if type(item) == "table" then
@@ -581,6 +601,7 @@ local StaticGrid = Theme.BaseWidget:extend{
     items = nil,
     layout = nil,
     text_scale = 1.0,
+    screen = nil,
     on_select = nil,
     on_hold = nil,
     on_flush_dirty = nil,
@@ -631,7 +652,7 @@ function StaticGrid:freeCovers()
     local freed = {}
     if type(self._covers) == "table" then
         for key, bb in pairs(self._covers) do
-            if bb and not freed[bb] then
+            if type(bb) ~= "nil" and bb ~= false and not freed[bb] then
                 freed[bb] = true
                 Theme.safeFree(bb)
             end
@@ -641,7 +662,7 @@ function StaticGrid:freeCovers()
     if type(self.cards) == "table" then
         for i = 1, #self.cards do
             local card = self.cards[i]
-            if card and card.cover_bb then
+            if card and type(card.cover_bb) ~= "nil" and card.cover_bb ~= false then
                 if not freed[card.cover_bb] then
                     freed[card.cover_bb] = true
                     Theme.safeFree(card.cover_bb)
@@ -702,11 +723,13 @@ function StaticGrid:setItems(items, layout)
                 height = l.cover_h,
                 text = "",
                 text_scale = self.text_scale,
+                screen = self.screen,
             },
             badge_text = badge,
             local_state = local_state,
             title_text = extractItemTitle(item),
             text_scale = self.text_scale,
+            screen = self.screen,
             on_select = self.on_select,
             on_hold = self.on_hold,
         }
@@ -729,7 +752,7 @@ function StaticGrid:setCoverBlitbuffer(item_key, bb)
     end
 
     local old_bb = card.cover_bb
-    if old_bb and (not bb or old_bb ~= bb) then
+    if type(old_bb) ~= "nil" and old_bb ~= false and (type(bb) == "nil" or bb == false or old_bb ~= bb) then
         Theme.safeFree(old_bb)
     end
     card.cover_bb = bb
@@ -831,13 +854,17 @@ function StaticGrid:paintTo(bb, x, y)
     self._origin_x = rx
     self._origin_y = ry
     local sz = self:getSize()
+    local scr = self.screen
     self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
-    Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.WHITE)
+    Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.surface(scr))
 
     for i = 1, #self.cards do
         local card = self.cards[i]
         local cx, cy = self:_computeCardPosition(card.row, card.col)
+        if type(scr) ~= "nil" then
+            card.screen = scr
+        end
         card:paintTo(bb, cx, cy)
     end
 end
@@ -862,6 +889,7 @@ local EinkPagerBar = Theme.BaseWidget:extend{
     width = 600,
     height = nil,
     text_scale = 1.0,
+    screen = nil,
     on_prev = nil,
     on_next = nil,
     on_jump = nil,
@@ -879,6 +907,7 @@ function EinkPagerBar:init()
         text = _("上一页"),
         text_scale = self.text_scale,
         enabled = false,
+        screen = self.screen,
         callback = function()
             if this.page > 1 and type(this.on_prev) == "function" then
                 this.on_prev(this.page - 1, this)
@@ -890,6 +919,7 @@ function EinkPagerBar:init()
         text_scale = self.text_scale,
         enabled = true,
         bold = true,
+        screen = self.screen,
         callback = function()
             if type(this.on_jump) == "function" then
                 this.on_jump(this.page, this.total_pages, this)
@@ -900,6 +930,7 @@ function EinkPagerBar:init()
         text = _("下一页"),
         text_scale = self.text_scale,
         enabled = false,
+        screen = self.screen,
         callback = function()
             if this.page < this.total_pages and type(this.on_next) == "function" then
                 this.on_next(this.page + 1, this)
@@ -995,10 +1026,13 @@ function EinkPagerBar:paintTo(bb, x, y)
     local sz = self:getSize()
     local rx = math.floor(x or 0)
     local ry = math.floor(y or 0)
+    local scr = self.screen
+    local surface = Theme.surface(scr)
+    local ink = Theme.ink(scr)
     self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
-    Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.WHITE)
-    Theme.paintRect(bb, rx, ry, sz.w, Theme.BORDER_THIN, Theme.BLACK)
+    Theme.paintRect(bb, rx, ry, sz.w, sz.h, surface)
+    Theme.paintRect(bb, rx, ry, sz.w, Theme.BORDER_THIN, ink)
 
     local pad_x = math.floor(12 * self.text_scale + 0.5)
     local gap = 8
@@ -1008,14 +1042,17 @@ function EinkPagerBar:paintTo(bb, x, y)
     local btn_h = math.max(28, sz.h - Theme.BORDER_THIN - 12)
     local btn_y = ry + Theme.BORDER_THIN + math.floor((sz.h - Theme.BORDER_THIN - btn_h) / 2)
 
+    self.prev_button.screen = scr
     self.prev_button.width = side_w
     self.prev_button.height = btn_h
     self.prev_button:_recomputeSize()
 
+    self.page_button.screen = scr
     self.page_button.width = mid_w
     self.page_button.height = btn_h
     self.page_button:_recomputeSize()
 
+    self.next_button.screen = scr
     self.next_button.width = side_w
     self.next_button.height = btn_h
     self.next_button:_recomputeSize()

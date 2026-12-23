@@ -301,11 +301,27 @@ function Chrome:attachReader(reader)
     self:syncFromReader()
 end
 
+function Chrome:_getScreen()
+    if self.screen ~= nil then
+        return self.screen
+    end
+    if type(self.reader) == "table" then
+        if type(self.reader._getScreen) == "function" then
+            return self.reader:_getScreen()
+        end
+        if self.reader.screen ~= nil then
+            return self.reader.screen
+        end
+    end
+    local dev = self.device or Theme.safeRequire("device")
+    return (type(dev) == "table" and dev.screen) or nil
+end
+
 function Chrome:_getScreenMetrics()
     if self.reader and type(self.reader.getScreenMetrics) == "function" then
         return self.reader:getScreenMetrics()
     end
-    return Theme.getScreenMetrics(self.screen)
+    return Theme.getScreenMetrics(self:_getScreen())
 end
 
 function Chrome:_getSeriesId()
@@ -430,6 +446,7 @@ function Chrome:_buildTopBar(metrics)
     local back_btn = Theme.MonoButton:new{
         text = _("← 返回"),
         font_size = 15,
+        screen = self:_getScreen(),
         text_scale = self.text_scale,
         callback = function()
             if type(this.on_back) == "function" then
@@ -446,6 +463,7 @@ function Chrome:_buildTopBar(metrics)
         left_button = back_btn,
         right_buttons = {},
         width = metrics.w,
+        screen = self:_getScreen(),
         text_scale = self.text_scale,
     }
     self.back_button = back_btn
@@ -754,12 +772,15 @@ function Chrome:paintPageNumberBadge(bb, x, y, sw, sh, slot, total_pages)
     local bh = th + 2 * pad_y + 2
     local bx = math.floor(x + (sw - bw) / 2)
     local by = math.floor(y + sh - bh - 8)
+    local scr = self:_getScreen()
+    local surf = Theme.surface(scr)
+    local ink = Theme.ink(scr)
 
-    Theme.paintRect(bb, bx, by, bw, bh, Theme.WHITE)
-    Theme.paintBorder(bb, bx, by, bw, bh, Theme.BORDER_THIN, Theme.BLACK)
+    Theme.paintRect(bb, bx, by, bw, bh, surf)
+    Theme.paintBorder(bb, bx, by, bw, bh, Theme.BORDER_THIN, ink)
     Theme.paintText(bb, bx + 1, by + 1, bw - 2, bh - 2, text, pt, {
-        fg = Theme.BLACK,
-        bg = Theme.WHITE,
+        fg = ink,
+        bg = surf,
         bold = true,
         align = "center",
     })
@@ -1074,17 +1095,20 @@ end
 function Chrome:_paintTapZoneGuide(bb, ox, oy, sw, sh)
     local rects = self._tap_guide_rects or H.getTapZoneRects(self:_getEffectiveSettings())
     local pt = Theme.scaleFont(16, self.text_scale)
+    local scr = self:_getScreen()
+    local surf = Theme.surface(scr)
+    local ink = Theme.ink(scr)
     for i = 1, #rects do
         local r = rects[i]
         local rx = ox + math.floor(r.x * sw)
         local ry = oy + math.floor(r.y * sh)
         local rw = math.max(4, math.floor(r.w * sw))
         local rh = math.max(4, math.floor(r.h * sh))
-        Theme.paintRect(bb, rx, ry, rw, rh, Theme.WHITE)
-        Theme.paintBorder(bb, rx, ry, rw, rh, Theme.BORDER_THICK, Theme.BLACK)
+        Theme.paintRect(bb, rx, ry, rw, rh, surf)
+        Theme.paintBorder(bb, rx, ry, rw, rh, Theme.BORDER_THICK, ink)
         Theme.paintText(bb, rx + 4, ry + 4, math.max(1, rw - 8), math.max(1, rh - 8), H.actionLabel(r.action), pt, {
-            fg = Theme.BLACK,
-            bg = Theme.WHITE,
+            fg = ink,
+            bg = surf,
             bold = true,
             align = "center",
         })
@@ -1217,9 +1241,12 @@ function Chrome:paintTo(bb, x, y)
     local bottom_h = bm.bottom_h
     local bottom_y = oy + sh - bottom_h
     self._bottom_chrome_dimen = Theme.newGeom(ox, bottom_y, sw, bottom_h)
+    local scr = self:_getScreen()
+    local surf = Theme.surface(scr)
+    local ink = Theme.ink(scr)
 
-    Theme.paintRect(bb, ox, bottom_y, sw, bottom_h, Theme.WHITE)
-    Theme.paintRect(bb, ox, bottom_y, sw, Theme.BORDER_THICK, Theme.BLACK)
+    Theme.paintRect(bb, ox, bottom_y, sw, bottom_h, surf)
+    Theme.paintRect(bb, ox, bottom_y, sw, Theme.BORDER_THICK, ink)
 
     -- Paint jump bar row (weighted: outer vol buttons 1.1, -1/+1 0.7, center page readout 1.8)
     local inner_w = math.max(120, sw - 2 * pad_x)
@@ -1241,7 +1268,7 @@ function Chrome:paintTo(bb, x, y)
     end
 
     local div_y = jump_y + jump_h + pad_y
-    Theme.paintRect(bb, ox, div_y, sw, Theme.BORDER_THIN, Theme.BLACK)
+    Theme.paintRect(bb, ox, div_y, sw, Theme.BORDER_THIN, ink)
 
     -- Paint 5 equal-width bottom action buttons
     local act_y = div_y + Theme.BORDER_THIN + pad_y
@@ -1284,6 +1311,147 @@ function Chrome:onCloseWidget()
         self.active_jump_dialog:close()
     end
     self._bars_visible = false
+end
+
+-- ============================================================================
+-- Slot Loading / Reconnecting / Error Overlay (migrated from stream_reader.lua)
+-- ============================================================================
+
+function ReaderChrome.paintSlotStatusOverlay(reader, bb, ox, oy, sw, sh, slot)
+    local scale = Theme.clampTextScale(reader.text_scale)
+    local pad_x = math.max(14, math.floor(18 * scale + 0.5))
+    local pad_y = math.max(12, math.floor(16 * scale + 0.5))
+    local state = reader._slot_load_state or "loading"
+    local scr = (type(reader._getScreen) == "function") and reader:_getScreen() or reader.screen
+    local surf = Theme.surface(scr)
+    local ink = Theme.ink(scr)
+
+    if state == "error" then
+        local title = _("页面加载失败")
+        local summary = reader._slot_error_msg or reader:_sanitizeErrorMessage(reader.last_error)
+        local title_pt = Theme.scaleFont(16, scale)
+        local msg_pt = Theme.scaleFont(13, scale)
+        local btn_pt = Theme.scaleFont(14, scale)
+        local title_h = Theme.lineHeight(title_pt, true)
+        local msg_h = math.max(Theme.lineHeight(msg_pt, false) * 2, math.floor(38 * scale + 0.5))
+        local btn_h = math.max(38, math.floor(42 * scale + 0.5), Theme.lineHeight(btn_pt, true) + 14)
+
+        local box_w = math.min(sw - 32, math.max(260, math.floor(sw * 0.78)))
+        local inner_w = math.max(180, box_w - 2 * pad_x)
+        local gap_y = math.max(10, math.floor(12 * scale + 0.5))
+        local btn_gap = 10
+        local stacked = (inner_w < 300)
+        local btns_total_h = stacked and (btn_h * 2 + btn_gap) or btn_h
+        local box_h = math.min(sh - 32, pad_y + title_h + gap_y + msg_h + gap_y + btns_total_h + pad_y)
+
+        local bx = ox + math.floor((sw - box_w) / 2)
+        local by = oy + math.floor((sh - box_h) / 2)
+        reader._error_panel_dimen = Theme.newGeom(bx, by, box_w, box_h)
+
+        Theme.paintRect(bb, bx, by, box_w, box_h, surf)
+        Theme.paintBorder(bb, bx, by, box_w, box_h, Theme.BORDER_THIN, ink)
+
+        local cy = by + pad_y
+        Theme.paintText(bb, bx + pad_x, cy, inner_w, title_h, title, title_pt, {
+            fg = ink, bg = surf, bold = true, align = "center",
+        })
+        cy = cy + title_h + gap_y
+        Theme.paintText(bb, bx + pad_x, cy, inner_w, msg_h, summary, msg_pt, {
+            fg = ink, bg = surf, bold = false, align = "center",
+        })
+        cy = cy + msg_h + gap_y
+
+        local retry_btn = Theme.MonoButton:new{
+            id = "error_retry_wifi",
+            text = _("重连 Wi-Fi 并重试"),
+            font_size = 14,
+            bold = true,
+            selected = (reader._error_panel_focus_idx == 1),
+            focused = (reader._error_panel_focus_idx == 1),
+            height = btn_h,
+            text_scale = scale,
+            callback = function()
+                reader:retryCurrentSlotWithReconnect()
+            end,
+        }
+        local back_btn = Theme.MonoButton:new{
+            id = "error_return_bookshelf",
+            text = _("返回书架"),
+            font_size = 14,
+            bold = false,
+            selected = (reader._error_panel_focus_idx == 2),
+            focused = (reader._error_panel_focus_idx == 2),
+            height = btn_h,
+            text_scale = scale,
+            callback = function()
+                reader:close()
+            end,
+        }
+
+        if stacked then
+            retry_btn.width = inner_w
+            retry_btn:_recomputeSize()
+            retry_btn:paintTo(bb, bx + pad_x, cy)
+            back_btn.width = inner_w
+            back_btn:_recomputeSize()
+            back_btn:paintTo(bb, bx + pad_x, cy + btn_h + btn_gap)
+        else
+            local retry_w = math.max(120, math.floor((inner_w - btn_gap) * 0.62))
+            local back_w = math.max(80, inner_w - btn_gap - retry_w)
+            retry_btn.width = retry_w
+            retry_btn:_recomputeSize()
+            retry_btn:paintTo(bb, bx + pad_x, cy)
+            back_btn.width = back_w
+            back_btn:_recomputeSize()
+            back_btn:paintTo(bb, bx + pad_x + retry_w + btn_gap, cy)
+        end
+
+        reader._error_panel_buttons = { retry = retry_btn, back = back_btn }
+        reader._last_paint_layout = {
+            kind = "status_error",
+            rect = reader._error_panel_dimen,
+            message = summary,
+            buttons = reader._error_panel_buttons,
+            composite_allocated = false,
+        }
+        return
+    end
+
+    reader._error_panel_buttons = nil
+    reader._error_panel_dimen = nil
+
+    local msg, kind
+    if state == "reconnecting" then
+        msg = _("正在重新连接 Wi-Fi…")
+        kind = "status_reconnecting"
+    else
+        kind = "status_loading"
+        local total = reader:getTotalPages()
+        if slot and total > 0 then
+            msg = string.format(_("正在加载第 %s / %d 页…"), tostring(slot.label or slot.progress_page or 1), total)
+        else
+            msg = _("正在加载页面…")
+        end
+    end
+
+    local pt = Theme.scaleFont(15, scale)
+    local tw, th = Theme.measureText(msg, pt, true)
+    local box_w = math.min(sw - 32, math.max(200, (tw or 180) + 2 * pad_x + 4))
+    local box_h = math.max(48, (th or Theme.lineHeight(pt, true)) + 2 * pad_y + 2)
+    local bx = ox + math.floor((sw - box_w) / 2)
+    local by = oy + math.floor((sh - box_h) / 2)
+
+    Theme.paintRect(bb, bx, by, box_w, box_h, surf)
+    Theme.paintBorder(bb, bx, by, box_w, box_h, Theme.BORDER_THIN, ink)
+    Theme.paintText(bb, bx + pad_x, by + pad_y, math.max(1, box_w - 2 * pad_x), math.max(1, box_h - 2 * pad_y), msg, pt, {
+        fg = ink, bg = surf, bold = true, align = "center",
+    })
+    reader._last_paint_layout = {
+        kind = kind,
+        text = msg,
+        rect = Theme.newGeom(bx, by, box_w, box_h),
+        composite_allocated = false,
+    }
 end
 
 local drawer_kit = DrawerBlocks.build({

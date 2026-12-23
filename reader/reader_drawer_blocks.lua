@@ -170,6 +170,8 @@ local function buildButtonRowBlock(Theme)
     local ButtonRowBlock = Theme.BaseWidget:extend{
         buttons = nil,
         weights = nil,
+        header_badge = nil,
+        screen = nil,
         width = 600,
         height = nil,
         gap = 6,
@@ -192,7 +194,18 @@ local function buildButtonRowBlock(Theme)
                 h = math.max(h, self.buttons[i]:getSize().h)
             end
         end
-        self._size = Theme.newGeom(0, 0, math.max(120, math.floor(self.width or 600)), math.floor(h))
+        local badge_h, badge_gap = 0, 0
+        if type(self.header_badge) == "string" and self.header_badge ~= "" then
+            local badge_pt = Theme.scaleFont(12, self.text_scale)
+            badge_h = Theme.lineHeight(badge_pt, false) + 6
+            badge_gap = 4
+        end
+        self._btn_row_h = math.floor(h)
+        self._badge_h = badge_h
+        self._badge_gap = badge_gap
+        self._size = Theme.newGeom(
+            0, 0, math.max(120, math.floor(self.width or 600)), self._btn_row_h + badge_h + badge_gap
+        )
         self.dimen = self._size:copy()
     end
 
@@ -249,6 +262,21 @@ local function buildButtonRowBlock(Theme)
         local sz = self:getSize()
         self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
+        local cur_y = ry
+        if type(self.header_badge) == "string" and self.header_badge ~= "" and (self._badge_h or 0) > 0 then
+            local surf = (type(Theme.surface) == "function") and Theme.surface(self.screen) or Theme.WHITE
+            local ink = (type(Theme.ink) == "function") and Theme.ink(self.screen) or Theme.BLACK
+            local bh = self._badge_h
+            Theme.paintRect(bb, rx, cur_y, sz.w, bh, surf)
+            Theme.paintBorder(bb, rx, cur_y, sz.w, bh, Theme.BORDER_THIN, ink)
+            Theme.paintText(
+                bb, rx + 6, cur_y + 1, math.max(1, sz.w - 12), math.max(1, bh - 2),
+                self.header_badge, Theme.scaleFont(12, self.text_scale),
+                { fg = ink, bg = surf, bold = false, align = "left" }
+            )
+            cur_y = cur_y + bh + (self._badge_gap or 4)
+        end
+
         local n = #self.buttons
         if n == 0 then
             return
@@ -261,6 +289,7 @@ local function buildButtonRowBlock(Theme)
             total_weight = total_weight + w
         end
 
+        local btn_h = self._btn_row_h or math.max(24, sz.h - (cur_y - ry))
         local cx = rx
         for i = 1, n do
             local btn = self.buttons[i]
@@ -268,11 +297,11 @@ local function buildButtonRowBlock(Theme)
             local bw = (i == n) and math.max(24, (rx + sz.w) - cx)
                 or math.max(24, math.floor(avail * w / total_weight))
             btn.width = bw
-            btn.height = sz.h
+            btn.height = btn_h
             if type(btn._recomputeSize) == "function" then
                 btn:_recomputeSize()
             end
-            btn:paintTo(bb, cx, ry)
+            btn:paintTo(bb, cx, cur_y)
             cx = cx + bw + gap
         end
     end
@@ -290,6 +319,7 @@ local function buildSettingOptionBlock(Theme, tr)
         show_reset = false,
         on_choose = nil,
         on_reset = nil,
+        screen = nil,
         width = 600,
         text_scale = 1.0,
         is_focusable = false,
@@ -398,8 +428,10 @@ local function buildSettingOptionBlock(Theme, tr)
         local sz = self:getSize()
         self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
-        Theme.paintRect(bb, rx, ry, sz.w, sz.h, Theme.WHITE)
-        Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, Theme.BLACK)
+        local surf = (type(Theme.surface) == "function") and Theme.surface(self.screen) or Theme.WHITE
+        local ink = (type(Theme.ink) == "function") and Theme.ink(self.screen) or Theme.BLACK
+        Theme.paintRect(bb, rx, ry, sz.w, sz.h, surf)
+        Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, ink)
 
         local pad_x = math.floor(10 * self.text_scale + 0.5)
         local gap = 6
@@ -430,14 +462,14 @@ local function buildSettingOptionBlock(Theme, tr)
             local gap_y = 4
             local top_y = ry + math.max(2, math.floor((sz.h - (th + sh + gap_y)) / 2))
             Theme.paintText(bb, rx + pad_x, top_y, text_w, th, self.title, title_pt, {
-                fg = Theme.BLACK, bg = Theme.WHITE, bold = true, align = "left",
+                fg = ink, bg = surf, bold = true, align = "left",
             })
             Theme.paintText(bb, rx + pad_x, top_y + th + gap_y, text_w, sh, self.subtitle, sub_pt, {
-                fg = Theme.BLACK, bg = Theme.WHITE, bold = false, align = "left",
+                fg = ink, bg = surf, bold = false, align = "left",
             })
         else
             Theme.paintText(bb, rx + pad_x, ry, text_w, sz.h, self.title, title_pt, {
-                fg = Theme.BLACK, bg = Theme.WHITE, bold = true, align = "left",
+                fg = ink, bg = surf, bold = true, align = "left",
             })
         end
     end
@@ -801,12 +833,14 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             local this = self
             local current_val = D.resolveEffectiveValue(key, eff)
             local show_reset = self:_isSeriesKeyOverridden(key, overrides)
+            local scr = type(self._getScreen) == "function" and self:_getScreen() or self.screen
             return SettingOptionBlock:new{
                 key = key,
                 title = title,
                 subtitle = self:_makeScopeSubtitle(key, overrides),
                 value_label = D.findOptionLabel(options, current_val),
                 show_reset = show_reset,
+                screen = scr,
                 width = inner_w,
                 text_scale = self.text_scale,
                 on_choose = function()
@@ -968,6 +1002,38 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             return { tab_bar, scope_bar }
         end
 
+        function Chrome:formatOffloadStatusBadge(eff, is_color_override)
+            local OffloadClient = Theme.safeRequire("reader.offload_client")
+            local api_client = self.api_client or (type(self.reader) == "table" and self.reader.api_client or nil)
+            local page_source = type(self.reader) == "table" and self.reader.page_source or nil
+            local caps = (type(OffloadClient) == "table" and type(OffloadClient.resolveClientCapabilities) == "function")
+                and OffloadClient.resolveClientCapabilities(api_client, page_source)
+                or { offload_enabled = false }
+            local cfg = (type(OffloadClient) == "table" and type(OffloadClient.normalizeOffloadConfig) == "function")
+                and OffloadClient.normalizeOffloadConfig(type(eff) == "table" and eff.server_offload or nil)
+                or { mode = "auto" }
+            if caps.offload_enabled ~= true then
+                return tr("服务端算力卸载：未开启（本机渲染）")
+            end
+            if cfg.mode == "off" then
+                return tr("服务端算力卸载：已关闭（本机渲染）")
+            end
+            local is_color = (is_color_override ~= nil) and (is_color_override == true)
+                or D.hasColorScreen(Theme, self.device)
+            local grayscale = D.resolveEffectiveValue("grayscale_mode", eff) == true
+            if cfg.mode == "auto" then
+                local auto_lbl = (is_color and not grayscale) and tr("平衡") or tr("锐利黑白")
+                return string.format("%s：%s（%s）", tr("服务端算力卸载"), tr("自动"), auto_lbl)
+            end
+            local mode_labels = {
+                crisp_bw = tr("锐利黑白"),
+                balanced = tr("平衡"),
+                fast = tr("极速"),
+                custom = tr("自定义"),
+            }
+            return string.format("%s：%s", tr("服务端算力卸载"), mode_labels[cfg.mode] or tostring(cfg.mode))
+        end
+
         function Chrome:buildSettingsTabBlocks(tab_idx, inner_w)
             local eff, overrides = self:_getEffectiveSettings()
             local w = inner_w or math.max(240, self:_getScreenMetrics().w - 28)
@@ -1049,12 +1115,19 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             end
 
             -- Tab 2: 色彩滤镜
+            local is_color_screen = D.hasColorScreen(Theme, self.device)
+            local offload_badge = self:formatOffloadStatusBadge(eff, is_color_screen)
+            self._last_offload_badge_text = offload_badge
+            local scr = type(self._getScreen) == "function" and self:_getScreen() or self.screen
             local lvl_en = D.resolveEffectiveValue("levels_enabled", eff) == true
             local lvl_blk = tonumber(D.resolveEffectiveValue("levels_black_point", eff))
             local lvl_wht = tonumber(D.resolveEffectiveValue("levels_white_point", eff))
             local lvl_gam = tonumber(D.resolveEffectiveValue("levels_gamma", eff))
             local presets_row = ButtonRowBlock:new{
                 key = "levels_presets",
+                header_badge = offload_badge,
+                offload_badge_text = offload_badge,
+                screen = scr,
                 width = w,
                 text_scale = self.text_scale,
                 weights = { 1, 1.5 },
@@ -1092,7 +1165,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             }
 
             -- Grayscale toggle ONLY shown on color e-ink screens (Device:hasColorScreen() == true).
-            if D.hasColorScreen(Theme, self.device) then
+            if is_color_screen then
                 color_blocks[#color_blocks + 1] = self:_buildToggleBlock(
                     "grayscale_mode",
                     tr("灰度模式"),
