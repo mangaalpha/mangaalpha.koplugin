@@ -291,6 +291,79 @@ describe("3-tier RAM adaptation & Linux cgroup v2/v1 awareness (WP-K2)", functio
         assert.are.equal("fallback", fallback.source)
     end)
 
+    it("walks cgroup v1 nested :memory: and multi-controller :cpu,memory: slices upward taking min < 2^60", function()
+        local v1_root = tmp_dir .. "/sys_cgroup_v1_mem"
+        local proc_cg = tmp_dir .. "/proc_self_cgroup_v1"
+        local meminfo_file = tmp_dir .. "/proc_meminfo_v1"
+
+        writeFile(meminfo_file, "MemTotal:       8388608 kB\n") -- 8192 MiB host
+
+        -- Case 1: Single memory controller line (4:memory:/user.slice/user-1000.slice/session-2.scope)
+        -- Leaf is unlimited (>= 2^60), parent is 512 MiB, grandparent is 192 MiB, root is 1024 MiB -> picks 192 MiB!
+        writeFile(
+            proc_cg,
+            "11:pids:/user.slice/user-1000.slice\n"
+                .. "6:memory_other:/should_ignore\n"
+                .. "4:memory:/user.slice/user-1000.slice/session-2.scope\n"
+        )
+        writeFile(v1_root .. "/memory.limit_in_bytes", tostring(1024 * 1048576) .. "\n")
+        writeFile(v1_root .. "/user.slice/memory.limit_in_bytes", tostring(192 * 1048576) .. "\n")
+        writeFile(v1_root .. "/user.slice/user-1000.slice/memory.limit_in_bytes", tostring(512 * 1048576) .. "\n")
+        writeFile(
+            v1_root .. "/user.slice/user-1000.slice/session-2.scope/memory.limit_in_bytes",
+            "9223372036854771712\n"
+        )
+
+        local nested = RenderSlots.detectRamTier({
+            ignore_env = true,
+            proc_cgroup_path = proc_cg,
+            cgroup_v1_memory_root = v1_root,
+            meminfo_path = meminfo_file,
+        })
+        assert.are.equal("ultra_low", nested.tier)
+        assert.are.equal(192, nested.effective_ram_mb)
+        assert.are.equal(192, nested.cgroup_limit_mb)
+        assert.are.equal(8192, nested.meminfo_ram_mb)
+        assert.are.equal("cgroup_v1", nested.source)
+        assert.is_true(nested.is_ultra_low_ram)
+        assert.are.equal(1, nested.max_workers)
+
+        -- Case 2: Multi-controller line (8:cpu,memory:/kubepods/burstable/pod42) with leaf cap 256 MiB < parent 512 MiB
+        writeFile(
+            proc_cg,
+            "1:name=systemd:/kubepods/burstable/pod42\n"
+                .. "8:cpu,memory:/kubepods/burstable/pod42\n"
+        )
+        writeFile(v1_root .. "/kubepods/memory.limit_in_bytes", "1152921504606846976\n") -- exact 2^60 -> ignored
+        writeFile(v1_root .. "/kubepods/burstable/memory.limit_in_bytes", tostring(512 * 1048576) .. "\n")
+        writeFile(v1_root .. "/kubepods/burstable/pod42/memory.limit_in_bytes", tostring(256 * 1048576) .. "\n")
+
+        local kube = RenderSlots.detectRamTier({
+            ignore_env = true,
+            proc_cgroup_path = proc_cg,
+            cgroup_v1_memory_root = v1_root,
+            meminfo_path = meminfo_file,
+        })
+        assert.are.equal("ultra_low", kube.tier)
+        assert.are.equal(256, kube.effective_ram_mb)
+        assert.are.equal(256, kube.cgroup_limit_mb)
+        assert.are.equal("cgroup_v1", kube.source)
+
+        -- Case 3: When MemTotal (200 MiB) is smaller than cgroup v1 slice limit (256 MiB), min() picks MemTotal
+        writeFile(meminfo_file, "MemTotal:       204800 kB\n") -- 200 MiB
+        local mem_smaller = RenderSlots.detectRamTier({
+            ignore_env = true,
+            proc_cgroup_path = proc_cg,
+            cgroup_v1_memory_root = v1_root,
+            meminfo_path = meminfo_file,
+        })
+        assert.are.equal("ultra_low", mem_smaller.tier)
+        assert.are.equal(200, mem_smaller.effective_ram_mb)
+        assert.are.equal(256, mem_smaller.cgroup_limit_mb)
+        assert.are.equal(200, mem_smaller.meminfo_ram_mb)
+        assert.are.equal("meminfo", mem_smaller.source)
+    end)
+
     it("prioritizes KOREADER_SIM_RAM_MB over cgroup and /proc/meminfo", function()
         local meminfo_file = tmp_dir .. "/proc_meminfo"
         writeFile(meminfo_file, "MemTotal:       4194304 kB\n") -- 4096 MiB

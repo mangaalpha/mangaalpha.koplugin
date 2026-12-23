@@ -855,6 +855,8 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import select
+import shutil
 import subprocess
 import sys
 import time
@@ -867,6 +869,10 @@ e2e_lua = sys.argv[5]
 plugin_zip = sys.argv[6]
 sudo_mode = sys.argv[7]
 
+caller_uid = os.getuid()
+caller_gid = os.getgid()
+bash_bin = shutil.which("bash") or "/bin/bash"
+
 TIERS = (
     ("ultra_low_1c_160m", "0", 160, "ultra_low"),
     ("low_1c_320m", "0", 320, "low"),
@@ -874,12 +880,37 @@ TIERS = (
 )
 
 
-def find_exact_scope_cgroup(pid: int, expected_scope: str) -> Path | None:
+def systemd_run_supports_uid() -> bool:
+    try:
+        res = subprocess.run(
+            ["systemd-run", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        help_txt = (res.stdout or "") + "\n" + (res.stderr or "")
+        return "--uid=" in help_txt and "--gid=" in help_txt
+    except OSError:
+        return False
+
+
+has_systemd_uid = systemd_run_supports_uid()
+
+
+def find_exact_scope_cgroup(pid: int, expected_scope: str, extra_rel: str | None = None) -> Path | None:
     """Exact .scope cgroup v2 resolution (ported from fake-komga-115 @ 1307c5c).
     NEVER falls back to reading a parent slice."""
     cg_root = Path("/sys/fs/cgroup")
     uid = os.getuid()
     candidates: list[Path] = []
+
+    if extra_rel:
+        rel_clean = extra_rel.lstrip("/")
+        if rel_clean:
+            p_extra = cg_root / rel_clean
+            candidates.append(p_extra)
+            if p_extra.name != expected_scope:
+                candidates.append(p_extra.parent / expected_scope)
 
     proc_cg = Path(f"/proc/{pid}/cgroup")
     try:
@@ -927,6 +958,22 @@ def read_oom_kill(cg_dir: Path) -> int:
     return 0
 
 
+# Runs INSIDE the .scope cgroup to keep it alive after guest exit / OOM kill
+# until the parent finishes its final memory.peak & memory.events sample.
+SCOPE_WRAPPER_SH = (
+    'cd "$1" || exit 127\n'
+    'set +e\n'
+    '"$4" "$5"\n'
+    'rc=$?\n'
+    'cg_rel=""\n'
+    'if [ -r /proc/self/cgroup ]; then\n'
+    '  cg_rel="$(awk -F: \'$1=="0"{print $3; exit}\' /proc/self/cgroup 2>/dev/null || true)"\n'
+    'fi\n'
+    'printf \'%s\\t%s\\n\' "$rc" "$cg_rel" > "$2" 2>/dev/null || true\n'
+    'read -r -t 10 _ < "$3" 2>/dev/null || true\n'
+    'exit "$rc"\n'
+)
+
 tier_results: dict[str, dict] = {}
 all_ok = True
 
@@ -937,8 +984,9 @@ for tier_name, cpus, cap_mb, expected_tier in TIERS:
     unit_base = f"ma-hv-{tier_name}-{os.getpid()}-{int(time.time())}"
     expected_scope = f"{unit_base}.scope"
 
-    env = dict(os.environ)
-    env.update({
+    base_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    ld_library_path = f"{ko_root}/libs:{ko_root}/common:{ko_root}" + (f":{base_ld}" if base_ld else "")
+    tier_env_updates = {
         "SDL_VIDEODRIVER": "dummy",
         "SDL_VIDEO_DRIVER": "dummy",
         "SDL_AUDIODRIVER": "dummy",
@@ -946,8 +994,7 @@ for tier_name, cpus, cap_mb, expected_tier in TIERS:
         "KO_DONT_GRAB_KEYS": "1",
         "KO_HEADLESS": "1",
         "KOREADER_ROOT": str(ko_root),
-        "LD_LIBRARY_PATH": f"{ko_root}/libs:{ko_root}/common:{ko_root}"
-                           + (f":{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else ""),
+        "LD_LIBRARY_PATH": ld_library_path,
         "LUA_PATH": f"./?.lua;{ko_root}/?.lua;{ko_root}/common/?.lua;{ko_root}/frontend/?.lua;{ko_root}/ffi/?.lua;;",
         "LUA_CPATH": f"./?.so;{ko_root}/common/?.so;{ko_root}/libs/?.so;;",
         "KOREADER_HEADLESS_PROFILE": "kobo-aura-one-78",
@@ -970,19 +1017,58 @@ for tier_name, cpus, cap_mb, expected_tier in TIERS:
         "MA_E2E_OUT_DIR": str(tier_out),
         "MA_E2E_EXPECTED_RAM_TIER": expected_tier,
         "MA_E2E_IS_SYNTHETIC": "1" if ready_meta.get("is_synthetic") else "0",
-    })
+    }
     if ready_meta.get("special_geom_book_id"):
-        env["MA_E2E_SPECIAL_GEOM_BOOK_ID"] = ready_meta["special_geom_book_id"]
+        tier_env_updates["MA_E2E_SPECIAL_GEOM_BOOK_ID"] = ready_meta["special_geom_book_id"]
+
+    env = dict(os.environ)
+    env.update(tier_env_updates)
+
+    env_kv = [f"{k}={v}" for k, v in tier_env_updates.items()]
+    for passthrough_k in ("PATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "LANG", "LC_ALL"):
+        if env.get(passthrough_k):
+            env_kv.append(f"{passthrough_k}={env[passthrough_k]}")
+
+    done_fifo = tier_out / f".scope_done_{os.getpid()}.fifo"
+    release_fifo = tier_out / f".scope_release_{os.getpid()}.fifo"
+    for fp in (done_fifo, release_fifo):
+        try:
+            fp.unlink()
+        except FileNotFoundError:
+            pass
+        os.mkfifo(fp, 0o600)
+
+    inner_cmd = [
+        "env",
+        *env_kv,
+        bash_bin, "-c", SCOPE_WRAPPER_SH, "ma-scope-wrapper",
+        str(ko_root), str(done_fifo), str(release_fifo), luajit_bin, e2e_lua,
+    ]
 
     if sudo_mode == "sudo":
-        cmd = [
-            "sudo", "-n", "-E", "systemd-run", "--scope",
-            f"--unit={unit_base}",
-            "-p", f"MemoryMax={cap_mb}M",
-            "-p", "MemorySwapMax=0",
-            "-p", f"AllowedCPUs={cpus}",
-            "--", luajit_bin, e2e_lua,
-        ]
+        if has_systemd_uid:
+            cmd = [
+                "sudo", "-n", "systemd-run", "--scope",
+                f"--unit={unit_base}",
+                "-p", f"MemoryMax={cap_mb}M",
+                "-p", "MemorySwapMax=0",
+                "-p", f"AllowedCPUs={cpus}",
+                f"--uid={caller_uid}",
+                f"--gid={caller_gid}",
+                "--",
+                *inner_cmd,
+            ]
+        else:
+            cmd = [
+                "sudo", "-n", "-E", "systemd-run", "--scope",
+                f"--unit={unit_base}",
+                "-p", f"MemoryMax={cap_mb}M",
+                "-p", "MemorySwapMax=0",
+                "-p", f"AllowedCPUs={cpus}",
+                "--",
+                "sudo", "-n", "-E", "-u", f"#{caller_uid}", "-g", f"#{caller_gid}",
+                *inner_cmd,
+            ]
     elif sudo_mode == "root":
         cmd = [
             "systemd-run", "--scope",
@@ -990,7 +1076,8 @@ for tier_name, cpus, cap_mb, expected_tier in TIERS:
             "-p", f"MemoryMax={cap_mb}M",
             "-p", "MemorySwapMax=0",
             "-p", f"AllowedCPUs={cpus}",
-            "--", luajit_bin, e2e_lua,
+            "--",
+            *inner_cmd,
         ]
     else:
         cmd = [
@@ -999,7 +1086,8 @@ for tier_name, cpus, cap_mb, expected_tier in TIERS:
             "-p", f"MemoryMax={cap_mb}M",
             "-p", "MemorySwapMax=0",
             "-p", f"AllowedCPUs={cpus}",
-            "--", luajit_bin, e2e_lua,
+            "--",
+            *inner_cmd,
         ]
 
     print(f"[resource-matrix] Running {tier_name}: cpus={cpus} mem_max={cap_mb}M expected_tier={expected_tier}")
@@ -1009,32 +1097,92 @@ for tier_name, cpus, cap_mb, expected_tier in TIERS:
     oom_kill = 0
     matched_scope_path: str | None = None
 
-    with log_path.open("w", encoding="utf-8") as lfh:
-        proc = subprocess.Popen(cmd, cwd=str(ko_root), env=env, stdout=lfh, stderr=subprocess.STDOUT)
-        cg_dir: Path | None = None
-        while proc.poll() is None:
-            if cg_dir is None or not cg_dir.is_dir():
-                cg_dir = find_exact_scope_cgroup(proc.pid, expected_scope)
-                if cg_dir is not None:
-                    matched_scope_path = str(cg_dir)
-            if cg_dir is not None and cg_dir.is_dir():
-                p = read_int_file(cg_dir / "memory.peak")
-                if p is None:
-                    p = read_int_file(cg_dir / "memory.current")
-                if p is not None and p > peak_bytes:
-                    peak_bytes = p
-                ok_cnt = read_oom_kill(cg_dir)
-                if ok_cnt > oom_kill:
-                    oom_kill = ok_cnt
-            time.sleep(0.05)
-        exit_code = proc.wait()
-        if cg_dir is not None and cg_dir.is_dir():
-            p = read_int_file(cg_dir / "memory.peak")
-            if p is not None and p > peak_bytes:
-                peak_bytes = p
-            ok_cnt = read_oom_kill(cg_dir)
-            if ok_cnt > oom_kill:
-                oom_kill = ok_cnt
+    done_fd = os.open(str(done_fifo), os.O_RDWR | os.O_NONBLOCK)
+    release_fd = os.open(str(release_fifo), os.O_RDWR | os.O_NONBLOCK)
+    done_buf = b""
+    handshake_received = False
+    reported_cg_rel: str | None = None
+
+    try:
+        with log_path.open("w", encoding="utf-8") as lfh:
+            proc = subprocess.Popen(cmd, cwd=str(ko_root), env=env, stdout=lfh, stderr=subprocess.STDOUT)
+            sample_state: dict[str, object] = {
+                "cg_dir": None,
+                "matched_scope_path": None,
+                "peak_bytes": 0,
+                "oom_kill": 0,
+            }
+
+            def sample_cgroup(extra_rel: str | None = None) -> None:
+                cur_cg = sample_state["cg_dir"]
+                if not isinstance(cur_cg, Path) or not cur_cg.is_dir():
+                    cur_cg = find_exact_scope_cgroup(proc.pid, expected_scope, extra_rel=extra_rel)
+                    sample_state["cg_dir"] = cur_cg
+                    if cur_cg is not None:
+                        sample_state["matched_scope_path"] = str(cur_cg)
+                if isinstance(cur_cg, Path) and cur_cg.is_dir():
+                    p = read_int_file(cur_cg / "memory.peak")
+                    if p is None:
+                        p = read_int_file(cur_cg / "memory.current")
+                    if p is not None and p > int(sample_state["peak_bytes"]):
+                        sample_state["peak_bytes"] = p
+                    ok_cnt = read_oom_kill(cur_cg)
+                    if ok_cnt > int(sample_state["oom_kill"]):
+                        sample_state["oom_kill"] = ok_cnt
+
+            while proc.poll() is None:
+                sample_cgroup(reported_cg_rel)
+                if not handshake_received:
+                    rlist, _, _ = select.select([done_fd], [], [], 0.05)
+                    if rlist:
+                        try:
+                            chunk = os.read(done_fd, 4096)
+                            if chunk:
+                                done_buf += chunk
+                        except BlockingIOError:
+                            pass
+                        if b"\n" in done_buf:
+                            line_str = done_buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+                            parts = line_str.split("\t", 1)
+                            if len(parts) == 2 and parts[1].strip():
+                                reported_cg_rel = parts[1].strip()
+                            # Authoritative final sample while wrapper still keeps .scope alive.
+                            sample_cgroup(reported_cg_rel)
+                            handshake_received = True
+                            try:
+                                os.write(release_fd, b"go\n")
+                            except OSError:
+                                pass
+                else:
+                    time.sleep(0.02)
+
+            exit_code = proc.wait()
+            if not handshake_received:
+                try:
+                    chunk = os.read(done_fd, 4096)
+                    if chunk:
+                        done_buf += chunk
+                        if b"\n" in done_buf:
+                            parts = done_buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").split("\t", 1)
+                            if len(parts) == 2 and parts[1].strip():
+                                reported_cg_rel = parts[1].strip()
+                except OSError:
+                    pass
+            sample_cgroup(reported_cg_rel)
+            matched_scope_path = sample_state["matched_scope_path"]
+            peak_bytes = int(sample_state["peak_bytes"])
+            oom_kill = int(sample_state["oom_kill"])
+    finally:
+        for fd_num in (done_fd, release_fd):
+            try:
+                os.close(fd_num)
+            except OSError:
+                pass
+        for fp in (done_fifo, release_fifo):
+            try:
+                fp.unlink()
+            except OSError:
+                pass
 
     elapsed = round(time.monotonic() - t0, 3)
 

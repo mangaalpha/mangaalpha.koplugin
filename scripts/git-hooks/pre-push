@@ -171,13 +171,15 @@ print(m.group(1).strip() if m else "")
       exit 1
     fi
     echo "[pre-push] [Lock 4] Verifying GitHub Actions ci.yml Attempt-1 green on main for ${TAG_COMMIT_SHA}..."
-    CI_JSON="$(gh api "repos/mangaalpha/mangaalpha.koplugin/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT_SHA}&branch=main")"
-    CI_JSON="${CI_JSON}" python3 - "${TAG_COMMIT_SHA}" <<'PY'
+    REPO_SLUG="${KO_PREPUSH_REPO_SLUG:-mangaalpha/mangaalpha.koplugin}"
+    CI_JSON="$(gh api "repos/${REPO_SLUG}/actions/workflows/ci.yml/runs?head_sha=${TAG_COMMIT_SHA}&branch=main")"
+    CI_JSON="${CI_JSON}" python3 - "${TAG_COMMIT_SHA}" "${REPO_SLUG}" <<'PY'
 import json
 import os
 import sys
 
 expected_sha = sys.argv[1].strip().lower()
+expected_slug = sys.argv[2].strip().lower()
 try:
     payload = json.loads(os.environ.get("CI_JSON", ""))
 except json.JSONDecodeError as exc:
@@ -195,21 +197,36 @@ sha_runs = [
     and str(r.get("head_sha", "")).lower() == expected_sha
 ]
 
+
+def _matches_main_repo_event(run: dict) -> bool:
+    if "event" in run and run.get("event") not in ("push", "workflow_dispatch"):
+        return False
+    head_repo = run.get("head_repository")
+    if isinstance(head_repo, dict) and head_repo.get("full_name"):
+        if str(head_repo.get("full_name")).strip().lower() != expected_slug:
+            return False
+    return True
+
+
 # Real GitHub Actions API responses always include "head_branch" (and we query &branch=main);
 # only treat omitted head_branch keys as main-filtered when every matching run omits the key
 # (preserves compatibility with minimal legacy mock payloads).
 has_branch_field = any("head_branch" in r for r in sha_runs)
 if has_branch_field:
-    main_runs = [r for r in sha_runs if str(r.get("head_branch", "")) == "main"]
+    branch_runs = [r for r in sha_runs if str(r.get("head_branch", "")) == "main"]
 else:
-    main_runs = sha_runs
+    branch_runs = sha_runs
+
+main_runs = [r for r in branch_runs if _matches_main_repo_event(r)]
 
 if not main_runs:
     if sha_runs:
         branches = sorted({str(r.get("head_branch")) for r in sha_runs})
+        events = sorted({str(r.get("event")) for r in sha_runs if "event" in r})
         print(
-            f"[pre-push BLOCKED] [Lock 4] No main-branch ci.yml run found for commit {expected_sha} "
-            f"(only found head_branch={branches}); non-main runs cannot satisfy Lock 4.",
+            f"[pre-push BLOCKED] [Lock 4] No main-branch push/workflow_dispatch ci.yml run found for commit "
+            f"{expected_sha} in {expected_slug} (found head_branch={branches}, events={events}); "
+            f"non-main or fork PR runs cannot satisfy Lock 4.",
             file=sys.stderr,
         )
     else:

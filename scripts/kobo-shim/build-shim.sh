@@ -160,7 +160,10 @@ build_arm_hf() {
     elif command -v clang >/dev/null 2>&1; then
         local sysroot="${ARM_SYSROOT:-}"
         if [[ -z "$sysroot" ]]; then
-            for cand in /usr/arm-linux-gnueabihf /opt/arm-linux-gnueabihf/sysroot; do
+            for cand in \
+                "$HOME/.local/share/kobo-armv7-env/sysroot" \
+                /usr/arm-linux-gnueabihf \
+                /opt/arm-linux-gnueabihf/sysroot; do
                 if [[ -d "$cand" ]]; then
                     sysroot="$cand"
                     break
@@ -174,6 +177,9 @@ build_arm_hf() {
         fi
         cmd=(clang -std=gnu99 --target=arm-linux-gnueabihf "--sysroot=$sysroot"
              -shared -fPIC -O2 -Wall -Wextra -Werror -march=armv7-a -mfloat-abi=hard)
+        if [[ -d "$sysroot/usr/include/arm-linux-gnueabihf" ]]; then
+            cmd+=(-isystem "$sysroot/usr/include/arm-linux-gnueabihf")
+        fi
     else
         echo "ERROR: no ARMv7 hard-float cross-compiler found (tried ARM_CC, arm-linux-gnueabihf-gcc, clang)." >&2
         exit 1
@@ -195,7 +201,10 @@ build_arm_softfp() {
     elif command -v clang >/dev/null 2>&1; then
         local sysroot="${ARM_SYSROOT:-}"
         if [[ -z "$sysroot" ]]; then
-            for cand in /usr/arm-linux-gnueabi /opt/arm-linux-gnueabi/sysroot; do
+            for cand in \
+                "$HOME/.local/share/kobo-armv7-env/sysroot-armel" \
+                /usr/arm-linux-gnueabi \
+                /opt/arm-linux-gnueabi/sysroot; do
                 if [[ -d "$cand" ]]; then
                     sysroot="$cand"
                     break
@@ -209,6 +218,9 @@ build_arm_softfp() {
         fi
         cmd=(clang -std=gnu99 --target=arm-linux-gnueabi "--sysroot=$sysroot"
              -shared -fPIC -O2 -Wall -Wextra -Werror -march=armv7-a -mfloat-abi=softfp)
+        if [[ -d "$sysroot/usr/include/arm-linux-gnueabi" ]]; then
+            cmd+=(-isystem "$sysroot/usr/include/arm-linux-gnueabi")
+        fi
     else
         echo "ERROR: no ARMv7 soft-float cross-compiler found (tried ARM_CC, arm-linux-gnueabi-gcc, clang)." >&2
         exit 1
@@ -315,6 +327,18 @@ int main(void) {
         (void)open("/mnt/base-us/forbidden.txt", O_RDONLY);
         return 0; /* Should never be reached when KO_SHIM_FORBID_BASE_US_FATAL=1 */
     }
+    if (strcmp(mode, "base_us_fatal_remove") == 0) {
+        (void)remove("/mnt/base-us/x");
+        return 0;
+    }
+    if (strcmp(mode, "base_us_fatal_rename") == 0) {
+        (void)rename("/mnt/base-us/a", "/mnt/base-us/b");
+        return 0;
+    }
+    if (strcmp(mode, "base_us_fatal_rmdir") == 0) {
+        (void)rmdir("/mnt/base-us/d");
+        return 0;
+    }
 
     if (strcmp(mode, "virtual_sandbox") == 0) {
         FILE *fp = fopen("/proc/usid", "r");
@@ -334,12 +358,39 @@ int main(void) {
         int sfd = open("/mnt/us/probe.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (sfd < 0 || write(sfd, "ok", 2) != 2) { perror("sandbox /mnt/us"); return 1; }
         close(sfd);
+        if (remove("/mnt/us/probe.txt") != 0) {
+            perror("sandbox remove /mnt/us/probe.txt");
+            return 1;
+        }
+        int afd = open("/mnt/us/a.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (afd < 0 || write(afd, "atomic-ok", 9) != 9) { perror("sandbox /mnt/us/a.tmp"); return 1; }
+        close(afd);
+        if (rename("/mnt/us/a.tmp", "/mnt/us/a.lua") != 0) {
+            perror("sandbox rename /mnt/us/a.tmp -> a.lua");
+            return 1;
+        }
+        if (mkdir("/mnt/us/sub_rm", 0755) != 0 || rmdir("/mnt/us/sub_rm") != 0) {
+            perror("sandbox mkdir/rmdir /mnt/us/sub_rm");
+            return 1;
+        }
         if (open("/mnt/base-us/trap.txt", O_RDONLY) != -1 || errno != EACCES) {
             fprintf(stderr, "base-us open not blocked\n");
             return 1;
         }
         if (opendir("/mnt/base-us") != NULL || errno != EACCES) {
             fprintf(stderr, "base-us opendir not blocked\n");
+            return 1;
+        }
+        if (remove("/mnt/base-us/x") != -1 || errno != EACCES) {
+            fprintf(stderr, "base-us remove not blocked\n");
+            return 1;
+        }
+        if (rename("/mnt/base-us/a", "/mnt/base-us/b") != -1 || errno != EACCES) {
+            fprintf(stderr, "base-us rename not blocked\n");
+            return 1;
+        }
+        if (rmdir("/mnt/base-us/d") != -1 || errno != EACCES) {
+            fprintf(stderr, "base-us rmdir not blocked\n");
             return 1;
         }
         return 0;
@@ -391,6 +442,22 @@ int main(void) {
         int cfd = open("/proc/hwtcon/cmd", O_WRONLY | O_CLOEXEC);
         if (cfd < 0 || write(cfd, "fiti_power 1", 12) != 12) { perror("/proc/hwtcon/cmd"); return 1; }
         close(cfd);
+
+        /* Regression: fopen("/proc/hwtcon/cmd") -> fputs -> fclose MUST NOT leak fd tracking to next real file */
+        FILE *hfp = fopen("/proc/hwtcon/cmd", "w");
+        if (!hfp) { perror("fopen /proc/hwtcon/cmd"); return 1; }
+        if (fputs("fiti_power 1\n", hfp) == EOF) { perror("fputs /proc/hwtcon/cmd"); fclose(hfp); return 1; }
+        if (fclose(hfp) != 0) { perror("fclose /proc/hwtcon/cmd"); return 1; }
+        const char *reg_out = getenv("TEST_REAL_OUT_FILE");
+        if (!reg_out) { fprintf(stderr, "missing TEST_REAL_OUT_FILE\n"); return 1; }
+        int rfd = open(reg_out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (rfd < 0 || write(rfd, "REAL_FILE_BYTES_OK", 18) != 18) {
+            perror("write regular file after hwtcon fclose");
+            if (rfd >= 0) close(rfd);
+            return 1;
+        }
+        close(rfd);
+
         struct hwtcon_upd upd = {0, 0, var.xres, var.yres, 10, 1, 9, 1, 0x102};
         uint32_t sub = 9;
         struct { uint32_t m; uint32_t c; } w = {9, 1};
@@ -401,6 +468,23 @@ int main(void) {
             return 1;
         }
     } else if (strcmp(mode, "sunxi") == 0) {
+        /* Regression: 64-bit host handling 32-bit ION_IOC_ALLOC ioctl (size=20 -> 0xc0144900) */
+        int ifd = open("/dev/ion", O_RDONLY | O_CLOEXEC);
+        if (ifd < 0) { perror("open /dev/ion"); return 1; }
+        struct {
+            size_t len;
+            size_t align;
+            uint32_t heap_id_mask;
+            uint32_t flags;
+            int32_t handle;
+        } ion_a = { (size_t)var.xres * var.yres, 4096U, 1U, 0U, 0 };
+        if (ioctl(ifd, 0xc0144900UL, &ion_a) != 0 || ion_a.handle != 1) {
+            fprintf(stderr, "ION_IOC_ALLOC 32-bit ioctl handle writeback failed (handle=%d)\n", ion_a.handle);
+            close(ifd);
+            return 1;
+        }
+        close(ifd);
+
         int dfd = open("/dev/disp", O_RDONLY | O_CLOEXEC);
         if (dfd < 0) { perror("open /dev/disp"); return 1; }
         if (ioctl(dfd, 0x07UL, NULL) != (int)var.xres ||
@@ -454,6 +538,7 @@ EOF
     done
 
     TEST_CASE=hwtcon \
+    TEST_REAL_OUT_FILE="$workdir/after_hwtcon_fclose.txt" \
     KO_SHIM_DEVICE_FLAVOR=kobo_monza \
     KO_SHIM_WIDTH=64 \
     KO_SHIM_HEIGHT=48 \
@@ -477,25 +562,27 @@ EOF
 
     mkdir -p "$workdir/sb_mnt_us"
     TEST_CASE=virtual_sandbox \
-    KO_SHIM_DEVICE_FLAVOR=kindle_scribe \
-    KO_SHIM_SANDBOX_MNT_US="$workdir/sb_mnt_us" \
+    KO_SHIM_FLAVOR=kindle_scribe \
+    KO_SANDBOX_US_DIR="$workdir/sb_mnt_us" \
     KO_SHIM_VIOLATION_LOG="$workdir/violations.jsonl" \
     KO_SHIM_LOG_JSON="$workdir/log_virtual.jsonl" \
     LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
         "$workdir/preload_driver"
 
-    set +e
-    TEST_CASE=base_us_fatal \
-    KO_SHIM_FORBID_BASE_US_FATAL=1 \
-    KO_SHIM_VIOLATION_LOG="$workdir/violations_fatal.jsonl" \
-    LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
-        "$workdir/preload_driver" 2>/dev/null
-    fatal_rc=$?
-    set -e
-    if [[ "$fatal_rc" -ne 86 ]]; then
-        echo "ERROR: expected exit code 86 for KO_SHIM_FORBID_BASE_US_FATAL=1, got $fatal_rc" >&2
-        return 1
-    fi
+    for fatal_case in base_us_fatal base_us_fatal_remove base_us_fatal_rename base_us_fatal_rmdir; do
+        set +e
+        TEST_CASE="$fatal_case" \
+        KO_SHIM_FORBID_BASE_US_FATAL=1 \
+        KO_SHIM_VIOLATION_LOG="$workdir/violations_fatal.jsonl" \
+        LD_PRELOAD="$workdir/libkobo_mxcfb_shim.so" \
+            "$workdir/preload_driver" 2>/dev/null
+        fatal_rc=$?
+        set -e
+        if [[ "$fatal_rc" -ne 86 ]]; then
+            echo "ERROR: expected exit code 86 for $fatal_case under KO_SHIM_FORBID_BASE_US_FATAL=1, got $fatal_rc" >&2
+            return 1
+        fi
+    done
 
     python3 - "$workdir" <<'PY'
 import json
@@ -547,6 +634,9 @@ for bpp in (32, 16, 8):
     assert events[1]["driver"] == "mxcfb" and events[1]["event"] == "wait_complete" and events[1]["update_marker"] == 7
 
 verify_png(os.path.join(workdir, "out_hwtcon.png"), expected_color)
+with open(os.path.join(workdir, "after_hwtcon_fclose.txt"), "rb") as fh:
+    real_out = fh.read()
+assert real_out == b"REAL_FILE_BYTES_OK", f"regular file write after hwtcon fclose corrupted: {real_out!r}"
 with open(os.path.join(workdir, "log_hwtcon.jsonl"), "r", encoding="utf-8") as fh:
     hw_ev = [json.loads(line) for line in fh if line.strip()]
 assert any(e["driver"] == "hwtcon" and e["event"] == "hwtcon_cmd" and e["cmd"] == "fiti_power 1" for e in hw_ev)
@@ -560,14 +650,23 @@ with open(os.path.join(workdir, "log_sunxi.jsonl"), "r", encoding="utf-8") as fh
 assert sum(1 for e in sx_ev if e["driver"] == "sunxi_disp" and e["event"] == "send_update" and e["png_exported"]) == 2
 assert any(e["driver"] == "sunxi_disp" and e["event"] == "wait_complete" for e in sx_ev)
 
-assert os.path.isfile(os.path.join(workdir, "sb_mnt_us", "probe.txt"))
+assert not os.path.exists(os.path.join(workdir, "sb_mnt_us", "probe.txt")), "sandbox remove(/mnt/us/probe.txt) failed"
+assert not os.path.exists(os.path.join(workdir, "sb_mnt_us", "a.tmp")), "sandbox rename source still exists"
+with open(os.path.join(workdir, "sb_mnt_us", "a.lua"), "rb") as fh:
+    assert fh.read() == b"atomic-ok", "sandbox rename(/mnt/us/a.tmp -> a.lua) content mismatch"
+assert not os.path.exists(os.path.join(workdir, "sb_mnt_us", "sub_rm")), "sandbox rmdir(/mnt/us/sub_rm) failed"
+
 with open(os.path.join(workdir, "violations.jsonl"), "r", encoding="utf-8") as fh:
     v_ev = [json.loads(line) for line in fh if line.strip()]
-assert len(v_ev) == 2 and all(e["event"] == "forbidden_path_access" for e in v_ev)
+v_ops = [e["op"] for e in v_ev]
+assert len(v_ev) == 5 and all(e["event"] == "forbidden_path_access" for e in v_ev), f"unexpected violations: {v_ev}"
+assert set(v_ops) == {"open", "opendir", "remove", "rename", "rmdir"}, f"missing op in violations: {v_ops}"
 
 with open(os.path.join(workdir, "violations_fatal.jsonl"), "r", encoding="utf-8") as fh:
     vf_ev = [json.loads(line) for line in fh if line.strip()]
-assert len(vf_ev) == 1 and vf_ev[0]["event"] == "forbidden_path_access"
+vf_ops = [e["op"] for e in vf_ev]
+assert len(vf_ev) == 4 and all(e["event"] == "forbidden_path_access" for e in vf_ev), f"unexpected fatal violations: {vf_ev}"
+assert set(vf_ops) == {"open", "remove", "rename", "rmdir"}, f"missing fatal ops: {vf_ops}"
 
 print("LD_PRELOAD PNG + multi-driver JSONL + virtualization + /mnt/base-us trap verification: OK")
 PY

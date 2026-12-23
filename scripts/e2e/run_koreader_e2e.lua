@@ -725,14 +725,38 @@ function H.runSpecialGeometryJourney(shell, geom_book)
     assert(rw._last_paint_layout ~= nil, "special geometry page 1 did not paint")
 
     -- Page 2: wide spread split / dual page
-    if type(rw.applySettings) == "function" and CTX.sh > CTX.sw then
-        pcall(rw.applySettings, rw, { split_wide_pages = true })
+    local split_toggled = false
+    local orig_split_wide = nil
+    if CTX.sh > CTX.sw and type(rw.reader_settings) == "table" then
+        if type(rw.reader_settings.cfg) == "table" and type(rw.reader_settings.cfg.global) == "table" then
+            orig_split_wide = rw.reader_settings.cfg.global.split_wide_pages
+        end
+        if type(rw.reader_settings.setSetting) == "function" then
+            assert(rw.reader_settings:setSetting("global", nil, "split_wide_pages", true))
+            split_toggled = true
+        elseif type(rw.reader_settings.set) == "function" then
+            assert(rw.reader_settings:set("global", "split_wide_pages", true))
+            split_toggled = true
+        end
+        if split_toggled and type(rw.onSettingsChanged) == "function" then
+            rw:onSettingsChanged({ rebuild_slots = true })
+        end
     end
     H.navigateReaderToPage(rw, 2)
     H.captureScreen("10_special_geom_p2_spread.png", {
         step = "special_geom_p2_spread",
         expected_texts = {},
     })
+    if split_toggled and type(rw.reader_settings) == "table" then
+        if type(rw.reader_settings.setSetting) == "function" then
+            assert(rw.reader_settings:setSetting("global", nil, "split_wide_pages", orig_split_wide))
+        elseif type(rw.reader_settings.set) == "function" then
+            assert(rw.reader_settings:set("global", "split_wide_pages", orig_split_wide))
+        end
+        if type(rw.onSettingsChanged) == "function" then
+            rw:onSettingsChanged({ rebuild_slots = true })
+        end
+    end
 
     -- Page 3: 85% tall vertical strip slice
     H.navigateReaderToPage(rw, 3)
@@ -743,7 +767,7 @@ function H.runSpecialGeometryJourney(shell, geom_book)
 
     -- Page 4: 4-color RGBK calibration page
     H.navigateReaderToPage(rw, 4)
-    local check_cal = CTX.has_color or (CFG.platform == "kobo")
+    local check_cal = (CTX.has_color == true)
     H.captureScreen("12_special_geom_p4_color_cal.png", {
         step = "special_geom_p4_color_cal",
         expected_texts = {},

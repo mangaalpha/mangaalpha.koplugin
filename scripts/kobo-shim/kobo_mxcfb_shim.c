@@ -219,11 +219,15 @@ typedef void   *(*fn_mmap_t)(void *, size_t, int, int, int, off_t);
 typedef int     (*fn_munmap_t)(void *, size_t);
 typedef void   *(*fn_mremap_t)(void *, size_t, size_t, int, ...);
 typedef FILE   *(*fn_fopen_t)(const char *, const char *);
+typedef int     (*fn_fclose_t)(FILE *);
 typedef DIR    *(*fn_opendir_t)(const char *);
 typedef int     (*fn_access_t)(const char *, int);
 typedef int     (*fn_stat_t)(const char *, struct stat *);
 typedef int     (*fn_xstat_t)(int, const char *, struct stat *);
 typedef int     (*fn_unlink_t)(const char *);
+typedef int     (*fn_remove_t)(const char *);
+typedef int     (*fn_rmdir_t)(const char *);
+typedef int     (*fn_rename_t)(const char *, const char *);
 typedef int     (*fn_mkdir_t)(const char *, mode_t);
 #if defined(__GLIBC__)
 typedef void   *(*fn_mmap64_t)(void *, size_t, int, int, int, off64_t);
@@ -241,6 +245,7 @@ static fn_munmap_t  g_real_munmap  = NULL;
 static fn_mremap_t  g_real_mremap  = NULL;
 static fn_fopen_t   g_real_fopen   = NULL;
 static fn_fopen_t   g_real_fopen64 = NULL;
+static fn_fclose_t  g_real_fclose  = NULL;
 static fn_opendir_t g_real_opendir = NULL;
 static fn_access_t  g_real_access  = NULL;
 static fn_stat_t    g_real_stat    = NULL;
@@ -248,6 +253,9 @@ static fn_stat_t    g_real_lstat   = NULL;
 static fn_xstat_t   g_real_xstat   = NULL;
 static fn_xstat_t   g_real_lxstat  = NULL;
 static fn_unlink_t  g_real_unlink  = NULL;
+static fn_remove_t  g_real_remove  = NULL;
+static fn_rmdir_t   g_real_rmdir   = NULL;
+static fn_rename_t  g_real_rename  = NULL;
 static fn_mkdir_t   g_real_mkdir   = NULL;
 #if defined(__GLIBC__)
 static fn_mmap64_t   g_real_mmap64   = NULL;
@@ -274,11 +282,15 @@ static void resolve_real_syms_once(void) {
     g_real_munmap  = munmap;
     g_real_mremap  = mremap;
     g_real_fopen   = fopen;
+    g_real_fclose  = fclose;
     g_real_opendir = opendir;
     g_real_access  = access;
     g_real_stat    = stat;
     g_real_lstat   = lstat;
     g_real_unlink  = unlink;
+    g_real_remove  = remove;
+    g_real_rmdir   = rmdir;
+    g_real_rename  = rename;
     g_real_mkdir   = mkdir;
 #if defined(__GLIBC__)
     g_real_open64   = open64;
@@ -329,6 +341,8 @@ static void resolve_real_syms_once(void) {
     memcpy(&g_real_mremap, &sym, sizeof(g_real_mremap));
     sym = dlsym(RTLD_NEXT, "fopen");
     memcpy(&g_real_fopen, &sym, sizeof(g_real_fopen));
+    sym = dlsym(RTLD_NEXT, "fclose");
+    memcpy(&g_real_fclose, &sym, sizeof(g_real_fclose));
     sym = dlsym(RTLD_NEXT, "opendir");
     memcpy(&g_real_opendir, &sym, sizeof(g_real_opendir));
     sym = dlsym(RTLD_NEXT, "access");
@@ -339,6 +353,12 @@ static void resolve_real_syms_once(void) {
     memcpy(&g_real_lstat, &sym, sizeof(g_real_lstat));
     sym = dlsym(RTLD_NEXT, "unlink");
     memcpy(&g_real_unlink, &sym, sizeof(g_real_unlink));
+    sym = dlsym(RTLD_NEXT, "remove");
+    memcpy(&g_real_remove, &sym, sizeof(g_real_remove));
+    sym = dlsym(RTLD_NEXT, "rmdir");
+    memcpy(&g_real_rmdir, &sym, sizeof(g_real_rmdir));
+    sym = dlsym(RTLD_NEXT, "rename");
+    memcpy(&g_real_rename, &sym, sizeof(g_real_rename));
     sym = dlsym(RTLD_NEXT, "mkdir");
     memcpy(&g_real_mkdir, &sym, sizeof(g_real_mkdir));
 #endif
@@ -367,6 +387,24 @@ static const char *get_shim_env(const char *primary, const char *fallback) {
         }
     }
     return NULL;
+}
+
+static const char *get_shim_env3(const char *p1, const char *p2, const char *p3) {
+    const char *v = get_shim_env(p1, p2);
+    if (v && *v) {
+        return v;
+    }
+    if (p3) {
+        v = getenv(p3);
+        if (v && *v) {
+            return v;
+        }
+    }
+    return NULL;
+}
+
+static const char *get_shim_device_flavor(void) {
+    return get_shim_env3("KO_SHIM_DEVICE_FLAVOR", "KO_SHIM_FLAVOR", "KOBO_SHIM_FLAVOR");
 }
 
 static uint32_t parse_env_u32_pair(const char *primary, const char *fallback,
@@ -439,8 +477,8 @@ static void state_load_env_locked(void) {
     g_state.sunxi_frame_id = 0U;
     g_state.ion_alloc_len = 0U;
 
-    const char *flavor = getenv("KO_SHIM_DEVICE_FLAVOR");
-    const char *drv_env = getenv("KO_SHIM_DRIVER");
+    const char *flavor = get_shim_device_flavor();
+    const char *drv_env = get_shim_env("KO_SHIM_DRIVER", "KOBO_SHIM_DRIVER");
     if ((drv_env && strcmp(drv_env, "hwtcon") == 0) ||
         (flavor && strcmp(flavor, "kobo_monza") == 0)) {
         g_state.active_fb_driver = KOBO_DRV_HWTCON;
@@ -682,7 +720,7 @@ static void record_base_us_violation(const char *op, const char *path) {
         (unsigned long long)count);
 
     if (n > 0 && (size_t)n < sizeof(line)) {
-        const char *vlog = getenv("KO_SHIM_VIOLATION_LOG");
+        const char *vlog = get_shim_env("KO_SHIM_VIOLATION_LOG", "KOBO_SHIM_VIOLATION_LOG");
         const char *ulog = get_shim_env("KO_SHIM_LOG_JSON", "KOBO_SHIM_LOG_JSON");
         if (vlog && *vlog) {
             append_line_to_path(vlog, line, (size_t)n);
@@ -705,7 +743,7 @@ static const char *translate_sandbox_path(const char *pathname, char *buf, size_
         return NULL;
     }
     if (strncmp(pathname, "/mnt/us", 7) == 0 && (pathname[7] == '\0' || pathname[7] == '/')) {
-        const char *sb = getenv("KO_SHIM_SANDBOX_MNT_US");
+        const char *sb = get_shim_env("KO_SHIM_SANDBOX_MNT_US", "KO_SANDBOX_US_DIR");
         if (sb && *sb) {
             int n = snprintf(buf, buf_sz, "%s%s", sb, pathname + 7);
             if (n > 0 && (size_t)n < buf_sz) {
@@ -714,7 +752,7 @@ static const char *translate_sandbox_path(const char *pathname, char *buf, size_
         }
     }
     if (strncmp(pathname, "/mnt/onboard", 12) == 0 && (pathname[12] == '\0' || pathname[12] == '/')) {
-        const char *sb = getenv("KO_SHIM_SANDBOX_MNT_ONBOARD");
+        const char *sb = get_shim_env3("KO_SHIM_SANDBOX_MNT_ONBOARD", "KO_SANDBOX_ONBOARD_DIR", "KOBO_ONBOARD_DIR");
         if (sb && *sb) {
             int n = snprintf(buf, buf_sz, "%s%s", sb, pathname + 12);
             if (n > 0 && (size_t)n < buf_sz) {
@@ -731,7 +769,7 @@ static int get_virtual_usid(char *buf, size_t buf_sz) {
         int n = snprintf(buf, buf_sz, "%s\n", explicit_usid);
         return (n > 0 && (size_t)n < buf_sz) ? n : 0;
     }
-    const char *flavor = getenv("KO_SHIM_DEVICE_FLAVOR");
+    const char *flavor = get_shim_device_flavor();
     if (!flavor || !*flavor) {
         return 0;
     }
@@ -758,7 +796,7 @@ static const char *get_virtual_kobo_codename(void) {
     if (explicit_cn && *explicit_cn) {
         return explicit_cn;
     }
-    const char *flavor = getenv("KO_SHIM_DEVICE_FLAVOR");
+    const char *flavor = get_shim_device_flavor();
     if (flavor && *flavor) {
         if (strcmp(flavor, "kobo_daylight") == 0) {
             return "daylight";
@@ -844,7 +882,11 @@ static int open_unlinked_memfile(const char *content, size_t len, int flags) {
     if (fd < 0) {
         return -1;
     }
-    (void)unlink(tmpl);
+    if (g_real_unlink) {
+        (void)g_real_unlink(tmpl);
+    } else {
+        (void)unlink(tmpl);
+    }
     if ((flags & O_CLOEXEC) != 0) {
         (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     }
@@ -1137,8 +1179,12 @@ static int export_fb_png_locked(int fb_fd, const char *png_path) {
     free(row_png);
     free(blk_buf);
 
-    if (rc != 0 || rename(tmp_path, png_path) != 0) {
-        unlink(tmp_path);
+    if (rc != 0 || (g_real_rename ? g_real_rename(tmp_path, png_path) : rename(tmp_path, png_path)) != 0) {
+        if (g_real_unlink) {
+            (void)g_real_unlink(tmp_path);
+        } else {
+            (void)unlink(tmp_path);
+        }
         return -1;
     }
     return 0;
@@ -1336,22 +1382,37 @@ static int shim_open_impl(fn_open_t real_fn, const char *pathname, int flags, in
 
     if (is_virtual_sunxi_dispdbg(pathname)) {
         int open_flags = O_RDWR | (flags & O_CLOEXEC);
-        return real_fn("/dev/null", open_flags, (mode_t)0644);
+        int fd = real_fn("/dev/null", open_flags, (mode_t)0644);
+        if (fd >= 0) {
+            pthread_mutex_lock(&g_lock);
+            untrack_fd_locked(fd);
+            pthread_mutex_unlock(&g_lock);
+        }
+        return fd;
     }
 
     char vbuf[256];
     int vlen = build_virtual_ro_file(pathname, vbuf, sizeof(vbuf), NULL);
     if (vlen > 0) {
-        return open_unlinked_memfile(vbuf, (size_t)vlen, flags);
+        int fd = open_unlinked_memfile(vbuf, (size_t)vlen, flags);
+        if (fd >= 0) {
+            pthread_mutex_lock(&g_lock);
+            untrack_fd_locked(fd);
+            pthread_mutex_unlock(&g_lock);
+        }
+        return fd;
     }
 
     char sb_buf[1024];
     const char *redir = translate_sandbox_path(pathname, sb_buf, sizeof(sb_buf));
-    if (redir) {
-        return has_mode ? real_fn(redir, flags, mode) : real_fn(redir, flags);
+    const char *target = redir ? redir : pathname;
+    int fd = has_mode ? real_fn(target, flags, mode) : real_fn(target, flags);
+    if (fd >= 0) {
+        pthread_mutex_lock(&g_lock);
+        untrack_fd_locked(fd);
+        pthread_mutex_unlock(&g_lock);
     }
-
-    return has_mode ? real_fn(pathname, flags, mode) : real_fn(pathname, flags);
+    return fd;
 }
 
 static int shim_close_impl(int fd) {
@@ -1360,6 +1421,21 @@ static int shim_close_impl(int fd) {
     untrack_fd_locked(fd);
     pthread_mutex_unlock(&g_lock);
     return g_real_close(fd);
+}
+
+static int shim_fclose_impl(FILE *fp) {
+    resolve_real_syms();
+    if (fp != NULL) {
+        int saved_errno = errno;
+        int fd = fileno(fp);
+        errno = saved_errno;
+        if (fd >= 0) {
+            pthread_mutex_lock(&g_lock);
+            untrack_fd_locked(fd);
+            pthread_mutex_unlock(&g_lock);
+        }
+    }
+    return g_real_fclose(fp);
 }
 
 static ssize_t shim_write_impl(int fd, const void *buf, size_t count) {
@@ -1558,6 +1634,9 @@ static int handle_ion_ioctl_locked(uint32_t req, void *arg) {
         memset(&alloc, 0, sizeof(alloc));
         uint32_t ioc_sz = _IOC_SIZE(req);
         size_t copy_len = (ioc_sz == 0U || ioc_sz > sizeof(alloc)) ? sizeof(alloc) : ioc_sz;
+        if (sizeof(size_t) == 8U && ioc_sz == 20U) {
+            copy_len = sizeof(alloc);
+        }
         memcpy(&alloc, arg, copy_len);
         g_state.ion_alloc_len = alloc.len;
         alloc.handle = 1;
@@ -2045,6 +2124,59 @@ static int shim_unlink_impl(const char *pathname) {
     return g_real_unlink(pathname);
 }
 
+static int shim_remove_impl(const char *pathname) {
+    resolve_real_syms();
+    if (pathname && pathname[0] == '/' && pathname[1] == 'm') {
+        if (is_forbidden_base_us_path(pathname)) {
+            record_base_us_violation("remove", pathname);
+            errno = EACCES;
+            return -1;
+        }
+        char sb_buf[1024];
+        const char *redir = translate_sandbox_path(pathname, sb_buf, sizeof(sb_buf));
+        if (redir) {
+            return g_real_remove(redir);
+        }
+    }
+    return g_real_remove(pathname);
+}
+
+static int shim_rmdir_impl(const char *pathname) {
+    resolve_real_syms();
+    if (pathname && pathname[0] == '/' && pathname[1] == 'm') {
+        if (is_forbidden_base_us_path(pathname)) {
+            record_base_us_violation("rmdir", pathname);
+            errno = EACCES;
+            return -1;
+        }
+        char sb_buf[1024];
+        const char *redir = translate_sandbox_path(pathname, sb_buf, sizeof(sb_buf));
+        if (redir) {
+            return g_real_rmdir(redir);
+        }
+    }
+    return g_real_rmdir(pathname);
+}
+
+static int shim_rename_impl(const char *oldpath, const char *newpath) {
+    resolve_real_syms();
+    if (oldpath && is_forbidden_base_us_path(oldpath)) {
+        record_base_us_violation("rename", oldpath);
+        errno = EACCES;
+        return -1;
+    }
+    if (newpath && is_forbidden_base_us_path(newpath)) {
+        record_base_us_violation("rename", newpath);
+        errno = EACCES;
+        return -1;
+    }
+    char old_buf[1024];
+    char new_buf[1024];
+    const char *old_redir = translate_sandbox_path(oldpath, old_buf, sizeof(old_buf));
+    const char *new_redir = translate_sandbox_path(newpath, new_buf, sizeof(new_buf));
+    return g_real_rename(old_redir ? old_redir : oldpath, new_redir ? new_redir : newpath);
+}
+
 static int shim_mkdir_impl(const char *pathname, mode_t mode) {
     resolve_real_syms();
     if (pathname && pathname[0] == '/' && pathname[1] == 'm') {
@@ -2204,6 +2336,10 @@ FILE *fopen64(const char *pathname, const char *mode) {
 }
 #endif
 
+int fclose(FILE *fp) {
+    return shim_fclose_impl(fp);
+}
+
 DIR *opendir(const char *name) {
     return shim_opendir_impl(name);
 }
@@ -2252,6 +2388,18 @@ int __lxstat64(int ver, const char *pathname, struct stat64 *statbuf) {
 
 int unlink(const char *pathname) {
     return shim_unlink_impl(pathname);
+}
+
+int remove(const char *pathname) {
+    return shim_remove_impl(pathname);
+}
+
+int rmdir(const char *pathname) {
+    return shim_rmdir_impl(pathname);
+}
+
+int rename(const char *oldpath, const char *newpath) {
+    return shim_rename_impl(oldpath, newpath);
 }
 
 int mkdir(const char *pathname, mode_t mode) {
@@ -2701,6 +2849,38 @@ int main(void) {
     }
     shim_close_impl(hcmd_fd);
 
+    /* 5b. fopen("/proc/hwtcon/cmd") -> fputs -> fclose must NOT leak KOBO_FD_HWTCON_CMD to subsequent regular writes */
+    {
+        FILE *hfp = shim_fopen_impl(fopen, "/proc/hwtcon/cmd", "w");
+        if (!hfp) {
+            fprintf(stderr, "FAIL: fopen /proc/hwtcon/cmd\n");
+            return 1;
+        }
+        (void)fputs("fiti_power 1\n", hfp);
+        if (shim_fclose_impl(hfp) != 0 || __sync_fetch_and_add(&g_hwtcon_cmd_fd_count, 0) != 0) {
+            fprintf(stderr, "FAIL: fclose /proc/hwtcon/cmd leaked hwtcon fd tracking\n");
+            return 1;
+        }
+        char reg_path[600];
+        snprintf(reg_path, sizeof(reg_path), "%s/after_hwtcon_fclose.txt", tmp_dir);
+        int rfd = shim_open_impl(open, reg_path, O_WRONLY | O_CREAT | O_TRUNC, 1, 0644);
+        if (rfd < 0 || shim_write_impl(rfd, "REAL_BYTES_OK", 13) != 13) {
+            fprintf(stderr, "FAIL: write regular file after hwtcon fclose\n");
+            if (rfd >= 0) shim_close_impl(rfd);
+            return 1;
+        }
+        shim_close_impl(rfd);
+        FILE *chk = fopen(reg_path, "rb");
+        char rbuf[32] = {0};
+        size_t rn = chk ? fread(rbuf, 1, sizeof(rbuf) - 1, chk) : 0U;
+        if (chk) fclose(chk);
+        unlink(reg_path);
+        if (rn != 13U || strcmp(rbuf, "REAL_BYTES_OK") != 0) {
+            fprintf(stderr, "FAIL: regular file bytes swallowed after hwtcon fclose (got %zu '%s')\n", rn, rbuf);
+            return 1;
+        }
+    }
+
     int fdhw = shim_open_impl(open, "/dev/fb0", O_RDWR, 0, 0);
     struct fb_fix_screeninfo fhw;
     shim_ioctl_impl(fdhw, FBIOGET_FSCREENINFO, &fhw);
@@ -2736,6 +2916,13 @@ int main(void) {
     }
     struct ion_allocation_data_shim ion_alloc = {64U * 48U, 4096U, 1U, 0U, 0};
     struct ion_fd_data_shim ion_map = {0, -1};
+    /* Exercise hardcoded 32-bit ION_IOC_ALLOC (size=20 -> 0xc0144900) writeback on 64-bit host as well */
+    if (shim_ioctl_impl(ion_fd, 0xc0144900UL, &ion_alloc) != 0 ||
+        ion_alloc.handle != 1) {
+        fprintf(stderr, "FAIL: 32-bit ioctl ION_IOC_ALLOC (0xc0144900) handle writeback\n");
+        return 1;
+    }
+    ion_alloc.handle = 0;
     if (shim_ioctl_impl(ion_fd, (unsigned long)_IOWR('I', 0, struct ion_allocation_data_shim), &ion_alloc) != 0 ||
         ion_alloc.handle <= 0) {
         fprintf(stderr, "FAIL: ION_IOC_ALLOC\n");
@@ -2845,10 +3032,61 @@ int main(void) {
         fprintf(stderr, "FAIL: unlink /mnt/us sandbox file\n");
         return 1;
     }
+    /* Test rename/remove/rmdir sandbox translation + alias env vars */
     {
-        char sb_sub[600];
-        snprintf(sb_sub, sizeof(sb_sub), "%s/sub", sb_us);
-        rmdir(sb_sub);
+        char sb_tmp[600], sb_dst[600], sb_rm[600];
+        snprintf(sb_tmp, sizeof(sb_tmp), "%s/a.tmp", sb_us);
+        snprintf(sb_dst, sizeof(sb_dst), "%s/a.lua", sb_us);
+        snprintf(sb_rm, sizeof(sb_rm), "%s/rm.txt", sb_us);
+        int tfd = shim_open_impl(open, "/mnt/us/a.tmp", O_WRONLY | O_CREAT | O_TRUNC, 1, 0644);
+        if (tfd < 0 || write_all_fd(tfd, (const uint8_t *)"atomic", 6) != 0) {
+            fprintf(stderr, "FAIL: create /mnt/us/a.tmp\n");
+            return 1;
+        }
+        shim_close_impl(tfd);
+        if (shim_rename_impl("/mnt/us/a.tmp", "/mnt/us/a.lua") != 0 ||
+            access(sb_tmp, F_OK) == 0 || access(sb_dst, F_OK) != 0) {
+            fprintf(stderr, "FAIL: rename /mnt/us/a.tmp -> /mnt/us/a.lua\n");
+            return 1;
+        }
+        if (shim_remove_impl("/mnt/us/a.lua") != 0 || access(sb_dst, F_OK) == 0) {
+            fprintf(stderr, "FAIL: remove /mnt/us/a.lua\n");
+            return 1;
+        }
+        if (shim_rmdir_impl("/mnt/us/sub") != 0) {
+            fprintf(stderr, "FAIL: rmdir /mnt/us/sub\n");
+            return 1;
+        }
+        /* Verify alias env vars (KO_SHIM_FLAVOR / KO_SANDBOX_US_DIR / KOBO_ONBOARD_DIR) */
+        unsetenv("KO_SHIM_DEVICE_FLAVOR");
+        setenv("KO_SHIM_FLAVOR", "kindle_colorsoft", 1);
+        char alias_usid[64] = {0};
+        if (get_virtual_usid(alias_usid, sizeof(alias_usid)) <= 0 || strncmp(alias_usid, "G003H2", 6) != 0) {
+            fprintf(stderr, "FAIL: KO_SHIM_FLAVOR alias for kindle_colorsoft\n");
+            return 1;
+        }
+        unsetenv("KO_SHIM_FLAVOR");
+        setenv("KOBO_SHIM_FLAVOR", "kobo_daylight", 1);
+        const char *alias_cn = get_virtual_kobo_codename();
+        if (!alias_cn || strcmp(alias_cn, "daylight") != 0) {
+            fprintf(stderr, "FAIL: KOBO_SHIM_FLAVOR alias for kobo_daylight\n");
+            return 1;
+        }
+        unsetenv("KOBO_SHIM_FLAVOR");
+        unsetenv("KO_SHIM_SANDBOX_MNT_US");
+        setenv("KO_SANDBOX_US_DIR", sb_us, 1);
+        int afd = shim_open_impl(open, "/mnt/us/rm.txt", O_WRONLY | O_CREAT | O_TRUNC, 1, 0644);
+        if (afd < 0) {
+            fprintf(stderr, "FAIL: KO_SANDBOX_US_DIR alias open\n");
+            return 1;
+        }
+        shim_close_impl(afd);
+        if (access(sb_rm, F_OK) != 0 || shim_remove_impl("/mnt/us/rm.txt") != 0) {
+            fprintf(stderr, "FAIL: KO_SANDBOX_US_DIR alias remove\n");
+            return 1;
+        }
+        unsetenv("KO_SANDBOX_US_DIR");
+        setenv("KO_SHIM_SANDBOX_MNT_US", sb_us, 1);
     }
 
     uint64_t v_before = __sync_fetch_and_add(&g_base_us_violations, 0ULL);
@@ -2856,8 +3094,11 @@ int main(void) {
         shim_opendir_impl("/mnt/base-us") != NULL || errno != EACCES ||
         shim_access_impl("/mnt/base-us", F_OK) != -1 || errno != EACCES ||
         shim_unlink_impl("/mnt/base-us/secret.txt") != -1 || errno != EACCES ||
+        shim_remove_impl("/mnt/base-us/x") != -1 || errno != EACCES ||
+        shim_rename_impl("/mnt/base-us/a", "/mnt/base-us/b") != -1 || errno != EACCES ||
+        shim_rmdir_impl("/mnt/base-us/d") != -1 || errno != EACCES ||
         shim_mkdir_impl("/mnt/base-us/dir", 0755) != -1 || errno != EACCES ||
-        __sync_fetch_and_add(&g_base_us_violations, 0ULL) != v_before + 5ULL) {
+        __sync_fetch_and_add(&g_base_us_violations, 0ULL) != v_before + 8ULL) {
         fprintf(stderr, "FAIL: /mnt/base-us trap did not intercept/count violations\n");
         return 1;
     }

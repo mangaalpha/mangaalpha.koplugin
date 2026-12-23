@@ -403,12 +403,82 @@ local function probeCgroupV2LimitMb(proc_cgroup_path, cgroup_root)
     return math.max(1, math.floor(min_bytes / 1048576))
 end
 
-local function probeCgroupV1LimitMb(v1_limit_path)
-    local bytes = parsePositiveIntBytes(readSmallFile(v1_limit_path, 256), true)
-    if bytes == nil then
+local function parseCgroupV1MemoryRelPath(proc_cgroup_path)
+    local content = readSmallFile(proc_cgroup_path, 8192)
+    if not content then
         return nil
     end
-    return math.max(1, math.floor(bytes / 1048576))
+    for line in content:gmatch("[^\r\n]+") do
+        local controllers, matched = line:match("^%d+:([^:]+):(.*)$")
+        if controllers and matched ~= nil then
+            for ctrl in controllers:gmatch("[^,]+") do
+                if ctrl == "memory" then
+                    return matched:match("^%s*(.-)%s*$")
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function probeCgroupV1LimitMb(v1_limit_path, proc_cgroup_path, v1_memory_root, allow_root_fallback)
+    if type(v1_limit_path) == "string" and v1_limit_path ~= "" then
+        local bytes = parsePositiveIntBytes(readSmallFile(v1_limit_path, 256), true)
+        if bytes == nil then
+            return nil
+        end
+        return math.max(1, math.floor(bytes / 1048576))
+    end
+
+    local root = (type(v1_memory_root) == "string" and v1_memory_root ~= "")
+        and v1_memory_root or "/sys/fs/cgroup/memory"
+    root = root:gsub("/+$", "")
+    if root == "" then
+        root = "/"
+    end
+
+    local rel_path = nil
+    if type(proc_cgroup_path) == "string" and proc_cgroup_path ~= "" then
+        rel_path = parseCgroupV1MemoryRelPath(proc_cgroup_path)
+    end
+
+    if rel_path == nil then
+        if not allow_root_fallback then
+            return nil
+        end
+        local root_file = (root == "/") and "/memory.limit_in_bytes" or (root .. "/memory.limit_in_bytes")
+        local bytes = parsePositiveIntBytes(readSmallFile(root_file, 256), true)
+        if bytes == nil then
+            return nil
+        end
+        return math.max(1, math.floor(bytes / 1048576))
+    end
+
+    local segments = {}
+    for seg in rel_path:gmatch("[^/]+") do
+        if seg ~= "." and seg ~= ".." then
+            segments[#segments + 1] = seg
+        end
+    end
+
+    local min_bytes = nil
+    for depth = #segments, 0, -1 do
+        local dir = root
+        if depth > 0 then
+            local joined = table.concat(segments, "/", 1, depth)
+            dir = (root == "/") and ("/" .. joined) or (root .. "/" .. joined)
+        end
+        local lim_path = (dir == "/") and "/memory.limit_in_bytes" or (dir .. "/memory.limit_in_bytes")
+        local bytes = parsePositiveIntBytes(readSmallFile(lim_path, 256), true)
+        if bytes ~= nil and (min_bytes == nil or bytes < min_bytes) then
+            min_bytes = bytes
+        end
+    end
+
+    if min_bytes == nil then
+        return nil
+    end
+    return math.max(1, math.floor(min_bytes / 1048576))
 end
 
 --- Detect 3-tier RAM profile (`ultra_low` <384 MiB, `low` 384..767 MiB, `high` >=768 MiB).
@@ -486,7 +556,6 @@ function RenderSlots.detectRamTier(opts_or_meminfo, thresholds)
                 source = "env"
             else
                 local cgroup_source = nil
-                local has_custom_v2 = (probe_opts.proc_cgroup_path ~= nil) or (probe_opts.cgroup_root ~= nil)
                 if probe_opts.proc_cgroup_path ~= false then
                     local v2_mb = probeCgroupV2LimitMb(
                         probe_opts.proc_cgroup_path or "/proc/self/cgroup",
@@ -498,11 +567,20 @@ function RenderSlots.detectRamTier(opts_or_meminfo, thresholds)
                     end
                 end
                 if probe_opts.cgroup_v1_limit_path ~= false then
-                    local should_probe_v1 = (type(probe_opts.cgroup_v1_limit_path) == "string")
-                        or (not has_custom_v2 and cgroup_limit_mb == nil)
+                    local has_explicit_v1 = (type(probe_opts.cgroup_v1_limit_path) == "string")
+                        or (type(probe_opts.cgroup_v1_memory_root) == "string")
+                    local should_probe_v1 = has_explicit_v1
+                        or (probe_opts.cgroup_root == nil and cgroup_limit_mb == nil)
                     if should_probe_v1 then
+                        local v1_proc_cg = (probe_opts.proc_cgroup_path ~= false)
+                            and (probe_opts.proc_cgroup_path or "/proc/self/cgroup") or nil
+                        local allow_root_fb = (probe_opts.proc_cgroup_path == nil)
+                            or (type(probe_opts.cgroup_v1_memory_root) == "string")
                         local v1_mb = probeCgroupV1LimitMb(
-                            probe_opts.cgroup_v1_limit_path or "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+                            probe_opts.cgroup_v1_limit_path,
+                            v1_proc_cg,
+                            probe_opts.cgroup_v1_memory_root,
+                            allow_root_fb
                         )
                         if v1_mb and (cgroup_limit_mb == nil or v1_mb < cgroup_limit_mb) then
                             cgroup_limit_mb = v1_mb

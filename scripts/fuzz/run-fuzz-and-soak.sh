@@ -18,7 +18,7 @@ SERVER_PY="$REPO_ROOT/scripts/e2e/synthetic_ma_server.py"
 readonly FUZZ_TARGETS_DEFAULT="fuzz_ffi_ipc,fuzz_image_magic,fuzz_redaction_auth,fuzz_render_slot_fsm,fuzz_outbox_storage"
 readonly SOAK_TARGET_DEFAULT="soak_lowram_chaos"
 readonly ALL_TARGETS_DEFAULT="${FUZZ_TARGETS_DEFAULT},${SOAK_TARGET_DEFAULT}"
-readonly FUZZ_32BIT_TARGETS="fuzz_ffi_ipc,fuzz_image_magic"
+readonly FUZZ_32BIT_TARGETS="fuzz_ffi_ipc:fuzz_image_magic"
 
 ONLY_FUZZ=0
 ONLY_SOAK=0
@@ -399,6 +399,7 @@ discover_32bit_runtime() {
     local -a candidates=()
     if [[ "$abi" == "armhf" ]]; then
         candidates=(
+            "$base_env/koreader-kobo/.adds/koreader"
             "$base_env/kobo-armhf/koreader"
             "$base_env/armhf/koreader"
             "$base_env/koreader"
@@ -406,6 +407,7 @@ discover_32bit_runtime() {
         )
     else
         candidates=(
+            "$base_env/koreader-kindlepw2/koreader"
             "$base_env/kindle-softfp/koreader"
             "$base_env/softfp/koreader"
             "$HOME/.local/share/kindle-softfp-env/koreader"
@@ -449,9 +451,11 @@ run_single_32bit_abi() {
             )
             ;;
         stack-cli)
-            local stack_name="stack1_kobo_mxcfb"
+            local fw="kobo"
+            local flavor="kobo_daylight"
             if [[ "$abi" == "softfp" ]]; then
-                stack_name="stack4_kindle_softfp_160m"
+                fw="kindlepw2"
+                flavor="kindle_pw2"
             fi
             (
                 export MA_FUZZ_TARGETS="$FUZZ_32BIT_TARGETS"
@@ -460,7 +464,8 @@ run_single_32bit_abi() {
                 export MA_FUZZ_REPORT_JSON="$sub_report"
                 export MA_FUZZ_DATA_ROOT="$sub_data"
                 export MA_FUZZ_32BIT_ABI="$abi"
-                exec "$target" --stack "$stack_name" --run-lua "$SUITE_LUA"
+                export KO_SHIM_DEVICE_FLAVOR="$flavor"
+                exec "$target" --firmware "$fw" --flavor "$flavor" -- "$SUITE_LUA"
             )
             ;;
         ko-dir)
@@ -468,16 +473,45 @@ run_single_32bit_abi() {
             local parent_dir
             parent_dir="$(cd "$ko_dir/.." && pwd -P)"
             local sysroot=""
+            local -a sysroot_cands=()
+            if [[ "$abi" == "softfp" ]]; then
+                sysroot_cands=(
+                    "$parent_dir/sysroot-armel"
+                    "$HOME/.local/share/kobo-armv7-env/sysroot-armel"
+                    "/usr/arm-linux-gnueabi"
+                    "$parent_dir/sysroot"
+                )
+            else
+                sysroot_cands=(
+                    "$parent_dir/sysroot"
+                    "$HOME/.local/share/kobo-armv7-env/sysroot"
+                    "/usr/arm-linux-gnueabihf"
+                )
+            fi
             local s_cand
-            for s_cand in "$parent_dir/sysroot" "$HOME/.local/share/kobo-armv7-env/sysroot" "/usr/arm-linux-gnueabihf"; do
+            for s_cand in "${sysroot_cands[@]}"; do
                 if [[ -d "$s_cand" ]]; then
                     sysroot="$s_cand"
                     break
                 fi
             done
             local shim_so=""
+            local -a shim_cands=()
+            if [[ "$abi" == "softfp" ]]; then
+                shim_cands=(
+                    "$parent_dir/libkobo_mxcfb_shim_softfp.so"
+                    "$HOME/.local/share/kobo-armv7-env/lib/libkobo_mxcfb_shim_softfp.so"
+                    "$HOME/.local/share/kobo-armv7-env/libkobo_mxcfb_shim_softfp.so"
+                )
+            else
+                shim_cands=(
+                    "$parent_dir/libkobo_mxcfb_shim.so"
+                    "$HOME/.local/share/kobo-armv7-env/lib/libkobo_mxcfb_shim.so"
+                    "$HOME/.local/share/kobo-armv7-env/libkobo_mxcfb_shim.so"
+                )
+            fi
             local sh_cand
-            for sh_cand in "$parent_dir/libkobo_mxcfb_shim.so" "$HOME/.local/share/kobo-armv7-env/libkobo_mxcfb_shim.so"; do
+            for sh_cand in "${shim_cands[@]}"; do
                 if [[ -f "$sh_cand" ]]; then
                     shim_so="$sh_cand"
                     break
@@ -487,11 +521,18 @@ run_single_32bit_abi() {
             local host_arch
             host_arch="$(uname -m)"
             if [[ "$host_arch" != armv7* && "$host_arch" != armv6* ]]; then
-                if ! command -v qemu-arm >/dev/null 2>&1; then
-                    echo "ERROR: qemu-arm is required to execute 32-bit ARM runtime $ko_dir on $host_arch" >&2
+                local qemu_bin=""
+                if [[ -x "$HOME/.local/share/kobo-armv7-env/bin/qemu-arm-static" ]]; then
+                    qemu_bin="$HOME/.local/share/kobo-armv7-env/bin/qemu-arm-static"
+                elif command -v qemu-arm-static >/dev/null 2>&1; then
+                    qemu_bin="$(command -v qemu-arm-static)"
+                elif command -v qemu-arm >/dev/null 2>&1; then
+                    qemu_bin="$(command -v qemu-arm)"
+                else
+                    echo "ERROR: qemu-arm/qemu-arm-static is required to execute 32-bit ARM runtime $ko_dir on $host_arch" >&2
                     return 1
                 fi
-                cmd=(qemu-arm)
+                cmd=("$qemu_bin")
                 if [[ -n "$sysroot" ]]; then
                     cmd+=(-L "$sysroot")
                 fi
@@ -580,6 +621,7 @@ run_32bit_ffi_fuzz_phase() {
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 (
@@ -645,7 +687,7 @@ doc["softfp_32bit"] = softfp_info
 doc["fuzz_32bit"] = {
     "enabled": True,
     "seconds": int(sec_s),
-    "targets": [t.strip() for t in targets_csv.split(",") if t.strip()],
+    "targets": [t.strip() for t in re.split(r"[,;:\s]+", targets_csv) if t.strip()],
     "armhf_32bit": armhf_info,
     "softfp_32bit": softfp_info,
 }

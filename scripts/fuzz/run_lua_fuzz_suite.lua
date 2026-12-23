@@ -11,7 +11,8 @@
 
 local ko_root = os.getenv("KOREADER_ROOT")
 if ko_root and ko_root ~= "" then
-    package.path = ko_root .. "/common/?.lua;"
+    package.path = ko_root .. "/?.lua;"
+        .. ko_root .. "/common/?.lua;"
         .. ko_root .. "/frontend/?.lua;"
         .. ko_root .. "/ffi/?.lua;"
         .. package.path
@@ -20,8 +21,14 @@ if ko_root and ko_root ~= "" then
         .. ko_root .. "/libs/?.so;"
         .. package.cpath
 else
-    package.path = "common/?.lua;frontend/?.lua;ffi/?.lua;" .. package.path
+    package.path = "?.lua;common/?.lua;frontend/?.lua;ffi/?.lua;" .. package.path
     package.cpath = "./?.so;common/?.so;libs/?.so;" .. package.cpath
+end
+
+local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
+local lfs = (ok_ko_lfs and ko_lfs) or require("lfs")
+if ko_root and ko_root ~= "" then
+    assert(lfs.chdir(ko_root), "failed to chdir into KOREADER_ROOT: " .. ko_root)
 end
 
 local ffi = require("ffi")
@@ -30,8 +37,6 @@ require("setupkoenv")
 require("ffi/posix_h")
 
 local C = ffi.C
-local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
-local lfs = (ok_ko_lfs and ko_lfs) or require("lfs")
 local ffi_util = require("ffi/util")
 local socket = require("socket")
 local http = require("socket.http")
@@ -350,7 +355,7 @@ function U.parseTargets(raw)
     end
     local out = {}
     local seen = {}
-    for part in raw:gmatch("[^,]+") do
+    for part in raw:gmatch("[^,;: ]+") do
         local name = part:match("^%s*(.-)%s*$")
         if name ~= "" then
             assert(VALID_TARGETS[name], "unknown MA_FUZZ_TARGETS entry: " .. tostring(name))
@@ -434,13 +439,43 @@ local function initEnvironment()
     local settings_path = Cfg.data_root .. "/ko_settings.reader.lua"
     _G.G_reader_settings = require("luasettings"):open(settings_path)
 
-    Env.Device = require("device")
-    Env.socketutil = require("socketutil")
-    local CanvasContext = require("document/canvascontext")
-    CanvasContext:init(Env.Device)
-    Env.Screen = Env.Device.screen
-    Env.UIManager = require("ui/uimanager")
-    Env.UIManager:init()
+    local need_ui_device = false
+    for i = 1, #Cfg.targets do
+        local t = Cfg.targets[i]
+        if t == "fuzz_render_slot_fsm" or t == "soak_lowram_chaos" then
+            need_ui_device = true
+            break
+        end
+    end
+
+    if need_ui_device or (os.getenv("MA_FUZZ_32BIT_ABI") or "") == "" then
+        local ok_dev, dev_or_err = pcall(require, "device")
+        if ok_dev and type(dev_or_err) == "table" then
+            Env.Device = dev_or_err
+            Env.socketutil = require("socketutil")
+            local CanvasContext = require("document/canvascontext")
+            CanvasContext:init(Env.Device)
+            Env.Screen = Env.Device.screen
+            Env.UIManager = require("ui/uimanager")
+            Env.UIManager:init()
+        elseif need_ui_device then
+            error("failed to initialize KOReader Device/UIManager: " .. tostring(dev_or_err))
+        else
+            Env.Device = nil
+            Env.Screen = nil
+            Env.UIManager = nil
+            local ok_su, su = pcall(require, "socketutil")
+            Env.socketutil = (ok_su and type(su) == "table") and su or nil
+        end
+    else
+        -- 32-bit closed-eink headless FFI/magic fuzzing (armhf / softfp under QEMU) skips
+        -- hardware /dev/input/event* probing and exercises real 32-bit POSIX FFI & native image codecs.
+        assert(ffi.sizeof("void*") == 4, "expected 32-bit pointer width for MA_FUZZ_32BIT_ABI")
+        Env.Device = nil
+        Env.Screen = nil
+        Env.UIManager = nil
+        Env.socketutil = nil
+    end
     Env.Blitbuffer = require("ffi/blitbuffer")
     Env.DataStorage = DataStorage
 
@@ -1483,9 +1518,12 @@ local function runSuite()
         mode = Cfg.selftest and "selftest" or "formal",
         fault_injected = Cfg.inject_fail,
         seed = Cfg.seed,
-        profile = os.getenv("KOREADER_HEADLESS_PROFILE") or "unknown",
-        screen_w = Env.Screen:getWidth(),
-        screen_h = Env.Screen:getHeight(),
+        profile = os.getenv("KOREADER_HEADLESS_PROFILE") or os.getenv("KO_CLOSED_STACK_FLAVOR") or "unknown",
+        arch = ffi.arch,
+        ptr_size = ffi.sizeof("void*"),
+        abi_32bit = os.getenv("MA_FUZZ_32BIT_ABI"),
+        screen_w = (Env.Screen and Env.Screen:getWidth()) or tonumber(os.getenv("KO_SHIM_WIDTH")) or 0,
+        screen_h = (Env.Screen and Env.Screen:getHeight()) or tonumber(os.getenv("KO_SHIM_HEIGHT")) or 0,
         fuzz_seconds = Cfg.fuzz_seconds,
         soak_seconds = Cfg.soak_seconds,
         targets_requested = Cfg.targets,
@@ -1553,6 +1591,12 @@ local function runSuite()
         report.rss_suite_base_kb,
         report.rss_suite_end_kb
     ))
+    io.stdout:flush()
+    io.stderr:flush()
+    if (os.getenv("MA_FUZZ_32BIT_ABI") or "") ~= "" then
+        -- Explicit clean exit avoids glibc 2.36 dlclose() ordering crash on older ARMv7 .so libs during lua_close().
+        os.exit(0, false)
+    end
 end
 
 runSuite()

@@ -403,7 +403,9 @@ class TestWorkflowContracts(unittest.TestCase):
         self.assertIn("apt_retry sudo apt-get install", rel_text)
         self.assertIn("bash scripts/verify-fast-ci.sh --no-receipt", rel_text)
         self.assertIn("bash scripts/kobo-shim/build-shim.sh --asan", rel_text)
-        self.assertIn('head_branch', rel_text)
+        self.assertIn("head_branch", rel_text)
+        self.assertIn("workflow_dispatch", rel_text)
+        self.assertIn("head_repository", rel_text)
 
 
 class TestPrePushLock4Hardening(unittest.TestCase):
@@ -587,6 +589,98 @@ class TestPrePushLock4Hardening(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         self.assertIn("All Layer 1 & Layer 2 release guards passed", res.stdout)
+
+    def test_ignores_fork_pull_request_on_same_named_main_branch(self) -> None:
+        # 1) Real green main push + failed/in-progress/rerun Fork PR targeting main with head_branch="main" -> ALLOWED
+        res_ok = self._run_with_gh_payload(
+            [
+                {
+                    "id": 501,
+                    "head_sha": self.c1,
+                    "head_branch": "main",
+                    "event": "push",
+                    "head_repository": {"full_name": "MangaAlpha/MangaAlpha.koplugin"},
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                },
+                {
+                    "id": 502,
+                    "head_sha": self.c1,
+                    "head_branch": "main",
+                    "event": "pull_request",
+                    "head_repository": {"full_name": "fork-contributor/mangaalpha.koplugin"},
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 2,
+                },
+                {
+                    "id": 503,
+                    "head_sha": self.c1,
+                    "head_branch": "main",
+                    "event": "pull_request",
+                    "head_repository": {"full_name": "fork-contributor/mangaalpha.koplugin"},
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "run_attempt": 1,
+                },
+            ]
+        )
+        self.assertEqual(res_ok.returncode, 0, f"STDOUT:\n{res_ok.stdout}\nSTDERR:\n{res_ok.stderr}")
+        self.assertIn("All Layer 1 & Layer 2 release guards passed", res_ok.stdout)
+
+        # 2) ONLY a green Fork PR (event="pull_request", head_branch="main") -> BLOCKED
+        res_pr_only = self._run_with_gh_payload(
+            [
+                {
+                    "id": 504,
+                    "head_sha": self.c1,
+                    "head_branch": "main",
+                    "event": "pull_request",
+                    "head_repository": {"full_name": "fork-contributor/mangaalpha.koplugin"},
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                }
+            ]
+        )
+        self.assertNotEqual(res_pr_only.returncode, 0)
+        self.assertIn("Lock 4", res_pr_only.stderr)
+
+        # 3) ONLY a green run from a foreign head_repository slug -> BLOCKED
+        res_foreign_repo = self._run_with_gh_payload(
+            [
+                {
+                    "id": 505,
+                    "head_sha": self.c1,
+                    "head_branch": "main",
+                    "event": "push",
+                    "head_repository": {"full_name": "evil-fork/mangaalpha.koplugin"},
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                }
+            ]
+        )
+        self.assertNotEqual(res_foreign_repo.returncode, 0)
+        self.assertIn("Lock 4", res_foreign_repo.stderr)
+
+        # 4) Green workflow_dispatch on main with matching head_repository -> ALLOWED
+        res_dispatch = self._run_with_gh_payload(
+            [
+                {
+                    "id": 506,
+                    "head_sha": self.c1,
+                    "head_branch": "main",
+                    "event": "workflow_dispatch",
+                    "head_repository": {"full_name": "mangaalpha/mangaalpha.koplugin"},
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                }
+            ]
+        )
+        self.assertEqual(res_dispatch.returncode, 0, f"STDOUT:\n{res_dispatch.stdout}\nSTDERR:\n{res_dispatch.stderr}")
 
 
 if __name__ == "__main__":
