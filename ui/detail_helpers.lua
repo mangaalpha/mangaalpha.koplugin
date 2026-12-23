@@ -853,6 +853,7 @@ function Util.buildHeaderFrame(view)
     local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
     local VerticalGroup = Util.tryRequire("ui/widget/verticalgroup")
     local HorizontalGroup = Util.tryRequire("ui/widget/horizontalgroup")
+    local HorizontalSpan = Util.tryRequire("ui/widget/horizontalspan")
     local TextWidget = Util.tryRequire("ui/widget/textwidget")
     local TextBoxWidget = Util.tryRequire("ui/widget/textboxwidget")
     local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
@@ -904,23 +905,31 @@ function Util.buildHeaderFrame(view)
         }
     end
 
-    -- Pin left column box to (left_w + gap_w) while clamping inner text to left_w
-    -- so series_title never collides with [继续阅读] on narrow 600px viewports.
-    local left_box = FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
-        bordersize = 0,
-        margin = 0,
-        padding = 0,
-        width = left_w + gap_w,
-        left_col,
-    }
+    -- FrameContainer in KOReader sizes to child width rather than self.width, so insert an
+    -- explicit HorizontalSpan filler to right-align [继续阅读] and guarantee >= gap_w (12px)
+    -- whitespace even when a cold series has no synopsis TextBoxWidget on narrow 600px screens.
+    local left_sz = type(left_col.getSize) == "function" and left_col:getSize() or nil
+    local left_nat_w = math.min(left_w, (type(left_sz) == "table" and tonumber(left_sz.w)) or 0)
+    local spacer_w = math.max(gap_w, content_w - actual_cta_w - left_nat_w)
+
+    local top_row = HorizontalGroup:new{ align = "top" }
+    top_row[#top_row + 1] = left_col
+    if HorizontalSpan then
+        top_row[#top_row + 1] = HorizontalSpan:new{ width = spacer_w }
+    else
+        top_row[#top_row + 1] = FrameContainer:new{
+            background = Blitbuffer.COLOR_WHITE,
+            bordersize = 0,
+            margin = 0,
+            padding = 0,
+            padding_left = spacer_w,
+            TextWidget:new{ text = "", face = Font:getFace("smallinfofont", 10) },
+        }
+    end
+    top_row[#top_row + 1] = view._continue_button
 
     local header_rows = VerticalGroup:new{ align = "left" }
-    header_rows[#header_rows + 1] = HorizontalGroup:new{
-        align = "top",
-        left_box,
-        view._continue_button,
-    }
+    header_rows[#header_rows + 1] = top_row
 
     if view.version_bar_mode == "chips" and #view._version_chips > 0 then
         local chip_row = HorizontalGroup:new{ align = "center" }

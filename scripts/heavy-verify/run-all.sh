@@ -566,21 +566,41 @@ if os.path.isfile(slots_path):
     admin_pass = str(creds.get("password") or admin_pass)
 
 basic_token = base64.b64encode(f"{admin_user}:{admin_pass}".encode("utf-8")).decode("ascii")
-key_req = urllib.request.Request(
-    base_url + "/api/v2/users/me/api-keys",
-    data=json.dumps({"comment": "gcp-arm64-heavy-verify"}).encode("utf-8"),
-    headers={
-        "Authorization": f"Basic {basic_token}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    },
-    method="POST",
-)
-with opener.open(key_req, timeout=20) as resp:
-    key_doc = json.loads(resp.read().decode("utf-8"))
-api_key = str(key_doc.get("key") or "")
+api_key = ""
+mint_deadline = time.monotonic() + 60.0
+last_mint_err = ""
+while time.monotonic() < mint_deadline:
+    key_req = urllib.request.Request(
+        base_url + "/api/v2/users/me/api-keys",
+        data=json.dumps({"comment": "gcp-arm64-heavy-verify"}).encode("utf-8"),
+        headers={
+            "Authorization": f"Basic {basic_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with opener.open(key_req, timeout=20) as resp:
+            key_doc = json.loads(resp.read().decode("utf-8"))
+        api_key = str(key_doc.get("key") or "")
+        if api_key:
+            break
+        last_mint_err = f"empty key payload: {key_doc}"
+    except urllib.error.HTTPError as exc:
+        body_txt = exc.read().decode("utf-8", errors="replace").strip()
+        last_mint_err = f"HTTP {exc.code}: {body_txt[:200]}"
+        if exc.code in (502, 503, 504):
+            # UpgradeMaintenanceGate may still be completing startup index migration (~200-2000ms).
+            time.sleep(0.5)
+            continue
+        raise
+    except Exception as exc:
+        last_mint_err = str(exc)
+        time.sleep(0.5)
+
 if not api_key:
-    raise RuntimeError(f"POST /api/v2/users/me/api-keys returned no key: {key_doc}")
+    raise RuntimeError(f"POST /api/v2/users/me/api-keys failed within 60s: {last_mint_err}")
 
 
 def api_json(method: str, path: str, body: dict | None = None):
@@ -588,18 +608,25 @@ def api_json(method: str, path: str, body: dict | None = None):
     headers = {"X-API-Key": api_key, "Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
-    try:
-        with opener.open(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
-            return resp.status, (json.loads(raw) if raw else {})
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace").strip()
+    last_code, last_parsed = 0, {}
+    for attempt in range(30):
+        req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
         try:
-            parsed = json.loads(raw) if raw else {}
-        except Exception:
-            parsed = {"raw": raw}
-        return exc.code, parsed
+            with opener.open(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace").strip()
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except Exception:
+                parsed = {"raw": raw}
+            last_code, last_parsed = exc.code, parsed
+            if exc.code in (502, 503, 504) and attempt < 29:
+                time.sleep(0.5)
+                continue
+            return exc.code, parsed
+    return last_code, last_parsed
 
 
 st, doc = api_json(
