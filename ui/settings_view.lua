@@ -45,7 +45,15 @@ local SettingsView = FocusManagerBase:extend{
     has_scrollbar = false,
 }
 
-SettingsView.PLUGIN_VERSION = "MangaAlpha KOReader 插件 v0.1.0"
+local function resolvePluginVersionString()
+    local ok_meta, meta = pcall(require, "_meta")
+    if ok_meta and type(meta) == "table" and type(meta.version) == "string" and meta.version ~= "" then
+        return "MangaAlpha KOReader 插件 v" .. meta.version
+    end
+    return "MangaAlpha KOReader 插件 v0.2.0"
+end
+
+SettingsView.PLUGIN_VERSION = resolvePluginVersionString()
 
 SettingsView.PAGES = { "account", "display", "plugin" }
 SettingsView.PAGE_LABELS = {

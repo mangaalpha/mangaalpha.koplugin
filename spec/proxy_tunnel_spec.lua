@@ -761,7 +761,7 @@ describe("storage.lua, usb_auth.lua, and diag_logger.lua proxy support", functio
         removeTree(tmp_dir)
     end)
 
-    it("provides v0.2.0 config defaults and atomically persists auth/display/plugin fields", function()
+    it("provides proxy/display/plugin config defaults and atomically persists auth/display/plugin fields", function()
         local opts = { data_dir = tmp_dir .. "/data", settings_dir = tmp_dir .. "/settings", ffi_util = false }
         local cfg = assert(Storage.loadConfig(opts))
         assert.are.equal("off", cfg.auth.proxy_mode)
