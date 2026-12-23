@@ -1010,7 +1010,7 @@ function EinkShell:_computeGridLayout(explicit_chrome_h)
         pager_h = pager_h,
         tab_h = tab_h,
         banner_h = banner_h,
-        prefer_min_rows = (not metrics.is_landscape) and 2 or nil,
+        prefer_min_rows = 2,
         text_scale = ts,
     })
     -- Ensure page_size is strictly cols * rows >= 1.

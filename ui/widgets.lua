@@ -143,9 +143,10 @@ function Widgets.computeGridLayout(metrics, grid_density, opts)
         rows = rows - 1
     end
 
-    -- When caller prefers >= 2 balanced rows (e.g. DetailView portrait with synopsis/versions)
-    -- and the viewport falls just short of 2 rows, gently shrink card width (<= 20%) while
-    -- preserving exact 7:10 aspect ratio so the bottom half of the screen is not left blank.
+    -- When caller prefers >= 2 balanced rows (e.g. bookshelf on 6" portrait / 10.3" landscape
+    -- or DetailView with synopsis/versions) and the viewport falls just short of 2 rows, gently
+    -- shrink card width (down to 72% / 0.85in floor) while preserving exact 7:10 aspect ratio
+    -- so the bottom half of the screen is not left blank.
     local prefer_min_rows = tonumber(options.prefer_min_rows)
     if prefer_min_rows and prefer_min_rows > rows and prefer_min_rows >= 2 then
         local target_card_h = math.floor((content_h - 2 * pad_y - (prefer_min_rows - 1) * gap_y) / prefer_min_rows)
@@ -157,7 +158,8 @@ function Widgets.computeGridLayout(metrics, grid_density, opts)
                 target_cover_w = target_cover_w - 1
                 adj_cover_h = math.floor(target_cover_w * 10 / 7)
             end
-            if target_cover_w >= math.max(min_card_w, math.floor(card_w * 0.80))
+            local shrink_min_w = math.max(90, math.floor(dpi * 0.85), math.floor(card_w * 0.72))
+            if target_cover_w >= shrink_min_w
                 and (prefer_min_rows * (adj_cover_h + title_h) + (prefer_min_rows - 1) * gap_y + 2 * pad_y) <= content_h then
                 cover_w = target_cover_w
                 cover_h = adj_cover_h

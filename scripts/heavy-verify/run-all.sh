@@ -496,42 +496,23 @@ PY
 
     local seed_dir="$work_dir/perfseed_smoke"
     local special_dir="$work_dir/special_books"
-    local data_dir="$work_dir/server_data"
-    mkdir -p "$seed_dir" "$special_dir" "$data_dir"
+    mkdir -p "$seed_dir" "$special_dir"
 
     echo "Seeding smoke dataset via $perfseed_bin --scale smoke --out-dir $seed_dir..."
     "$perfseed_bin" --scale smoke --out-dir "$seed_dir"
     generate_special_books "$special_dir"
 
-    local api_key
-    api_key="$(generate_ephemeral_api_key)"
-
-    local help_txt
-    help_txt="$("$real_bin" --help 2>&1 || true)"
-    local -a srv_args=()
-    if grep -q -- "--listen" <<<"$help_txt"; then
-        srv_args+=(--listen "127.0.0.1:${server_port}")
-    elif grep -q -- "--addr" <<<"$help_txt"; then
-        srv_args+=(--addr "127.0.0.1:${server_port}")
-    elif grep -q -- "--port" <<<"$help_txt"; then
-        srv_args+=(--port "$server_port")
-    fi
-    if grep -q -- "--data-dir" <<<"$help_txt"; then
-        srv_args+=(--data-dir "$data_dir")
+    local data_dir="$seed_dir/data"
+    if [[ ! -f "$data_dir/fake-komga-115.db" ]]; then
+        echo "ERROR: perfseed did not produce $data_dir/fake-komga-115.db" >&2
+        return 1
     fi
 
-    echo "Starting real fake-komga-115 ($real_bin) on 127.0.0.1:${server_port}..."
+    local -a srv_args=(--host 127.0.0.1 --port "$server_port" --data-dir "$data_dir")
+
+    echo "Starting real fake-komga-115 ($real_bin) on 127.0.0.1:${server_port} (data_dir=$data_dir)..."
     (
-        export PORT="$server_port"
-        export LISTEN_ADDR="127.0.0.1:${server_port}"
-        export BIND_ADDR="127.0.0.1:${server_port}"
-        export DATA_DIR="$data_dir"
-        export DB_PATH="$data_dir/mangaalpha.db"
-        export API_KEY="$api_key"
-        export ADMIN_API_KEY="$api_key"
-        export FAKE_KOMGA_API_KEY="$api_key"
-        export KOMGA_API_KEY="$api_key"
-        export BOOTSTRAP_API_KEY="$api_key"
+        export FK115_DATA_DIR="$data_dir"
         exec "$real_bin" "${srv_args[@]}"
     ) >"$server_log" 2>&1 &
     SERVER_PID=$!
@@ -562,16 +543,44 @@ PY
         return 1
     fi
 
-    echo "Mounting smoke + special libraries and scanning via real Admin/Agent API..."
-    python3 - "http://127.0.0.1:${server_port}" "$api_key" "$seed_dir" "$special_dir" "$ready_meta_json" <<'PY'
+    echo "Minting real admin API key and mounting KOPlugin Special Suite via Admin/Agent API..."
+    python3 - "http://127.0.0.1:${server_port}" "$seed_dir/slots.json" "$special_dir" "$ready_meta_json" <<'PY'
+import base64
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 
-base_url, api_key, seed_dir, special_dir, meta_out = sys.argv[1:6]
+base_url, slots_path, special_dir, meta_out = sys.argv[1:5]
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+admin_user = "perfadmin"
+admin_pass = "PerfPassword123!"
+if os.path.isfile(slots_path):
+    with open(slots_path, "r", encoding="utf-8") as sf:
+        slots_doc = json.load(sf)
+    creds = ((slots_doc.get("credentials") or {}).get("admin") or {})
+    admin_user = str(creds.get("username") or admin_user)
+    admin_pass = str(creds.get("password") or admin_pass)
+
+basic_token = base64.b64encode(f"{admin_user}:{admin_pass}".encode("utf-8")).decode("ascii")
+key_req = urllib.request.Request(
+    base_url + "/api/v2/users/me/api-keys",
+    data=json.dumps({"comment": "gcp-arm64-heavy-verify"}).encode("utf-8"),
+    headers={
+        "Authorization": f"Basic {basic_token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    },
+    method="POST",
+)
+with opener.open(key_req, timeout=20) as resp:
+    key_doc = json.loads(resp.read().decode("utf-8"))
+api_key = str(key_doc.get("key") or "")
+if not api_key:
+    raise RuntimeError(f"POST /api/v2/users/me/api-keys returned no key: {key_doc}")
 
 
 def api_json(method: str, path: str, body: dict | None = None):
@@ -580,26 +589,38 @@ def api_json(method: str, path: str, body: dict | None = None):
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
-    with opener.open(req, timeout=20) as resp:
-        raw = resp.read().decode("utf-8", errors="replace").strip()
-        return resp.status, (json.loads(raw) if raw else {})
+    try:
+        with opener.open(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace").strip()
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {"raw": raw}
+        return exc.code, parsed
 
 
-def mount_and_scan(name: str, root_path: str) -> str:
-    st, doc = api_json("POST", "/admin/api/libraries", {"name": name, "root": root_path, "path": root_path})
-    if st not in (200, 201):
-        raise RuntimeError(f"POST /admin/api/libraries ({name}) failed: status={st}")
-    lib_id = str(doc.get("id") or (doc.get("library") or {}).get("id") or "")
-    if not lib_id:
-        raise RuntimeError(f"POST /admin/api/libraries ({name}) returned no library id: {doc}")
-    st_s, _ = api_json("POST", f"/api/agent/v1/libraries/{lib_id}/scan", {})
-    if st_s not in (200, 201, 202, 204):
-        raise RuntimeError(f"POST /api/agent/v1/libraries/{lib_id}/scan failed: status={st_s}")
-    return lib_id
+st, doc = api_json(
+    "POST",
+    "/admin/api/libraries",
+    {
+        "name": "KOPlugin Special Suite",
+        "providerType": "local",
+        "rootPath": special_dir,
+        "watchEnabled": False,
+    },
+)
+if st not in (200, 201):
+    raise RuntimeError(f"POST /admin/api/libraries failed: status={st} body={doc}")
+lib_id = str(doc.get("id") or (doc.get("library") or {}).get("id") or "")
+if not lib_id:
+    raise RuntimeError(f"POST /admin/api/libraries returned no library id: {doc}")
 
-
-mount_and_scan("Smoke Seed Library", seed_dir)
-mount_and_scan("KOPlugin Special Suite", special_dir)
+st_s, sdoc = api_json("POST", f"/api/agent/v1/libraries/{lib_id}/scan", {})
+if st_s not in (200, 201, 202, 204, 409):
+    raise RuntimeError(f"POST /api/agent/v1/libraries/{lib_id}/scan failed: status={st_s} body={sdoc}")
 
 special_geom_id = ""
 special_epub_id = ""
@@ -607,7 +628,7 @@ special_series_id = ""
 deadline = time.monotonic() + 60.0
 while time.monotonic() < deadline:
     try:
-        st_b, bdoc = api_json("GET", "/api/v1/books?size=200")
+        st_b, bdoc = api_json("GET", f"/api/v1/books?library_id={lib_id}&size=20")
         if st_b == 200:
             items = bdoc.get("content") if isinstance(bdoc, dict) else bdoc
             if isinstance(items, list):
@@ -625,7 +646,7 @@ while time.monotonic() < deadline:
             break
     except Exception:
         pass
-    time.sleep(1.0)
+    time.sleep(0.5)
 
 if not special_geom_id or not special_epub_id:
     raise SystemExit(
@@ -637,12 +658,14 @@ with open(meta_out, "w", encoding="utf-8") as fh:
         "url": base_url,
         "api_key": api_key,
         "is_synthetic": False,
+        "special_library_id": lib_id,
         "special_series_id": special_series_id,
         "special_geom_book_id": special_geom_id,
         "special_epub_book_id": special_epub_id,
     }, fh, indent=2)
 print(
-    f"Real fake-komga-115 ready: geom_book={special_geom_id} epub_book={special_epub_id} series={special_series_id}"
+    f"Real fake-komga-115 ready: lib={lib_id} geom_book={special_geom_id} "
+    f"epub_book={special_epub_id} series={special_series_id}"
 )
 PY
 }

@@ -1228,6 +1228,7 @@ def _build_9_hd_sheets(
     )
     kobo_tiles: list[tuple[str, dict[str, Any]]] = []
     cage_kobo_prio = ("bookshelf", "reader_page", "reader_page_turn", "series_detail", "bookshelf_settings")
+    cage_kobo_color_prio = ("bookshelf", "color_cal", "reader_page", "reader_page_turn", "series_detail", "bookshelf_settings")
     for stack_key, short_tag in kobo_stacks:
         grp = [
             e for e in raw_entries
@@ -1235,7 +1236,8 @@ def _build_9_hd_sheets(
             or e.get("stack_id") == stack_key
             or e.get("profile") == stack_key
         ]
-        for e in _select_prioritized(grp, 3, cage_kobo_prio):
+        prio = cage_kobo_color_prio if stack_key == "stack2_kobo_mtk_color" else cage_kobo_prio
+        for e in _select_prioritized(grp, 3, prio):
             badge = _stack_badge(e)
             lbl = f"{short_tag} {_short_step_label(e)}" + (f" | {badge}" if badge else "")
             kobo_tiles.append((lbl, e))

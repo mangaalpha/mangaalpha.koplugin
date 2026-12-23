@@ -434,6 +434,30 @@ describe("ui.widgets grid layout, coalescer, StaticGrid, and EinkPagerBar", func
         assert.is_true(scribe_l.cols > scribe_p.cols)
     end)
 
+    it("delivers balanced >=2-row shelves on 6-inch portrait and 10.3-inch landscape when prefer_min_rows=2", function()
+        local cases = {
+            { name = "kindle-entry-6", w = 600, h = 800, dpi = 167, chrome = 175, min_cols = 3, min_rows = 2 },
+            { name = "kobo-clara-6", w = 758, h = 1024, dpi = 212, chrome = 225, min_cols = 3, min_rows = 2 },
+            { name = "boox-103-land", w = 2480, h = 1860, dpi = 300, chrome = 315, min_cols = 5, min_rows = 2 },
+        }
+        for i = 1, #cases do
+            local c = cases[i]
+            local m = Theme.getScreenMetrics({ w = c.w, h = c.h, dpi = c.dpi })
+            local content_h = c.h - c.chrome
+            local layout = Widgets.computeGridLayout(m, "standard", {
+                content_w = c.w,
+                content_h = content_h,
+                prefer_min_rows = 2,
+                text_scale = 1.0,
+            })
+            assert.is_true(layout.cols >= c.min_cols, c.name .. " cols")
+            assert.is_true(layout.rows >= c.min_rows, c.name .. " rows")
+            assert.is_true(layout.total_w <= c.w, c.name .. " total_w")
+            assert.is_true(layout.total_h <= content_h, c.name .. " total_h")
+            assert.are.equal(math.floor(layout.cover_w * 10 / 7), layout.cover_h, c.name .. " 7:10 ratio")
+        end
+    end)
+
     it("draws pure 1-bit 1px black dashed segments on DashedPlaceholderBox", function()
         local box = Widgets.DashedPlaceholderBox:new{
             width = 140,

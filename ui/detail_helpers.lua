@@ -868,8 +868,15 @@ function Util.buildHeaderFrame(view)
     local pad_h = 14
     local pad_v = 8
     local content_w = math.max(200, metrics.w - pad_h * 2)
-    local cta_w = math.max(140, math.floor(content_w * 0.28))
-    local left_w = math.max(140, content_w - cta_w - 12)
+    local cta_sz = view._continue_button and type(view._continue_button.getSize) == "function"
+        and view._continue_button:getSize() or nil
+    local actual_cta_w = (type(cta_sz) == "table" and tonumber(cta_sz.w)) or 0
+    local cta_w = math.max(140, math.floor(content_w * 0.28), actual_cta_w)
+    local gap_w = 12
+    local left_w = math.max(120, content_w - cta_w - gap_w)
+    local back_sz = view._back_button and type(view._back_button.getSize) == "function"
+        and view._back_button:getSize() or nil
+    local back_w = math.max(60, (type(back_sz) == "table" and tonumber(back_sz.w)) or 110)
 
     local left_col = VerticalGroup:new{ align = "left" }
     left_col[#left_col + 1] = HorizontalGroup:new{
@@ -879,7 +886,7 @@ function Util.buildHeaderFrame(view)
             text = "  " .. view.series_title,
             face = Font:getFace("cfont", theme.scaleFont(18, ts)),
             bold = true,
-            max_width = math.max(80, left_w - 110),
+            max_width = math.max(60, left_w - back_w - 8),
         },
     }
     left_col[#left_col + 1] = TextWidget:new{
@@ -897,10 +904,21 @@ function Util.buildHeaderFrame(view)
         }
     end
 
+    -- Pin left column box to (left_w + gap_w) while clamping inner text to left_w
+    -- so series_title never collides with [继续阅读] on narrow 600px viewports.
+    local left_box = FrameContainer:new{
+        background = Blitbuffer.COLOR_WHITE,
+        bordersize = 0,
+        margin = 0,
+        padding = 0,
+        width = left_w + gap_w,
+        left_col,
+    }
+
     local header_rows = VerticalGroup:new{ align = "left" }
     header_rows[#header_rows + 1] = HorizontalGroup:new{
         align = "top",
-        left_col,
+        left_box,
         view._continue_button,
     }
 

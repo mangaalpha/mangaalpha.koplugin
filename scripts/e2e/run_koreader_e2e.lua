@@ -689,11 +689,12 @@ function H.navigateReaderToPage(rw, target_page)
             local cur = tonumber(rw.current_page)
                 or (type(rw.getCurrentPage) == "function" and tonumber(rw:getCurrentPage()))
                 or 1
-            if cur >= target_page then
+            if cur == target_page then
                 break
-            end
-            if type(rw.nextSlot) == "function" then
+            elseif cur < target_page and type(rw.nextSlot) == "function" then
                 pcall(rw.nextSlot, rw)
+            elseif cur > target_page and type(rw.prevSlot) == "function" then
+                pcall(rw.prevSlot, rw)
             else
                 break
             end
@@ -719,6 +720,8 @@ function H.runSpecialGeometryJourney(shell, geom_book)
     H.pumpUiLoop(function() return false end, 0.25)
 
     local rw = CTX.UIManager:getTopmostVisibleWidget()
+    -- Reset to page 1 explicitly so prior profile progress synced on the shared server never pollutes P1 capture.
+    H.navigateReaderToPage(rw, 1)
     -- Page 1: small page upscale + auto-crop
     H.captureScreen("09_special_geom_p1_upscale.png", {
         step = "special_geom_p1_upscale",
@@ -1033,6 +1036,8 @@ local function runCageMode()
     H.pumpUiLoop(function() return false end, 0.25)
 
     local reader_widget = CTX.UIManager:getTopmostVisibleWidget()
+    -- Always anchor cage-mode reader evidence at page 1 so prior stack progress never leaks across cages.
+    H.navigateReaderToPage(reader_widget, 1)
     H.measurePluginTelemetry(reader_widget)
 
     H.captureScreen("03_reader_page.png", {
@@ -1148,6 +1153,8 @@ local function runFullMode()
     H.pumpUiLoop(function() return false end, 0.25)
 
     local reader_widget = CTX.UIManager:getTopmostVisibleWidget()
+    -- Always anchor cage-mode reader evidence at page 1 so prior stack progress never leaks across cages.
+    H.navigateReaderToPage(reader_widget, 1)
     H.measurePluginTelemetry(reader_widget)
 
     H.captureScreen("03_reader_page.png", {
@@ -1228,9 +1235,38 @@ local function runFullMode()
                 H.pumpUiLoop(function() return false end, 0.25)
                 assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
                     "MonoBottomSheet height jumped switching to 常规 tab")
+                local gen_pages = (type(sheet.pages) == "table" and #sheet.pages)
+                    or tonumber(sheet.total_pages)
+                    or 1
+                if gen_pages > 1 and type(sheet.setPage) == "function" then
+                    sheet:setPage(gen_pages)
+                    H.pumpUiLoop(function() return false end, 0.25)
+                    assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
+                        "MonoBottomSheet height jumped turning to 常规 tab last page")
+                end
+                local gen_expected = {}
+                local visible_blocks = type(sheet.pages) == "table" and sheet.pages[sheet.page] or nil
+                if type(visible_blocks) == "table" then
+                    local key_labels = {
+                        show_page_number = "显示底部页码",
+                        full_refresh_policy = "每1页",
+                        swipe_animation = "分段刷新",
+                        native_frontlight = "打开设备原生前光/色温面板",
+                    }
+                    for i = 1, #visible_blocks do
+                        local b = visible_blocks[i]
+                        local lbl = type(b) == "table" and key_labels[b.key]
+                        if lbl then
+                            gen_expected[#gen_expected + 1] = lbl
+                        end
+                    end
+                end
+                if #gen_expected == 0 then
+                    gen_expected = { "分段刷新", "每1页", "显示底部页码" }
+                end
                 H.captureScreen("05c_reader_settings_general.png", {
                     step = "reader_settings_general",
-                    expected_texts = { "分段刷新", "每1页", "显示底部页码" },
+                    expected_texts = gen_expected,
                 })
                 ch_now:selectSettingsTab(2)
                 H.pumpUiLoop(function() return false end, 0.25)
