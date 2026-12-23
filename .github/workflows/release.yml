@@ -111,7 +111,7 @@ jobs:
           sudo bash scripts/ci/sanitize-ubuntu-apt.sh
           source scripts/ci/sanitize-ubuntu-apt.sh
           apt_retry sudo apt-get update
-          apt_retry sudo apt-get install -y --no-install-recommends luajit luarocks liblua5.1-0-dev build-essential
+          apt_retry sudo apt-get install -y --no-install-recommends luajit luarocks lua-socket liblua5.1-0-dev build-essential
           sudo luarocks --lua-version=5.1 install luacheck 1.2.0
           sudo luarocks --lua-version=5.1 install busted 2.3.0
 
