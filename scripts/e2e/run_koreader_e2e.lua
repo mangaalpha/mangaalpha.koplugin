@@ -1057,6 +1057,19 @@ local function runCageMode()
         expected_texts = {},
     })
 
+    -- On color closed e-ink stacks (e.g. Kobo Libra Colour 32bpp/16bpp, Kindle Colorsoft),
+    -- turn to page 4 of the special geometry/color calibration book and capture 04b_color_cal.png
+    -- so both the stack verifier and verify-visual-groundtruth.py verify zero R/B channel swap.
+    if CTX.has_color == true and CFG.special_geom_book_id ~= ""
+        and tostring(target_book.id or "") == CFG.special_geom_book_id then
+        H.navigateReaderToPage(reader_widget, 4)
+        H.captureScreen("04b_color_cal.png", {
+            step = "color_cal",
+            expected_texts = {},
+            expect_color_calibration = true,
+        })
+    end
+
     H.closeWidget(reader_widget)
     H.closeWidget(detail_widget)
 
