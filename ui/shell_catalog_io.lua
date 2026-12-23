@@ -1231,35 +1231,49 @@ function ShellCatalogIO.attach(EinkShell, deps)
             return nil
         end
 
-        -- 1. Online reflowable/DRM EPUB -> hand off to native KOReader ReaderUI via NativeEpubBridge.
         local NativeEpubBridge = H.safeRequire("reader/native_epub_bridge")
+        local function handoffToNativeEpub(target_book, target_ctx, force_handoff)
+            if type(NativeEpubBridge) ~= "table" then
+                return nil
+            end
+            local bridge = (type(NativeEpubBridge.default) == "function")
+                and NativeEpubBridge.default() or NativeEpubBridge
+            if type(bridge) ~= "table" or type(bridge.openEpub) ~= "function" then
+                return nil
+            end
+            local epub_ctx = {
+                plugin = self.plugin,
+                api_client = self.api_client,
+                storage = self._storage,
+                storage_opts = self.storage_opts,
+                launcher = self._launcher,
+                diag = self.diag or self._diag,
+                device_id = self:_resolveDeviceId(),
+                books = type(target_ctx) == "table" and target_ctx.books or nil,
+                index = type(target_ctx) == "table" and target_ctx.index or nil,
+                series = type(target_ctx) == "table" and target_ctx.series or nil,
+                ui_manager = self.ui_manager,
+                force_epub_handoff = force_handoff == true,
+                on_open_next_comic = function(next_book, next_ctx)
+                    return self:openBook(next_book, next_ctx)
+                end,
+            }
+            return bridge:openEpub(target_book, epub_ctx)
+        end
+
+        -- 1. Online reflowable/DRM EPUB -> hand off to native KOReader ReaderUI via NativeEpubBridge.
         if type(NativeEpubBridge) == "table"
             and type(NativeEpubBridge.isTextOrDrmEpub) == "function"
             and NativeEpubBridge.isTextOrDrmEpub(book_obj) then
-            local bridge = (type(NativeEpubBridge.default) == "function")
-                and NativeEpubBridge.default() or NativeEpubBridge
-            if type(bridge) == "table" and type(bridge.openEpub) == "function" then
-                local epub_ctx = {
-                    plugin = self.plugin,
-                    api_client = self.api_client,
-                    storage = self._storage,
-                    storage_opts = self.storage_opts,
-                    launcher = self._launcher,
-                    diag = self.diag or self._diag,
-                    device_id = self:_resolveDeviceId(),
-                    books = type(ctx) == "table" and ctx.books or nil,
-                    index = type(ctx) == "table" and ctx.index or nil,
-                    series = type(ctx) == "table" and ctx.series or nil,
-                    ui_manager = self.ui_manager,
-                    on_open_next_comic = function(next_book, next_ctx)
-                        return self:openBook(next_book, next_ctx)
-                    end,
-                }
-                return bridge:openEpub(book_obj, epub_ctx)
+            local epub_res = handoffToNativeEpub(book_obj, ctx, false)
+            if epub_res ~= nil then
+                return epub_res
             end
         end
 
         -- 2. Comic archive (CBZ/CBR/PDF/DIVINA) -> open inside our low-memory streaming MangaReader.
+        --    If server lazily discovers a freshly-scanned .epub is reflowable/DRM (HTTP 422 on /pages),
+        --    MangaReader closes itself and delegates here via on_epub_handoff.
         local StreamReader = H.safeRequire("reader/stream_reader")
         if type(StreamReader) == "table" and type(StreamReader.new) == "function" then
             local reader = StreamReader.new({
@@ -1278,6 +1292,9 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 device = self.device,
                 ui_manager = self.ui_manager,
                 text_scale = self.text_scale,
+                on_epub_handoff = function(hbook, hctx)
+                    return handoffToNativeEpub(hbook, hctx or ctx, true)
+                end,
                 on_close = function()
                     self:_setDirty("ui")
                 end,

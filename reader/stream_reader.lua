@@ -224,6 +224,7 @@ local MangaReader = Theme.BaseWidget:extend{
     device = nil,
     ui_manager = nil,
     on_close = nil,
+    on_epub_handoff = nil,
     on_volume_changed = nil,
     on_progress_saved = nil,
     text_scale = 1.0,

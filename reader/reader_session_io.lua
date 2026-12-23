@@ -860,6 +860,17 @@ function Methods:loadManifest(opts)
                 self:_handleArchiveLocked(meta, lock_err)
                 return
             end
+            if tonumber(meta.status) == 422 and type(self.on_epub_handoff) == "function" then
+                local bridge = Theme.safeRequire("reader.native_epub_bridge")
+                if type(bridge) == "table" and type(bridge.isEpubFileCandidate) == "function"
+                    and bridge.isEpubFileCandidate(self.book) then
+                    local hbook, hfn = self.book, self.on_epub_handoff
+                    local hctx = { books = self.books, index = self.book_index, series = self.series }
+                    self:close()
+                    pcall(hfn, hbook, hctx)
+                    return
+                end
+            end
             local err_text = (type(data) == "string" and data ~= "" and data)
                 or (type(meta_or_err) == "string" and meta_or_err ~= "" and meta_or_err)
                 or meta.error

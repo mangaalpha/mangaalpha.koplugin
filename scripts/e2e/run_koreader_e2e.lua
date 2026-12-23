@@ -794,7 +794,8 @@ function H.runEpubHandoff(shell, epub_book)
         end, 20.0)
         assert(epub_ready, "native ReaderUI did not open streaming EPUB")
         local epub_texts = {}
-        if CTX.is_synthetic_server then
+        if CTX.is_synthetic_server
+            or (CFG.special_epub_book_id ~= "" and tostring(epub_book.id) == CFG.special_epub_book_id) then
             H.appendNonEmptyText(epub_texts, "第一章 起点 — Chapter 1: Beginning")
             H.appendNonEmptyText(epub_texts, "English words, 12345 & 日本語テスト。")
         else

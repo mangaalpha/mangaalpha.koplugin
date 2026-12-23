@@ -1806,4 +1806,60 @@ describe("NativeEpubBridge (reader/native_epub_bridge.lua)", function()
         assert.is_true(bridge:onEndOfBook(plugin))
         assert.are.equal("comic-next", opened_comic)
     end)
+
+    it("hands off lazily-probed reflowable EPUBs (optimistic epubDivinaCompatible=true) on HTTP 422", function()
+        local StreamReader = require("reader.stream_reader")
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local epub_path = Storage.getEpubCachePath("epub-lazy-422", storage_opts)
+        Storage.ensureZones(storage_opts)
+        Storage.atomicWriteFile(epub_path, "PK\3\4EPUB_LAZY", { ffi_util = false })
+
+        -- Server Zero-Implicit-Archive-Opening scans fresh .epub with optimistic DIVINA flags.
+        local fresh_epub = {
+            id = "epub-lazy-422",
+            name = "02_koplugin_multilang.epub",
+            media = {
+                mediaType = "application/epub+zip",
+                mediaProfile = "DIVINA",
+                epubDivinaCompatible = true,
+                pagesCount = 0,
+            },
+        }
+        assert.is_false(NativeEpubBridge.isTextOrDrmEpub(fresh_epub))
+        assert.is_true(NativeEpubBridge.isEpubFileCandidate(fresh_epub))
+
+        local handed_off_path = nil
+        local bridge = NativeEpubBridge.new({
+            storage = Storage,
+            storage_opts = storage_opts,
+            launcher = Launcher,
+            reader_ui = {
+                showReader = function(_self, path)
+                    handed_off_path = path
+                end,
+            },
+        })
+
+        local handed_off_book = nil
+        local reader = StreamReader.new({
+            book = fresh_epub,
+            page_source = {
+                getManifest = function(_self, _bid, cb)
+                    cb(false, "HTTP 422", { status = 422, error = "reflowable epub" })
+                end,
+            },
+            storage = Storage,
+            storage_opts = storage_opts,
+            on_epub_handoff = function(bk, hctx)
+                handed_off_book = bk
+                hctx = hctx or {}
+                hctx.force_epub_handoff = true
+                bridge:openEpub(bk, hctx)
+            end,
+        })
+        reader:loadManifest()
+        assert.is_true(reader._closed == true)
+        assert.are.equal("epub-lazy-422", handed_off_book and handed_off_book.id)
+        assert.are.equal(epub_path, handed_off_path)
+    end)
 end)

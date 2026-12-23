@@ -298,6 +298,38 @@ end
 -- Pure Classification & Anti-400 Progress Payload Mapper
 -- ============================================================================
 
+--- Identify any `.epub` file candidate even when server scan optimistically marks
+-- `epubDivinaCompatible = true` prior to first-open layout probing (Zero Implicit
+-- Archive Opening). Used as the safe gate for StreamReader HTTP 422 fallback handoff.
+function NativeEpubBridge.isEpubFileCandidate(book)
+    if type(book) ~= "table" then
+        return false
+    end
+    local media = type(book.media) == "table" and book.media or {}
+    local profile = string.upper(tostring(
+        book.mediaProfile or book.media_profile or media.mediaProfile or media.media_profile or ""
+    ))
+    local media_type = string.lower(tostring(
+        book.mediaType or book.media_type or media.mediaType or media.media_type or ""
+    ))
+    if profile == "EPUB" or media_type == "application/epub+zip" then
+        return true
+    end
+    local name_candidates = {
+        book.url,
+        book.filename,
+        book.file_name,
+        book.fileName,
+        book.name,
+    }
+    for i = 1, #name_candidates do
+        if extractLowerExt(name_candidates[i]) == "epub" then
+            return true
+        end
+    end
+    return false
+end
+
 --- Identify reflowable text/DRM EPUBs eligible for native KOReader ReaderUI handoff.
 -- Strictly excludes comics (CBZ/CBR/PDF/DIVINA) and image-pack fixed-layout EPUBs.
 function NativeEpubBridge.isTextOrDrmEpub(book)
@@ -977,7 +1009,9 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
     end
     ctx = type(ctx) == "table" and ctx or {}
 
-    if not NativeEpubBridge.isTextOrDrmEpub(book) then
+    local epub_eligible = NativeEpubBridge.isTextOrDrmEpub(book)
+        or (ctx.force_epub_handoff == true and NativeEpubBridge.isEpubFileCandidate(book))
+    if not epub_eligible then
         if type(cb) == "function" then
             cb(false, "not_text_epub")
         end
