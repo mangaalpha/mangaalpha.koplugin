@@ -339,17 +339,19 @@ local CTX = {
     socketutil = require("socketutil"),
     Device = require("device"),
     CanvasContext = require("document/canvascontext"),
-    UIManager = require("ui/uimanager"),
-    Event = require("ui/event"),
-    Geom = require("ui/geometry"),
-    PluginLoader = require("pluginloader"),
     isolated_plugins_dir = isolated_plugins_dir,
     is_synthetic_server = CFG.is_synthetic_env,
 }
 
+-- KOReader requires CanvasContext:init(Device) and UIManager:init() BEFORE
+-- requiring pluginloader / fontlist / UI widgets (otherwise Device:isKindle() is nil).
 CTX.CanvasContext:init(CTX.Device)
 CTX.Screen = CTX.Device.screen
+CTX.UIManager = require("ui/uimanager")
 CTX.UIManager:init()
+CTX.Event = require("ui/event")
+CTX.Geom = require("ui/geometry")
+CTX.PluginLoader = require("pluginloader")
 CTX.sw = CTX.Screen:getWidth()
 CTX.sh = CTX.Screen:getHeight()
 CTX.has_color = CTX.Device:hasColorScreen()
