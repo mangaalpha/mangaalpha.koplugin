@@ -405,6 +405,7 @@ function MangaReader:init()
     self._slot_load_state = "loading"
     self._slot_error_msg = nil
     self._slot_reconnect_attempted = {}
+    self._lazy_probe_refetched = {}
     self._error_panel_buttons = nil
     self._error_panel_dimen = nil
     self._error_panel_focus_idx = 1
@@ -467,6 +468,30 @@ function MangaReader:_bindRemoteControl()
     if type(RemoteControl) ~= "table" or type(RemoteControl.bindView) ~= "function" then
         return
     end
+    local function hasOpenTransition(reader)
+        return reader.chrome ~= nil
+            and type(reader.chrome.active_transition_dialog) == "table"
+            and not reader.chrome.active_transition_dialog._closed
+    end
+    local function stepTurn(reader, is_next)
+        if not reader.manifest or type(reader.slots) ~= "table" or #reader.slots == 0
+            or hasOpenTransition(reader) then
+            return false
+        end
+        local prev_bid = reader:getBookId()
+        local at_boundary, ok
+        if is_next then
+            at_boundary = reader.current_slot_index >= #reader.slots
+            ok = reader:nextSlot()
+        else
+            at_boundary = reader.current_slot_index <= 1
+            ok = reader:prevSlot()
+        end
+        if at_boundary or ok == false or reader:getBookId() ~= prev_bid or hasOpenTransition(reader) then
+            return false
+        end
+        return true
+    end
     RemoteControl.bindView(self, {
         is_enabled = function(reader)
             return reader:_isRemoteControlEnabled()
@@ -477,10 +502,10 @@ function MangaReader:_bindRemoteControl()
             end
         end,
         on_next = function(reader)
-            reader:nextSlot()
+            return stepTurn(reader, true)
         end,
         on_prev = function(reader)
-            reader:prevSlot()
+            return stepTurn(reader, false)
         end,
         on_goto_view = function(idx, reader)
             reader:goToSlot(idx)
@@ -757,6 +782,10 @@ function MangaReader:nextSlot()
         end
     end
 
+    if not self.manifest or type(self.slots) ~= "table" or #self.slots == 0 then
+        return false
+    end
+
     self._last_nav_dir = 1
     if self.current_slot_index < #self.slots then
         return self:goToSlot(self.current_slot_index + 1)
@@ -802,6 +831,10 @@ function MangaReader:prevSlot()
             self:_setDirty("partial")
             return true
         end
+    end
+
+    if not self.manifest or type(self.slots) ~= "table" or #self.slots == 0 then
+        return false
     end
 
     self._last_nav_dir = -1
@@ -874,6 +907,7 @@ function MangaReader:switchVolume(target_book, target_index, opts)
     self._slot_load_state = "loading"
     self._slot_error_msg = nil
     self._slot_reconnect_attempted = {}
+    self._lazy_probe_refetched = {}
     self._error_panel_buttons = nil
     self._error_panel_dimen = nil
     self._pending_progress_page = nil

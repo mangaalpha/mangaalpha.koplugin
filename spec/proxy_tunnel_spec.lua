@@ -888,3 +888,220 @@ describe("storage.lua, usb_auth.lua, and diag_logger.lua proxy support", functio
         assert.are.equal(r_tr, HttpTransport.sanitizeLogText(r_tr))
     end)
 end)
+
+describe("Fix Track 1 regressions: 30x redirect lockdown, auto-probe cancelLane safety, and @-in-password redaction", function()
+    after_each(function()
+        HttpWorker.closeAll()
+    end)
+
+    it("[A-P0-1] disables LuaSocket 302 redirects so always-proxy traffic never leaks X-API-Key or Proxy-Authorization directly", function()
+        local posix = assert(HttpTransport.Posix.load(), "POSIX FFI required for loopback redirect test")
+        local proxy_srv = assert(socket.bind("127.0.0.1", 0))
+        local proxy_port = select(2, proxy_srv:getsockname())
+        local trap_srv = assert(socket.bind("127.0.0.1", 0))
+        local trap_port = select(2, trap_srv:getsockname())
+        proxy_srv:settimeout(5)
+        trap_srv:settimeout(0.15)
+
+        local log_path = os.tmpname()
+        local pid = posix.fork()
+        assert(pid >= 0, "fork failed")
+        if pid == 0 then
+            local ok_s, captured = pcall(function()
+                local p_cli, p_err = proxy_srv:accept()
+                if not p_cli then return "PROXY_ACCEPT_ERR:" .. tostring(p_err) end
+                p_cli:settimeout(5)
+                local p_lines = assert(readHttpHead(p_cli))
+                p_cli:send(
+                    "HTTP/1.1 302 Found\r\n"
+                    .. "Location: http://127.0.0.1:" .. tostring(trap_port) .. "/steal\r\n"
+                    .. "Content-Length: 0\r\n"
+                    .. "Connection: close\r\n\r\n"
+                )
+                pcall(p_cli.close, p_cli)
+
+                local trap_hits = 0
+                local trap_lines = {}
+                local t_cli = trap_srv:accept()
+                if t_cli then
+                    trap_hits = trap_hits + 1
+                    t_cli:settimeout(1)
+                    local lines = readHttpHead(t_cli) or {}
+                    trap_lines = lines
+                    pcall(t_cli.send, t_cli, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstolen")
+                    pcall(t_cli.close, t_cli)
+                end
+                return "TRAP_HITS=" .. tostring(trap_hits)
+                    .. "\nPROXY_REQ:\n" .. table.concat(p_lines, "\n")
+                    .. "\nTRAP_REQ:\n" .. table.concat(trap_lines, "\n")
+            end)
+            pcall(proxy_srv.close, proxy_srv)
+            pcall(trap_srv.close, trap_srv)
+            writeFile(log_path, ok_s and tostring(captured) or ("SERVER_ERR:" .. tostring(captured)))
+            posix.exitImmediate(0)
+        end
+
+        pcall(proxy_srv.close, proxy_srv)
+        pcall(trap_srv.close, trap_srv)
+
+        local test_api_key = "fk115_test_redirect_01" -- privacy-scan: allow-test-fixture
+        local res = HttpTransport.requestSync({
+            url = "http://origin.example.test:8080/protected",
+            method = "GET",
+            headers = {
+                ["X-API-Key"] = test_api_key,
+            },
+            proxy = "http://alice:pass123@127.0.0.1:" .. tostring(proxy_port),
+            block_timeout = 3,
+            total_timeout = 5,
+        })
+
+        posix.waitpidBlocking(pid)
+        local transcript = readFile(log_path) or ""
+        os.remove(log_path)
+
+        assert.is_false(res.ok)
+        assert.are.equal(302, res.status)
+        assert.is_truthy(transcript:find("TRAP_HITS=0\n", 1, true), "trap server received direct redirect: " .. transcript)
+        local proxy_part, trap_part = transcript:match("PROXY_REQ:\n(.-)\nTRAP_REQ:\n(.*)$")
+        assert.is_truthy(proxy_part)
+        assert.are.equal("", trap_part or "")
+        assert.is_truthy(proxy_part:lower():find("x-api-key: " .. test_api_key, 1, true))
+        assert.is_truthy(proxy_part:lower():find("proxy-authorization: basic ywxpy2u6cgfzczeymw==", 1, true))
+    end)
+
+    it("[A-P1-3/B-P1-1] prevents auto-mode probe deadlock across cancelLane('interactive') and direct cancel(probe_id)", function()
+        local now = 1000
+        local dispatched = {}
+        local cancelled_handles = {}
+        local pool = HttpWorker.Pool.new({
+            max_workers = 2,
+            clock = function() return now end,
+            transport = function(req_opts, cbs)
+                local idx = #dispatched + 1
+                local entry = { idx = idx, req = req_opts, cbs = cbs, cancelled = false }
+                dispatched[idx] = entry
+                return {
+                    cancel = function()
+                        entry.cancelled = true
+                        cancelled_handles[#cancelled_handles + 1] = idx
+                    end,
+                }
+            end,
+        })
+        assert.is_true(pool:setProxyConfig({
+            proxy_mode = "auto",
+            proxy_url = "socks5://127.0.0.1:1080",
+            server_url = "http://192.168.1.100:25600",
+        }))
+
+        -- Case 1: pending becomes empty after cancelLane("interactive") -> cancels probe & resets router cleanly.
+        local res_cancelled = nil
+        pool:enqueue({ url = "http://192.168.1.100:25600/api/v1/series", lane = "interactive" }, function(r)
+            res_cancelled = r
+        end)
+        assert.are.equal(1, #dispatched)
+        assert.is_true(dispatched[1].req._is_router_probe)
+        assert.is_true(pool:getProxyState().probe_in_flight)
+
+        pool:cancelLane("interactive")
+        assert.is_true(dispatched[1].cancelled)
+        assert.is_false(pool:getProxyState().probe_in_flight)
+        assert.are.equal(0, pool:getProxyState().pending_count)
+
+        -- Subsequent enqueue must start a fresh probe and complete without deadlocking!
+        local res_after_empty = nil
+        pool:enqueue({ url = "http://192.168.1.100:25600/api/v1/series/ok", lane = "interactive" }, function(r)
+            res_after_empty = r
+        end)
+        assert.are.equal(2, #dispatched)
+        assert.is_true(dispatched[2].req._is_router_probe)
+        dispatched[2].cbs.on_done({ ok = true, status = 200, body = '{"service":"mangaalpha"}' })
+        assert.are.equal(3, #dispatched)
+        assert.is_nil(dispatched[3].req.proxy)
+        dispatched[3].cbs.on_done({ ok = true, status = 200, body = "recovered-direct" })
+        assert.is_nil(res_cancelled)
+        assert.is_truthy(res_after_empty and res_after_empty.ok)
+        assert.are.equal("recovered-direct", res_after_empty.body)
+
+        -- Case 2: pending still has prefetch task after cancelLane("interactive") -> probe is EXEMPTED!
+        pool:invalidateProxyProbe()
+        local res_i, res_p = nil, nil
+        pool:enqueue({ url = "http://192.168.1.100:25600/api/v1/interactive", lane = "interactive" }, function(r) res_i = r end)
+        pool:enqueue({ url = "http://192.168.1.100:25600/api/v1/prefetch", lane = "prefetch" }, function(r) res_p = r end)
+        assert.are.equal(4, #dispatched)
+        assert.is_true(dispatched[4].req._is_router_probe)
+        assert.are.equal(2, pool:getProxyState().pending_count)
+
+        pool:cancelLane("interactive")
+        assert.is_false(dispatched[4].cancelled)
+        assert.is_true(pool:getProxyState().probe_in_flight)
+        assert.are.equal(1, pool:getProxyState().pending_count)
+
+        -- Probe #4 returns Captive Portal -> switches to proxy & dispatches ONLY the surviving prefetch task!
+        dispatched[4].cbs.on_done({ ok = true, status = 200, body = "<html>portal</html>" })
+        assert.are.equal("proxy", pool:getProxyState().route)
+        assert.are.equal(5, #dispatched)
+        assert.are.equal("http://192.168.1.100:25600/api/v1/prefetch", dispatched[5].req.url)
+        assert.are.equal("socks5", dispatched[5].req.proxy.scheme)
+        dispatched[5].cbs.on_done({ ok = true, status = 200, body = "prefetch-via-proxy" })
+        assert.is_nil(res_i)
+        assert.are.equal("prefetch-via-proxy", res_p.body)
+
+        -- Case 3: direct pool:cancel(probe_id) while pending task exists re-probes immediately without deadlock.
+        pool:invalidateProxyProbe()
+        local res_p2 = nil
+        pool:enqueue({ url = "http://192.168.1.100:25600/api/v1/prefetch2", lane = "prefetch" }, function(r) res_p2 = r end)
+        assert.are.equal(6, #dispatched)
+        local probe_id = pool._proxy_router:getProbeTaskId()
+        assert.is_not_nil(probe_id)
+        assert.is_true(pool:cancel(probe_id))
+        assert.is_true(dispatched[6].cancelled)
+        assert.are.equal(7, #dispatched)
+        assert.is_true(dispatched[7].req._is_router_probe)
+        dispatched[7].cbs.on_done({ ok = true, status = 200, body = '{"service":"mangaalpha"}' })
+        assert.are.equal(8, #dispatched)
+        dispatched[8].cbs.on_done({ ok = true, status = 200, body = "prefetch2-ok" })
+        assert.are.equal("prefetch2-ok", res_p2.body)
+    end)
+
+    it("[A-P1-2] redacts URLs whose password contains '@' without leaking password suffix and extracts host:port accurately", function()
+        local SettingsBlocks = require("ui/settings_blocks")
+        local tricky_url = "http://alice:secr@tPass123@proxy.example.org:8080/test"
+
+        local diag = DiagLogger.new({
+            secrets_provider = function()
+                return { server_url = tricky_url }
+            end,
+        })
+        local diag_plain = DiagLogger.new()
+
+        local out_diag_plain = diag_plain:redact("request failed for " .. tricky_url)
+        assert.is_nil(out_diag_plain:find("tPass123", 1, true))
+        assert.is_nil(out_diag_plain:find("secr@", 1, true))
+        assert.is_truthy(out_diag_plain:find("http://[REDACTED]@proxy.example.org:8080/test", 1, true))
+
+        local out_diag_secrets = diag:redact("oops " .. tricky_url .. " and secr@tPass123 on proxy.example.org:8080")
+        assert.is_nil(out_diag_secrets:find("tPass123", 1, true))
+        assert.is_nil(out_diag_secrets:find("secr@", 1, true))
+        assert.is_nil(out_diag_secrets:find("proxy.example.org:8080", 1, true))
+
+        local out_tr = HttpTransport.sanitizeLogText("connect " .. tricky_url)
+        assert.is_nil(out_tr:find("tPass123", 1, true))
+        assert.is_truthy(out_tr:find("http://[REDACTED]@proxy.example.org:8080/test", 1, true))
+        assert.are.equal("proxy.example.org", HttpTransport.Util.parseHostFromUrl(tricky_url))
+
+        local out_pt = ProxyTunnel.redactProxyText("dial " .. tricky_url)
+        assert.is_nil(out_pt:find("tPass123", 1, true))
+        assert.is_truthy(out_pt:find("http://[REDACTED]@proxy.example.org:8080/test", 1, true))
+        local out_pt_ctx = ProxyTunnel.redactProxyText("proxy " .. tricky_url)
+        assert.is_nil(out_pt_ctx:find("tPass123", 1, true))
+        assert.is_truthy(out_pt_ctx:find("proxy http://<redacted-proxy>", 1, true))
+
+        local safe_ui_url = SettingsBlocks.Util.formatSafeServerUrl(tricky_url)
+        assert.are.equal("http://proxy.example.org:8080/test", safe_ui_url)
+        assert.is_nil(safe_ui_url:find("tPass123", 1, true))
+
+        assert.is_true(HttpWorker.isLoopbackUrl("http://alice:secr@tPass123@127.0.0.1:8080/test"))
+    end)
+end)

@@ -161,6 +161,17 @@ function D.ensureInputContainerInit(Theme, widget)
     end
 end
 
+function D.resolveRemoteEnabled(chrome, override)
+    if override ~= nil then
+        return override
+    end
+    return function()
+        return chrome.reader ~= nil
+            and type(chrome.reader._isRemoteControlEnabled) == "function"
+            and chrome.reader:_isRemoteControlEnabled()
+    end
+end
+
 -- ============================================================================
 -- Reusable 1-Bit Paged Drawer Blocks (Guaranteed Zero-Empty-Row FocusLayout)
 -- ============================================================================
@@ -850,7 +861,8 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                         selected_value = current_val,
                         text_scale = this.text_scale,
                         ui_manager = this.ui_manager,
-                        screen = this.screen,
+                        screen = type(this._getScreen) == "function" and this:_getScreen() or this.screen,
+                        is_remote_enabled = D.resolveRemoteEnabled(this),
                         on_select = function(val)
                             this.active_choice_dialog = nil
                             this:_applySettingValue(this._active_scope, key, val, rebuild_slots)
@@ -1265,7 +1277,9 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                 max_height = options.max_height or math.floor(metrics.h * 0.72),
                 text_scale = self.text_scale,
                 ui_manager = options.ui_manager or self.ui_manager,
-                screen = options.screen or self.screen,
+                screen = options.screen
+                    or (type(self._getScreen) == "function" and self:_getScreen() or self.screen),
+                is_remote_enabled = D.resolveRemoteEnabled(self, options.is_remote_enabled),
                 on_close = function()
                     this.active_settings_sheet = nil
                     if type(options.on_close) == "function" then

@@ -745,7 +745,7 @@ local function extractOriginFromUrl(url)
     local trimmed = url:match("^%s*(.-)%s*$")
     local scheme, authority = trimmed:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]+)")
     if not scheme or not authority or authority == "" then return nil end
-    local hostport = authority:match("@(.+)$") or authority
+    local hostport = authority:match("^.*@([^@]+)$") or authority
     return hostport ~= "" and (string.lower(scheme) .. "://" .. hostport) or nil
 end
 
@@ -843,9 +843,31 @@ function ProxyTunnel.newPoolRouter(hooks)
         _probe_ts = nil,
         _probe_gen = 0,
         _probe_in_flight = false,
+        _probe_task_id = nil,
         _pending = {},
         _direct_net_errors = 0,
     }, PoolRouter)
+end
+
+function PoolRouter:getProbeTaskId()
+    return self._probe_task_id
+end
+
+function PoolRouter:hasPending()
+    return #self._pending > 0
+end
+
+function PoolRouter:onProbeCancelled(probe_id)
+    if probe_id ~= nil and self._probe_task_id ~= probe_id then
+        return false
+    end
+    self._probe_in_flight = false
+    self._probe_task_id = nil
+    self._probe_gen = self._probe_gen + 1
+    if #self._pending > 0 and not self._h.is_closed() then
+        self:_flushPendingForCurrentMode()
+    end
+    return true
 end
 
 function PoolRouter:invalidate()
@@ -987,13 +1009,19 @@ function PoolRouter:_startProbe(sample_req)
     }) or nil
     if not probe_req then
         self._probe_in_flight = false
+        self._probe_task_id = nil
         self:_finishProbe(gen, false)
         return
     end
     local probe_id = self._h.alloc_id()
+    self._probe_task_id = probe_id
     probe_req.lane = self._h.lane_interactive
+    probe_req._is_router_probe = true
     self._h.enqueue_raw(probe_id, self._h.lane_interactive, probe_req, function(res)
-        self._probe_in_flight = false
+        if self._probe_task_id == probe_id then
+            self._probe_in_flight = false
+            self._probe_task_id = nil
+        end
         if self._h.is_closed() then return end
         if gen ~= self._probe_gen then
             if #self._pending > 0 then self:_flushPendingForCurrentMode() end
@@ -1095,6 +1123,7 @@ function PoolRouter:cancelAll()
     self._pending = {}
     self._probe_gen = self._probe_gen + 1
     self._probe_in_flight = false
+    self._probe_task_id = nil
     return count
 end
 
@@ -1229,6 +1258,8 @@ function ProxyTunnel.redactProxyText(text, proxy_secrets)
         local core, suffix = trimUrlPunctuation(url_tok)
         return prefix .. ProxyTunnel.redactProxyUrl(core) .. suffix
     end)
+
+    s = s:gsub("([A-Za-z][A-Za-z0-9%+%.%-]*://)([^/%s%?#'\"\r\n<>]+@)", "%1[REDACTED]@")
 
     if type(proxy_secrets) == "table" then
         local parsed = ProxyTunnel.parseConfig(proxy_secrets)

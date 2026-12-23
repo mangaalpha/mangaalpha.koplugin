@@ -243,12 +243,15 @@ function SettingsView:_bindRemoteControl()
         on_full_refresh = function(view)
             view:_markDirty("full")
         end,
-        on_set_rotation = function(_mode, view)
+        on_set_rotation = (not self.embedded) and function(_mode, view)
             view.metrics = view.theme.getScreenMetrics(view.screen)
             view:rebuild()
             view:_markDirty("full")
-        end,
+        end or nil,
     })
+    if self.embedded == true then
+        self.onSetRotationMode = nil
+    end
 end
 
 function SettingsView:_scheduleNightModeRepaint()

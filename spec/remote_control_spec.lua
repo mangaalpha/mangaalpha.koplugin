@@ -228,6 +228,40 @@ describe("remote_control external remote bridge", function()
         assert.are.equal(50, prev_cnt)
     end)
 
+    it("aborts multi-step GotoViewRel immediately when on_next or on_prev returns false", function()
+        local next_calls, prev_calls = 0, 0
+        local max_next_ok = 2
+        local w = {}
+        RemoteControl.bindView(w, {
+            is_enabled = true,
+            on_next = function()
+                next_calls = next_calls + 1
+                if next_calls >= max_next_ok then
+                    return false
+                end
+                return true
+            end,
+            on_prev = function()
+                prev_calls = prev_calls + 1
+                return false
+            end,
+        })
+
+        -- Stops on step 2 instead of running all 10 steps
+        assert.is_true(w:onGotoViewRel(10))
+        assert.are.equal(2, next_calls)
+
+        -- Stops on step 1 when immediately unready/at boundary
+        max_next_ok = 1
+        next_calls = 0
+        assert.is_true(w:onGotoViewRel(5))
+        assert.are.equal(1, next_calls)
+
+        -- Reverse multi-step also breaks immediately on false
+        assert.is_true(w:onGotoViewRel(-10))
+        assert.are.equal(1, prev_calls)
+    end)
+
     it("swallows navigation events on block_passthrough modals to prevent background reader turns", function()
         local reader_turns = 0
         local modal_turns = 0

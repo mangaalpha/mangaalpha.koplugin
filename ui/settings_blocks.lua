@@ -137,7 +137,7 @@ function Util.formatSafeServerUrl(raw_url)
         return "未配置"
     end
     -- Strip accidental embedded userinfo (scheme://user:pass@host -> scheme://host).
-    local safe = trimmed:gsub("^([A-Za-z][A-Za-z0-9%+%.%-]*://)[^/@]+@", "%1")
+    local safe = trimmed:gsub("^([A-Za-z][A-Za-z0-9%+%.%-]*://)[^/%?#%s]+@", "%1")
     -- Strip query string in case a secret query parameter was pasted.
     safe = safe:gsub("%?.*$", "")
     return safe
@@ -608,11 +608,12 @@ function Util.resolveModalSheet(injected)
 end
 
 function Util.resolveScreen(opts)
-    if opts and opts.screen ~= nil then
-        return opts.screen
+    if type(opts) == "table" and type(opts.screen) ~= "nil" then
+        return opts.screen or nil
     end
-    local dev = (opts and opts.device) or Util.tryRequire("device")
-    if type(dev) == "table" and type(dev.screen) == "table" then
+    local dev = (type(opts) == "table" and type(opts.device) ~= "nil" and opts.device)
+        or Util.tryRequire("device")
+    if type(dev) == "table" and type(dev.screen) ~= "nil" and dev.screen ~= false then
         return dev.screen
     end
     return nil

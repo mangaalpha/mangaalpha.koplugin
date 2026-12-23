@@ -227,7 +227,9 @@ function RemoteControl.bindView(widget, spec)
                 cfg.on_before_turn(self, n, steps)
             end
             for _step = 1, steps do
-                turn_fn(self)
+                if turn_fn(self) == false then
+                    break
+                end
             end
         end
         return true

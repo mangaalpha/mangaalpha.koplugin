@@ -1024,6 +1024,10 @@ function DetailView:openVersionModal()
         selected_value = self.series_id,
         text_scale = self.text_scale,
         screen = self.screen,
+        ui_manager = self.ui_manager,
+        is_remote_enabled = function()
+            return self:_isRemoteControlEnabled()
+        end,
         on_select = function(choice, extra)
             local target_id
             if type(choice) == "table" then
@@ -1060,6 +1064,7 @@ function DetailView:openJumpPageDialog()
         total_pages = self.total_pages,
         text_scale = self.text_scale,
         screen = self.screen,
+        ui_manager = self.ui_manager,
         on_jump = handleJump,
         on_confirm = handleJump,
     })

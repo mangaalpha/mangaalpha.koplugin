@@ -1150,4 +1150,257 @@ describe("MangaReader night canvas, 5-mode invertRect, RemoteControl & Chrome of
         assert.are.equal("服务端算力卸载：未开启（本机渲染）", sheet_legacy.blocks[1].offload_badge_text)
         reader_legacy:close()
     end)
+
+    it("guards loading (#slots==0) turns and stops multi-step GotoViewRel at volume boundaries without stacking dialogs", function()
+        local ui = makeFakeUIManager()
+        local progress_patches = {}
+        local mock_api = {
+            patchReadProgress = function(_s, bid, payload, cb)
+                progress_patches[#progress_patches + 1] = { book_id = bid, payload = payload }
+                if cb then cb(true) end
+            end,
+        }
+        local books = {
+            { id = "vol-1", title = "Vol 1", seriesId = "s-b0", seriesTitle = "GuardSeries", media = { pagesCount = 3 } },
+            { id = "vol-2", title = "Vol 2", seriesId = "s-b0", seriesTitle = "GuardSeries", media = { pagesCount = 3 } },
+            { id = "vol-3", title = "Vol 3", seriesId = "s-b0", seriesTitle = "GuardSeries", media = { pagesCount = 3 } },
+        }
+
+        local cfg = Storage.loadConfig(storage_opts)
+        cfg.plugin.remote_control_enabled = true
+        assert(Storage.saveConfig(cfg, storage_opts))
+
+        -- 1. Unready loading state (#slots == 0, manifest pending):
+        -- nextSlot/prevSlot/GotoViewRel must NEVER mark completed or switch volume.
+        local pending_manifest_cb = nil
+        local always_transition = true
+        local switch_count = 0
+        local reader_loading = StreamReader.new({
+            book = books[1],
+            books = books,
+            book_index = 1,
+            page_source = {
+                getManifest = function(_s, _bid, cb) pending_manifest_cb = cb end,
+                fetchSlotBytes = function(_s, _bid, item, _prof, cb)
+                    cb(true, "IMG_" .. tostring(item.page), { orig_w = 800, orig_h = 1200 })
+                end,
+                cancelPrefetch = function() end,
+            },
+            image_pipeline = {
+                decodeAndTransform = function()
+                    return makeTrackedBB(600, 900, "p"), { orig_w = 800, orig_h = 1200, bytes = 600 * 900 }
+                end,
+            },
+            reader_settings = {
+                getRenderProfileGen = function() return 1 end,
+                getEffective = function()
+                    return { reading_mode = "ltr", always_show_chapter_transition = always_transition }, {}
+                end,
+            },
+            storage = Storage,
+            storage_opts = storage_opts,
+            api_client = mock_api,
+            ui_manager = ui,
+            screen = makeMockScreen(1000, 1400, 300),
+            device = makeMockDevice(false),
+            on_volume_changed = function() switch_count = switch_count + 1 end,
+        })
+        reader_loading:open()
+        assert.is_function(pending_manifest_cb)
+        assert.are.equal(0, #reader_loading.slots)
+
+        assert.is_false(reader_loading:nextSlot())
+        assert.is_false(reader_loading:prevSlot())
+        assert.is_true(reader_loading:onGotoViewRel(1))
+        assert.is_true(reader_loading:onGotoViewRel(-1))
+        assert.are.equal(0, #progress_patches)
+        assert.are.equal(0, switch_count)
+        assert.is_nil(reader_loading.chrome.active_transition_dialog)
+        assert.are.same({}, Storage.loadProgressOutbox(storage_opts))
+
+        -- 2. Ready volume + always_show_chapter_transition = true: GotoViewRel(10) opens exactly ONE transition overlay (zero stacking)
+        pending_manifest_cb(true, {
+            book_id = "vol-1",
+            total_pages = 3,
+            pages = {
+                { number = 1, width = 800, height = 1200 },
+                { number = 2, width = 800, height = 1200 },
+                { number = 3, width = 800, height = 1200 },
+            },
+        })
+        assert.are.equal(3, #reader_loading.slots)
+        local shown_before = #ui.shown
+        assert.is_true(reader_loading:onGotoViewRel(10))
+        assert.are.equal(3, reader_loading.current_slot_index)
+        assert.are.equal(shown_before + 1, #ui.shown)
+        local first_dlg = reader_loading.chrome.active_transition_dialog
+        assert.is_table(first_dlg)
+        assert.is_false(first_dlg._closed)
+        assert.are.equal(0, switch_count)
+
+        -- Repeated GotoViewRel while transition dialog is open does NOT stack another overlay
+        assert.is_true(reader_loading:onGotoViewRel(5))
+        assert.are.equal(shown_before + 1, #ui.shown)
+
+        -- Direct showVolumeTransitionOverlay safely closes previous dialog instead of stacking orphans
+        local second_dlg = reader_loading.chrome:showVolumeTransitionOverlay({
+            direction = "next",
+            current_book = books[1],
+            target_book = books[2],
+        })
+        assert.is_true(first_dlg._closed)
+        assert.are.equal(second_dlg, reader_loading.chrome.active_transition_dialog)
+        assert.is_false(second_dlg._closed)
+        reader_loading:close()
+
+        -- 3. always_show_chapter_transition = false: GotoViewRel(10) switches at most 1 volume and stops on vol-2 page 1
+        always_transition = false
+        switch_count = 0
+        local ui2 = makeFakeUIManager()
+        local reader_auto = StreamReader.new({
+            book = books[1],
+            books = books,
+            book_index = 1,
+            page_source = {
+                getManifest = function(_s, bid, cb)
+                    cb(true, {
+                        book_id = bid,
+                        total_pages = 3,
+                        pages = {
+                            { number = 1, width = 800, height = 1200 },
+                            { number = 2, width = 800, height = 1200 },
+                            { number = 3, width = 800, height = 1200 },
+                        },
+                    })
+                end,
+                fetchSlotBytes = function(_s, _bid, item, _prof, cb)
+                    cb(true, "IMG_" .. tostring(item.page), { orig_w = 800, orig_h = 1200 })
+                end,
+                cancelPrefetch = function() end,
+            },
+            image_pipeline = {
+                decodeAndTransform = function()
+                    return makeTrackedBB(600, 900, "p"), { orig_w = 800, orig_h = 1200, bytes = 600 * 900 }
+                end,
+            },
+            reader_settings = {
+                getRenderProfileGen = function() return 1 end,
+                getEffective = function()
+                    return { reading_mode = "ltr", always_show_chapter_transition = false }, {}
+                end,
+            },
+            storage = Storage,
+            storage_opts = storage_opts,
+            api_client = mock_api,
+            ui_manager = ui2,
+            screen = makeMockScreen(1000, 1400, 300),
+            device = makeMockDevice(false),
+            on_volume_changed = function() switch_count = switch_count + 1 end,
+        })
+        reader_auto:open()
+        reader_auto:goToSlot(2)
+        assert.is_true(reader_auto:onGotoViewRel(10))
+        assert.are.equal("vol-2", reader_auto:getBookId())
+        assert.are.equal(1, reader_auto.current_slot_index)
+        assert.are.equal(1, switch_count)
+
+        -- Reverse GotoViewRel(-10) at vol-2 page 1 switches once to vol-1 last page and stops
+        assert.is_true(reader_auto:onGotoViewRel(-10))
+        assert.are.equal("vol-1", reader_auto:getBookId())
+        assert.are.equal(3, reader_auto.current_slot_index)
+        assert.are.equal(2, switch_count)
+        reader_auto:close()
+    end)
+
+    it("propagates reader screen and is_remote_enabled to 3-Tab settings drawer and choice/long-press dialogs", function()
+        local compact_screen = makeMockScreen(600, 380, 212, false)
+        local reader = makeReaderFixture({ screen = compact_screen })
+        reader:open()
+
+        -- Simulate attachReader where chrome.screen itself is nil (must inherit reader.screen via _getScreen)
+        reader.chrome.screen = nil
+        assert.are.equal(compact_screen, reader.chrome:_getScreen())
+
+        local cfg = Storage.loadConfig(storage_opts)
+        cfg.plugin.remote_control_enabled = true
+        assert(Storage.saveConfig(cfg, storage_opts))
+
+        local function dispatchTop(stack, handler_name, arg)
+            for i = #stack, 1, -1 do
+                local w = stack[i]
+                if type(w[handler_name]) == "function" then
+                    local res = w[handler_name](w, arg)
+                    if res then return true end
+                end
+            end
+            return false
+        end
+
+        -- 1. Multi-page 3-Tab settings drawer turns drawer pages via remote without leaking to underlying reader
+        local sheet = reader.chrome:openSettingsDrawer({ tab = ReaderChrome.TAB_READING_MODE, auto_show = false })
+        assert.are.equal(compact_screen, sheet.screen)
+        assert.is_true(sheet:getPageCount() > 1)
+        assert.are.equal(1, sheet:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+
+        assert.is_true(dispatchTop({ reader, sheet }, "onGotoViewRel", "1"))
+        assert.are.equal(2, sheet:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+
+        assert.is_true(dispatchTop({ reader, sheet }, "onGotoViewRel", "-1"))
+        assert.are.equal(1, sheet:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+
+        -- 2. Option choice dialog opened from _buildOptionBlock inherits screen & turns pages without leaking
+        local gen_blocks = reader.chrome:buildSettingsTabBlocks(ReaderChrome.TAB_GENERAL, 540)
+        local refresh_blk = nil
+        for i = 1, #gen_blocks do
+            if gen_blocks[i].key == "full_refresh_policy" then
+                refresh_blk = gen_blocks[i]
+                break
+            end
+        end
+        assert.is_table(refresh_blk)
+        refresh_blk.on_choose(refresh_blk)
+        local choice_dlg = reader.chrome.active_choice_dialog
+        assert.is_table(choice_dlg)
+        assert.are.equal(compact_screen, choice_dlg.screen)
+        assert.is_true(choice_dlg:getPageCount() > 1)
+        assert.are.equal(1, choice_dlg:getPage())
+
+        assert.is_true(dispatchTop({ reader, sheet, choice_dlg }, "onGotoViewRel", "1"))
+        assert.are.equal(2, choice_dlg:getPage())
+        assert.are.equal(1, sheet:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+
+        assert.is_true(dispatchTop({ reader, sheet, choice_dlg }, "onGotoViewRel", "-1"))
+        assert.are.equal(1, choice_dlg:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+        choice_dlg:close()
+
+        -- 3. Multi-page long-press menu also inherits screen & turns pages without leaking to reader
+        local lp_dlg = reader.chrome:showPageLongPressMenu({ is_admin = true, auto_show = false })
+        assert.are.equal(compact_screen, lp_dlg.screen)
+        assert.is_true(lp_dlg:getPageCount() > 1)
+        assert.are.equal(1, lp_dlg:getPage())
+
+        assert.is_true(dispatchTop({ reader, lp_dlg }, "onGotoViewRel", "1"))
+        assert.are.equal(2, lp_dlg:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+
+        assert.is_true(dispatchTop({ reader, lp_dlg }, "onGotoViewRel", "-1"))
+        assert.are.equal(1, lp_dlg:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+
+        -- 4. Disabling remote control dynamically stops modal turns while still blocking passthrough
+        cfg.plugin.remote_control_enabled = false
+        assert(Storage.saveConfig(cfg, storage_opts))
+        assert.is_true(dispatchTop({ reader, lp_dlg }, "onGotoViewRel", "1"))
+        assert.are.equal(1, lp_dlg:getPage())
+        assert.are.equal(1, reader.current_slot_index)
+
+        lp_dlg:close()
+        sheet:close()
+        reader:close()
+    end)
 end)

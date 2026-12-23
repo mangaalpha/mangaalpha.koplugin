@@ -610,7 +610,21 @@ function ReaderSettings:_saveMergedConfig(merge_opts)
 
     if merge_opts.save_device == true or merged.devices[self.device_id] == nil then
         local own_node = self:_ensureOwnDeviceNode()
-        merged.devices[self.device_id] = deepCopy(own_node)
+        local existing_disk_node = merged.devices[self.device_id]
+        if type(existing_disk_node) == "table" then
+            local merged_own = deepCopy(existing_disk_node)
+            merged_own.hardware_profile = deepCopy(own_node.hardware_profile)
+            merged_own.device_prefs = type(merged_own.device_prefs) == "table" and merged_own.device_prefs or {}
+            if type(own_node.device_prefs) == "table" then
+                for k, v in pairs(own_node.device_prefs) do
+                    merged_own.device_prefs[k] = deepCopy(v)
+                end
+            end
+            merged_own.server_offload = deepCopy(own_node.server_offload)
+            merged.devices[self.device_id] = merged_own
+        else
+            merged.devices[self.device_id] = deepCopy(own_node)
+        end
     end
 
     if type(merge_opts.dirty_series) == "table" then
@@ -638,6 +652,9 @@ function ReaderSettings:_saveMergedConfig(merge_opts)
             if other_id ~= self.device_id then
                 self.cfg.devices[other_id] = deepCopy(other_node)
             end
+        end
+        if merge_opts.save_device == true and type(merged.devices[self.device_id]) == "table" then
+            self.cfg.devices[self.device_id] = deepCopy(merged.devices[self.device_id])
         end
     end
     return save_ok, save_err
@@ -1254,6 +1271,7 @@ function ReaderSettings:pullFromCloud(cb)
     end
 
     local own_device_key = ApiClient.deviceKey(self.device_id)
+    local pull_rev = self._rev_counter
 
     return self.api_client:fetchClientSettings(function(ok, data, meta)
         if not ok then
@@ -1261,6 +1279,79 @@ function ReaderSettings:pullFromCloud(cb)
                 cb(false, data, meta)
             end
             return
+        end
+
+        local skip_global = (self._dirty.global == true) or ((self._dirty_rev.global or 0) > pull_rev)
+        local skip_device = (self._dirty.device == true) or ((self._dirty_rev.device or 0) > pull_rev)
+        local function isSeriesProtected(sid)
+            return (self._dirty.series[sid] == true)
+                or (self._deleted_series[sid] == true)
+                or ((self._dirty_rev.series[sid] or 0) > pull_rev)
+                or ((self._dirty_rev.deleted_series[sid] or 0) > pull_rev)
+        end
+
+        -- Reload latest disk config before merging so externally written auth, shelf_state,
+        -- and non-dirty fields written during the GET round-trip are never clobbered.
+        if self.storage and type(self.storage.loadConfig) == "function" then
+            local ok_load, disk_cfg, load_err = pcall(self.storage.loadConfig, self.storage_opts)
+            if ok_load and type(disk_cfg) == "table" and load_err == nil then
+                if type(disk_cfg.auth) == "table" then
+                    self.cfg.auth = deepCopy(disk_cfg.auth)
+                end
+                for tk, tv in pairs(disk_cfg) do
+                    if tk ~= "auth" and tk ~= "global" and tk ~= "devices" and tk ~= "series" then
+                        self.cfg[tk] = deepCopy(tv)
+                    end
+                end
+                if not skip_global and type(disk_cfg.global) == "table" then
+                    self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
+                    for k, v in pairs(disk_cfg.global) do
+                        self.cfg.global[k] = deepCopy(v)
+                    end
+                end
+                if type(disk_cfg.devices) == "table" then
+                    self.cfg.devices = type(self.cfg.devices) == "table" and self.cfg.devices or {}
+                    for dev_id, disk_node in pairs(disk_cfg.devices) do
+                        if type(disk_node) == "table" then
+                            if dev_id ~= self.device_id then
+                                self.cfg.devices[dev_id] = deepCopy(disk_node)
+                            else
+                                local own_node = self:_ensureOwnDeviceNode()
+                                for nk, nv in pairs(disk_node) do
+                                    if nk ~= "hardware_profile" and nk ~= "device_prefs" and nk ~= "server_offload" then
+                                        own_node[nk] = deepCopy(nv)
+                                    end
+                                end
+                                if not skip_device then
+                                    if type(disk_node.device_prefs) == "table" then
+                                        own_node.device_prefs = type(own_node.device_prefs) == "table"
+                                            and own_node.device_prefs or {}
+                                        for pk, pv in pairs(disk_node.device_prefs) do
+                                            own_node.device_prefs[pk] = deepCopy(pv)
+                                        end
+                                    end
+                                    if type(disk_node.server_offload) == "table"
+                                        and next(disk_node.server_offload) ~= nil then
+                                        own_node.server_offload = deepCopy(disk_node.server_offload)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                if type(disk_cfg.series) == "table" then
+                    self.cfg.series = type(self.cfg.series) == "table" and self.cfg.series or {}
+                    for sid, disk_series in pairs(disk_cfg.series) do
+                        if not isSeriesProtected(sid) and type(disk_series) == "table" then
+                            self.cfg.series[sid] = type(self.cfg.series[sid]) == "table"
+                                and self.cfg.series[sid] or {}
+                            for sk, sv in pairs(disk_series) do
+                                self.cfg.series[sid][sk] = deepCopy(sv)
+                            end
+                        end
+                    end
+                end
+            end
         end
 
         local visual_changed = false
@@ -1273,75 +1364,109 @@ function ReaderSettings:pullFromCloud(cb)
             for cloud_key, raw_entry in pairs(data) do
                 if type(cloud_key) == "string" then
                     if cloud_key == ApiClient.KEY_GLOBAL then
-                        local blob = decodeSettingBlob(self.json, raw_entry)
-                        if type(blob) == "table" then
-                            blob = OffloadClient.stripLocalOnlyFields(blob)
-                            self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
-                            for k, v in pairs(blob) do
-                                if not ReaderSettings.DEVICE_ONLY_KEYS[k] then
-                                    if VISUAL_KEYS[k] and not valuesEqual(self.cfg.global[k], v) then
-                                        visual_changed = true
+                        if not skip_global then
+                            local blob = decodeSettingBlob(self.json, raw_entry)
+                            if type(blob) == "table" then
+                                blob = OffloadClient.stripLocalOnlyFields(blob)
+                                self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
+                                for k, v in pairs(blob) do
+                                    if not ReaderSettings.DEVICE_ONLY_KEYS[k]
+                                        and not valuesEqual(self.cfg.global[k], v) then
+                                        if VISUAL_KEYS[k] then
+                                            visual_changed = true
+                                        end
+                                        self.cfg.global[k] = deepCopy(v)
+                                        any_changed = true
+                                        changed_global = true
                                     end
-                                    self.cfg.global[k] = deepCopy(v)
-                                    any_changed = true
-                                    changed_global = true
                                 end
                             end
                         end
                     elseif cloud_key == own_device_key then
-                        local blob = decodeSettingBlob(self.json, raw_entry)
-                        if type(blob) == "table" then
-                            blob = OffloadClient.stripLocalOnlyFields(blob)
-                            local node = self:_ensureOwnDeviceNode()
-                            local src_prefs = type(blob.device_prefs) == "table" and blob.device_prefs or blob
-                            for k, v in pairs(src_prefs) do
-                                if k ~= "hardware_profile" and k ~= "device_prefs" and k ~= "server_offload" then
-                                    if VISUAL_KEYS[k] and not valuesEqual(node.device_prefs[k], v) then
-                                        visual_changed = true
+                        if not skip_device then
+                            local blob = decodeSettingBlob(self.json, raw_entry)
+                            if type(blob) == "table" then
+                                blob = OffloadClient.stripLocalOnlyFields(blob)
+                                local node = self:_ensureOwnDeviceNode()
+                                local src_prefs = type(blob.device_prefs) == "table" and blob.device_prefs or blob
+                                for k, v in pairs(src_prefs) do
+                                    if k ~= "hardware_profile" and k ~= "device_prefs" and k ~= "server_offload" then
+                                        if not valuesEqual(node.device_prefs[k], v) then
+                                            if VISUAL_KEYS[k] then
+                                                visual_changed = true
+                                            end
+                                            node.device_prefs[k] = deepCopy(v)
+                                            any_changed = true
+                                            changed_device = true
+                                        end
+                                    elseif k == "server_offload" then
+                                        local norm_so = OffloadClient.normalizeOffloadConfig(v)
+                                        local cur_pref_so = node.device_prefs.server_offload ~= nil
+                                            and OffloadClient.normalizeOffloadConfig(node.device_prefs.server_offload)
+                                            or nil
+                                        local cur_node_so = (type(node.server_offload) == "table"
+                                            and next(node.server_offload) ~= nil)
+                                            and OffloadClient.normalizeOffloadConfig(node.server_offload) or nil
+                                        if not valuesEqual(cur_pref_so, norm_so)
+                                            or not valuesEqual(cur_node_so, norm_so) then
+                                            if not valuesEqual(cur_pref_so or cur_node_so, norm_so) then
+                                                visual_changed = true
+                                            end
+                                            node.device_prefs.server_offload = deepCopy(norm_so)
+                                            node.server_offload = deepCopy(norm_so)
+                                            any_changed = true
+                                            changed_device = true
+                                        end
                                     end
-                                    node.device_prefs[k] = deepCopy(v)
-                                    any_changed = true
-                                    changed_device = true
-                                elseif k == "server_offload" then
-                                    local norm_so = OffloadClient.normalizeOffloadConfig(v)
-                                    if not valuesEqual(node.device_prefs.server_offload, norm_so) then
-                                        visual_changed = true
+                                end
+                                if type(blob.server_offload) == "table" and next(blob.server_offload) ~= nil then
+                                    local norm_so = OffloadClient.normalizeOffloadConfig(blob.server_offload)
+                                    local cur_node_so = (type(node.server_offload) == "table"
+                                        and next(node.server_offload) ~= nil)
+                                        and OffloadClient.normalizeOffloadConfig(node.server_offload) or nil
+                                    local cur_pref_so = node.device_prefs.server_offload ~= nil
+                                        and OffloadClient.normalizeOffloadConfig(node.device_prefs.server_offload)
+                                        or nil
+                                    if not valuesEqual(cur_node_so, norm_so)
+                                        or not valuesEqual(cur_pref_so, norm_so) then
+                                        if not valuesEqual(cur_node_so or cur_pref_so, norm_so) then
+                                            visual_changed = true
+                                        end
+                                        node.server_offload = deepCopy(norm_so)
+                                        node.device_prefs.server_offload = deepCopy(norm_so)
+                                        any_changed = true
+                                        changed_device = true
                                     end
-                                    node.device_prefs.server_offload = deepCopy(norm_so)
-                                    node.server_offload = deepCopy(norm_so)
-                                    any_changed = true
-                                    changed_device = true
                                 end
-                            end
-                            if type(blob.server_offload) == "table" and next(blob.server_offload) ~= nil then
-                                local norm_so = OffloadClient.normalizeOffloadConfig(blob.server_offload)
-                                if not valuesEqual(node.server_offload, norm_so) then
-                                    visual_changed = true
-                                end
-                                node.server_offload = deepCopy(norm_so)
-                                node.device_prefs.server_offload = deepCopy(norm_so)
-                                any_changed = true
-                                changed_device = true
                             end
                         end
                     else
                         local sid = cloud_key:match("^koreader%.reader%.series%.(.+)$")
-                        if sid and sid ~= "" then
+                        if sid and sid ~= "" and not isSeriesProtected(sid) then
                             local blob = decodeSettingBlob(self.json, raw_entry)
                             if type(blob) == "table" then
                                 blob = OffloadClient.stripLocalOnlyFields(blob)
-                                self.cfg.series = type(self.cfg.series) == "table" and self.cfg.series or {}
-                                if type(self.cfg.series[sid]) ~= "table" then
-                                    self.cfg.series[sid] = {}
-                                end
+                                local existing_series = (type(self.cfg.series) == "table"
+                                    and type(self.cfg.series[sid]) == "table") and self.cfg.series[sid] or nil
                                 for k, v in pairs(blob) do
                                     if not ReaderSettings.DEVICE_ONLY_KEYS[k] then
-                                        if VISUAL_KEYS[k] and not valuesEqual(self.cfg.series[sid][k], v) then
-                                            visual_changed = true
+                                        local cur_v = nil
+                                        if existing_series ~= nil then
+                                            cur_v = existing_series[k]
                                         end
-                                        self.cfg.series[sid][k] = deepCopy(v)
-                                        any_changed = true
-                                        changed_series[sid] = true
+                                        if not valuesEqual(cur_v, v) then
+                                            if VISUAL_KEYS[k] then
+                                                visual_changed = true
+                                            end
+                                            self.cfg.series = type(self.cfg.series) == "table" and self.cfg.series or {}
+                                            if type(self.cfg.series[sid]) ~= "table" then
+                                                self.cfg.series[sid] = {}
+                                            end
+                                            existing_series = self.cfg.series[sid]
+                                            existing_series[k] = deepCopy(v)
+                                            any_changed = true
+                                            changed_series[sid] = true
+                                        end
                                     end
                                 end
                             end

@@ -155,7 +155,7 @@ local function extractOriginFromUrl(url)
     if not scheme or not authority or authority == "" then
         return nil
     end
-    local hostport = authority:match("@(.+)$") or authority
+    local hostport = authority:match("^.*@([^@]+)$") or authority
     if hostport == "" then
         return nil
     end
@@ -821,9 +821,15 @@ function Pool:cancel(task_id)
     if task_id == nil then
         return false
     end
+    local probe_id = self._proxy_router:getProbeTaskId()
     local active_job = self._active[task_id]
     if active_job then
+        local is_probe = (probe_id ~= nil and active_job.id == probe_id)
+            or (type(active_job.req_opts) == "table" and active_job.req_opts._is_router_probe == true)
         self:_cancelActiveJob(active_job)
+        if is_probe then
+            self._proxy_router:onProbeCancelled(active_job.id)
+        end
         if not self._closed then
             self:_dispatch()
             self:_ensurePollScheduled()
@@ -837,9 +843,15 @@ function Pool:cancel(task_id)
         local q = self._queues[LANE_ORDER[i]]
         for idx = 1, #q do
             if q[idx].id == task_id then
-                q[idx].cancelled = true
-                q[idx].done = true
+                local job = q[idx]
+                local is_probe = (probe_id ~= nil and job.id == probe_id)
+                    or (type(job.req_opts) == "table" and job.req_opts._is_router_probe == true)
+                job.cancelled = true
+                job.done = true
                 table.remove(q, idx)
+                if is_probe then
+                    self._proxy_router:onProbeCancelled(job.id)
+                end
                 return true
             end
         end
@@ -851,27 +863,55 @@ end
 function Pool:cancelLane(lane)
     local norm_lane = Util.normalizeLane(lane)
     local count = self._proxy_router:cancelLane(norm_lane)
+    local probe_id = self._proxy_router:getProbeTaskId()
+    local keep_probe = (probe_id ~= nil) and self._proxy_router:hasPending()
+    local cancelled_probe = false
+
     local q = self._queues[norm_lane]
-    count = count + #q
+    local kept_q = {}
     for i = 1, #q do
-        q[i].cancelled = true
-        q[i].done = true
+        local job = q[i]
+        local is_probe = (probe_id ~= nil and job.id == probe_id)
+            or (type(job.req_opts) == "table" and job.req_opts._is_router_probe == true)
+        if is_probe and keep_probe then
+            kept_q[#kept_q + 1] = job
+        else
+            job.cancelled = true
+            job.done = true
+            if is_probe then
+                cancelled_probe = true
+            else
+                count = count + 1
+            end
+        end
     end
-    self._queues[norm_lane] = {}
+    self._queues[norm_lane] = kept_q
 
     local active_ids = {}
     for i = 1, #self._active_order do
         local jid = self._active_order[i]
         local job = self._active[jid]
         if job and job.lane == norm_lane then
-            active_ids[#active_ids + 1] = jid
+            local is_probe = (probe_id ~= nil and job.id == probe_id)
+                or (type(job.req_opts) == "table" and job.req_opts._is_router_probe == true)
+            if not (is_probe and keep_probe) then
+                active_ids[#active_ids + 1] = { id = jid, is_probe = is_probe }
+            end
         end
     end
     for i = 1, #active_ids do
-        local job = self._active[active_ids[i]]
+        local entry = active_ids[i]
+        local job = self._active[entry.id]
         if job and self:_cancelActiveJob(job) then
-            count = count + 1
+            if entry.is_probe then
+                cancelled_probe = true
+            else
+                count = count + 1
+            end
         end
+    end
+    if cancelled_probe then
+        self._proxy_router:onProbeCancelled(probe_id)
     end
     if not self._closed then
         self:_dispatch()
@@ -1159,7 +1199,7 @@ function HttpWorker.isLoopbackUrl(url)
     if not authority then
         return false
     end
-    local hostport = authority:match("@(.+)$") or authority
+    local hostport = authority:match("^.*@([^@]+)$") or authority
     local host = hostport:match("^%[([^%]]+)%]")
     if not host then
         if hostport == "::1" then

@@ -937,7 +937,7 @@ function Methods:_buildDecodeOpts(slot, item, meta)
     })
 end
 
-function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta)
+function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta, book_id, rkey)
     if not slot or not slot.lazy_probe or not item
         or (item.width and item.width > 0 and item.height and item.height > 0) then
         return false
@@ -993,6 +993,18 @@ function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta)
         local prefer_second = (self._last_nav_dir == -1)
         self:rebuildSlots(anchor_page, prefer_second)
         return true
+    end
+
+    local bid = book_id or self:getBookId()
+    local next_prof = self:_buildRenderProfile(slot, "interactive", item.page, item)
+    if next_prof and next_prof.raw_cache_key and rkey and next_prof.raw_cache_key ~= rkey then
+        self._lazy_probe_refetched = self._lazy_probe_refetched or {}
+        local refetch_key = tostring(bid) .. ":" .. tostring(item.page)
+        if not self._lazy_probe_refetched[refetch_key] then
+            self._lazy_probe_refetched[refetch_key] = true
+            self:_deleteRawCacheEntry(bid, item.page, rkey)
+            return true
+        end
     end
     return false
 end
@@ -1276,7 +1288,7 @@ function Methods:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opt
         end
 
         -- Check lazy dimension probe before decoding (prefers server X-MA-Orig-Size).
-        if self:_maybeLazyProbeAndReanchor(slot, item, bytes, meta) then
+        if self:_maybeLazyProbeAndReanchor(slot, item, bytes, meta, book_id, rkey) then
             self:loadCurrentSlot(opts)
             return
         end
@@ -1409,7 +1421,7 @@ function Methods:loadCurrentSlot(opts)
             local rkey = prof.raw_cache_key
             local cached = self:_getRawCache(book_id, item.page, rkey)
             if cached then
-                if self:_maybeLazyProbeAndReanchor(slot, item, cached.bytes, cached.meta) then
+                if self:_maybeLazyProbeAndReanchor(slot, item, cached.bytes, cached.meta, book_id, rkey) then
                     return self:loadCurrentSlot(opts)
                 end
                 local dec_ok, dec_err = self:_decodeAndStashItem(

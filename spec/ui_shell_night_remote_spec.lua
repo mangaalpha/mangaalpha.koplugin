@@ -829,4 +829,399 @@ describe("Wave V2-2 Track 2B: night polarity, zero-copy detail cover, remote con
             assert.are.equal("", view.proxy_password)
         end)
     end)
+
+    describe("5. Fix Track 1 regressions: Theme singleton, cloud refresh, embedded rotation, subview return & passthroughs", function()
+        it("[A-P1-1] unifies ui.theme/ui/theme singleton, refreshes shell on cloud theme pull, and prevents double-pull", function()
+            -- 1. Singleton guard keeps package.loaded["ui.theme"] and package.loaded["ui/theme"] identical.
+            local live_theme = require("ui/theme")
+            package.loaded["ui.theme"] = nil
+            local theme_dot = require("ui.theme")
+            assert.are.equal(live_theme, theme_dot)
+            assert.are.equal(package.loaded["ui.theme"], package.loaded["ui/theme"])
+
+            package.loaded["ui/theme"] = nil
+            local theme_slash = require("ui/theme")
+            assert.are.equal(live_theme, theme_slash)
+            assert.are.equal(package.loaded["ui.theme"], package.loaded["ui/theme"])
+
+            -- 2. EinkShell:_maybePullCloudSettings refreshes active on-screen shell when theme_mode changes.
+            assert.is_true(Storage.saveAuth({
+                server_url = "http://127.0.0.1:25600",
+                api_key = "fk115_testkey_cloud_theme", -- privacy-scan: allow-test-fixture
+            }, storage_opts))
+            local screen = makeMockScreen(1072, 1448, 300, false)
+            local ui_mgr = makeMockUIManager()
+            local pending_pull_cb = nil
+            local pull_count = 0
+            local mock_rs_cls = {
+                new = function()
+                    return {
+                        pullFromCloud = function(_self, cb)
+                            pull_count = pull_count + 1
+                            pending_pull_cb = cb
+                        end,
+                    }
+                end,
+            }
+            local shell = EinkShell:new{
+                device_id = "dev-cloud-theme",
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = ApiClient.new({ pool = makePagedShelfPool(2) }),
+                ui_manager = ui_mgr,
+                network_mgr = makeMockNetworkMgr(true),
+                device = makeMockDevice(true, screen),
+                screen = screen,
+                theme = Theme,
+                reader_settings_class = mock_rs_cls,
+            }
+            assert.are.equal(1, pull_count)
+            assert.are.equal("follow_host", shell.theme_mode)
+            assert.are.equal(Theme.WHITE, shell[1].background)
+
+            -- Simulate cloud pull saving theme_mode="dark" to storage before invoking callback.
+            local cfg = Storage.loadConfig(storage_opts)
+            Storage.ensureDeviceNode(cfg, "dev-cloud-theme").device_prefs.theme_mode = "dark"
+            assert.is_true(Storage.saveConfig(cfg, storage_opts))
+            ui_mgr.dirty_calls = {}
+            pending_pull_cb(true)
+            assert.are.equal("dark", shell.theme_mode)
+            assert.are.equal("dark", Theme.getThemeMode())
+            assert.are.equal(Theme.BLACK, shell[1].background)
+            assert.are.equal("full", ui_mgr.dirty_calls[#ui_mgr.dirty_calls].mode)
+            shell:onCloseWidget()
+
+            -- 3. main.lua:openBookshelf + syncAuthCapabilitiesAndSettings avoids duplicate double-pull
+            --    and refreshes active on-screen shell when cloud pull changes theme_mode.
+            live_theme.setThemeMode("follow_host", screen)
+            local cfg2 = Storage.loadConfig(storage_opts)
+            Storage.ensureDeviceNode(cfg2, "dev-main-sync").device_prefs.theme_mode = "follow_host"
+            cfg2.display.theme_mode = "follow_host"
+            assert.is_true(Storage.saveConfig(cfg2, storage_opts))
+
+            local saved_mods = {}
+            local saved_pre = {}
+            local mod_names = {
+                "main", "dispatcher", "document/documentregistry", "ui/widget/infomessage",
+                "ui/network/manager", "ui/uimanager", "ui/widget/container/widgetcontainer",
+                "launcher", "usb_auth", "reader/native_epub_bridge", "device", "reader/reader_settings",
+            }
+            for i = 1, #mod_names do
+                local n = mod_names[i]
+                saved_mods[n] = package.loaded[n]
+                saved_pre[n] = package.preload[n]
+                package.loaded[n] = nil
+                package.preload[n] = nil
+            end
+            local ok_main, main_err = pcall(function()
+                local WidgetBase = {}
+                WidgetBase.__index = WidgetBase
+                function WidgetBase:extend(sub)
+                    sub = sub or {}
+                    sub.__index = sub
+                    return setmetatable(sub, { __index = self })
+                end
+                function WidgetBase:new(o)
+                    o = setmetatable(o or {}, self)
+                    if type(o.init) == "function" then o:init() end
+                    return o
+                end
+                local ui_mgr_m = makeMockUIManager()
+                package.preload["dispatcher"] = function() return { registerAction = function() end } end
+                package.preload["document/documentregistry"] = function() return { addProvider = function() end } end
+                package.preload["ui/widget/infomessage"] = function() return { new = function(_s, o) return o end } end
+                package.preload["ui/network/manager"] = function() return makeMockNetworkMgr(true) end
+                package.preload["ui/uimanager"] = function() return ui_mgr_m end
+                package.preload["ui/widget/container/widgetcontainer"] = function() return WidgetBase end
+                package.preload["launcher"] = function() return Launcher end
+                package.preload["usb_auth"] = function() return { scanAndImport = function() return { imported = false } end } end
+                package.preload["reader/native_epub_bridge"] = function() return {} end
+                package.preload["device"] = function() return makeMockDevice(true, screen) end
+
+                local total_pulls = 0
+                local cloud_cb = nil
+                local mock_rs_inst = {
+                    pullFromCloud = function(_self, cb)
+                        total_pulls = total_pulls + 1
+                        cloud_cb = cb
+                    end,
+                }
+                package.preload["reader/reader_settings"] = function()
+                    return { new = function() return mock_rs_inst end }
+                end
+
+                local auth_cb = nil
+                local api_m = ApiClient.new({ pool = makePagedShelfPool(2) })
+                api_m.checkAuthStatus = function(_self, cb)
+                    auth_cb = cb
+                end
+
+                local MangaAlpha = require("main")
+                local plugin = MangaAlpha:new{
+                    path = "/plugins/mangaalpha.koplugin",
+                    ui = {},
+                    device_id = "dev-main-sync",
+                    storage = Storage,
+                    storage_opts = storage_opts,
+                    api_client = api_m,
+                    screen = screen,
+                    cloud_reader_settings = mock_rs_inst,
+                }
+                local opened_shell = plugin:openBookshelf()
+                assert.is_table(opened_shell)
+                assert.are.equal("follow_host", opened_shell.theme_mode)
+                -- EinkShell:init did NOT fire a duplicate pullFromCloud before checkAuthStatus returned!
+                assert.are.equal(0, total_pulls)
+                assert.is_function(auth_cb)
+
+                auth_cb(true, {
+                    authenticated = true,
+                    capabilities = { koreader_settings = true },
+                    parsed_capabilities = { koreader_settings = true },
+                })
+                assert.are.equal(1, total_pulls)
+                assert.is_function(cloud_cb)
+
+                ui_mgr_m.dirty_calls = {}
+                cloud_cb(true, {
+                    devices = { ["dev-main-sync"] = { device_prefs = { theme_mode = "dark" } } },
+                })
+                assert.are.equal("dark", opened_shell.theme_mode)
+                assert.are.equal("dark", live_theme.getThemeMode())
+                assert.are.equal(live_theme.BLACK, opened_shell[1].background)
+                assert.are.equal("full", ui_mgr_m.dirty_calls[#ui_mgr_m.dirty_calls].mode)
+
+                opened_shell:onCloseWidget()
+                plugin:onCloseWidget()
+            end)
+            live_theme.setThemeMode(live_theme.DEFAULT_THEME_MODE)
+            for i = 1, #mod_names do
+                local n = mod_names[i]
+                package.loaded[n] = saved_mods[n]
+                package.preload[n] = saved_pre[n]
+            end
+            assert.is_true(ok_main, tostring(main_err))
+        end)
+
+        it("[A-P1-4] delegates embedded SettingsView rotation to host EinkShell and rebuilds on DetailView/Reader return", function()
+            assert.is_true(Storage.saveAuth({
+                server_url = "http://127.0.0.1:25600",
+                api_key = "fk115_testkey_rot_01", -- privacy-scan: allow-test-fixture
+            }, storage_opts))
+
+            local screen = makeMockScreen(1072, 1448, 300, false)
+            local ui_mgr = makeMockUIManager()
+            local shell = EinkShell:new{
+                device_id = "dev-rot",
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = ApiClient.new({ pool = makePagedShelfPool(2) }),
+                ui_manager = ui_mgr,
+                network_mgr = makeMockNetworkMgr(true),
+                device = makeMockDevice(true, screen),
+                screen = screen,
+                theme = Theme,
+                remote_control_enabled = true,
+            }
+
+            -- 1. Embedded 6-Tab SettingsView must NOT define/intercept onSetRotationMode.
+            shell:switchTab("settings")
+            local sv = shell._embedded_settings
+            assert.is_table(sv)
+            assert.is_true(sv.embedded)
+            assert.is_nil(sv.onSetRotationMode)
+
+            -- Host EinkShell handles rotation and resizes embedded SettingsView so 6-Tab bar stays on-screen.
+            ui_mgr.dirty_calls = {}
+            assert.is_true(shell:onSetRotationMode(1))
+            assert.are.equal(1448, shell.dimen.w)
+            assert.are.equal(1072, shell.dimen.h)
+            assert.are.equal(1448, sv.dimen.w)
+            assert.is_true(sv.dimen.h < 1072)
+            assert.are.equal("full", ui_mgr.dirty_calls[#ui_mgr.dirty_calls].mode)
+
+            -- Switch back to portrait & home tab for subview return tests.
+            assert.is_true(shell:onSetRotationMode(0))
+            shell:switchTab("home")
+            assert.are.equal(1072, shell.dimen.w)
+            assert.are.equal(1448, shell.dimen.h)
+
+            -- 2. Returning from DetailView after rotation rebuilds EinkShell with full refresh.
+            local dv = shell:openSeriesDetail({ id = "s1", title = "Demo Series" })
+            assert.is_table(dv)
+            assert.is_true(dv:onSetRotationMode(1))
+            assert.are.equal(1448, screen:getWidth())
+            ui_mgr.dirty_calls = {}
+            dv:onClose()
+            assert.are.equal(1448, shell.dimen.w)
+            assert.are.equal(1072, shell.dimen.h)
+            assert.are.equal("full", ui_mgr.dirty_calls[#ui_mgr.dirty_calls].mode)
+
+            -- 3. Returning from DetailView after host night-mode flip rebuilds EinkShell polarity with full refresh.
+            shell:applyThemeMode("dark")
+            assert.are.equal(Theme.BLACK, shell[1].background)
+            local dv2 = shell:openSeriesDetail({ id = "s1", title = "Demo Series" })
+            screen.night_mode = true
+            ui_mgr.dirty_calls = {}
+            dv2:onClose()
+            assert.are.equal(Theme.WHITE, shell[1].background)
+            assert.are.equal("full", ui_mgr.dirty_calls[#ui_mgr.dirty_calls].mode)
+
+            -- 4. Returning from StreamReader (openBook on_close) after rotation + night flip rebuilds EinkShell.
+            local saved_sr = package.loaded["reader/stream_reader"]
+            local captured_on_close = nil
+            package.loaded["reader/stream_reader"] = {
+                new = function(opts)
+                    captured_on_close = opts.on_close
+                    return { open = function() end }
+                end,
+            }
+            local ok_book, book_err = pcall(function()
+                shell:openBook({ id = "b1", name = "Vol 1", media = { mediaProfile = "CBZ" } })
+                assert.is_function(captured_on_close)
+                screen:setRotationMode(0)
+                screen.night_mode = false
+                ui_mgr.dirty_calls = {}
+                captured_on_close()
+                assert.are.equal(1072, shell.dimen.w)
+                assert.are.equal(1448, shell.dimen.h)
+                assert.are.equal(Theme.BLACK, shell[1].background)
+                assert.are.equal("full", ui_mgr.dirty_calls[#ui_mgr.dirty_calls].mode)
+            end)
+            package.loaded["reader/stream_reader"] = saved_sr
+            shell:onCloseWidget()
+            assert.is_true(ok_book, tostring(book_err))
+        end)
+
+        it("[A-P2-1] preserves proxy auth in _handleSettingsAuthChanged, forwards props, and handles FFI cdata screen", function()
+            assert.is_true(Storage.saveAuth({
+                server_url = "http://127.0.0.1:25600",
+                api_key = "fk115_testkey_p2_01", -- privacy-scan: allow-test-fixture
+                proxy_mode = "auto",
+                proxy_url = "socks5://127.0.0.1:1080",
+                proxy_username = "u1",
+                proxy_password = "p1",
+            }, storage_opts))
+
+            local screen = makeMockScreen(1072, 1448, 300, false)
+            local dev = makeMockDevice(true, screen)
+            local ui_mgr = makeMockUIManager()
+            local applied_auth = nil
+            local api_client = ApiClient.new({ pool = makePagedShelfPool(2) })
+            local orig_apply = api_client.applyAuthConfig
+            api_client.applyAuthConfig = function(s, auth_cfg)
+                applied_auth = auth_cfg
+                return orig_apply(s, auth_cfg)
+            end
+
+            local modal_calls = {}
+            local spy_modal = {
+                showChoiceDialog = function(o) modal_calls[#modal_calls + 1] = { kind = "choice", opts = o }; return o end,
+                showTextInputDialog = function(o) modal_calls[#modal_calls + 1] = { kind = "input", opts = o }; return o end,
+                showJumpPageDialog = function(o) modal_calls[#modal_calls + 1] = { kind = "jump", opts = o }; return o end,
+            }
+            local captured_dv_opts = nil
+            local spy_dv = {
+                new = function(_s, o) captured_dv_opts = o; return o end,
+            }
+
+            local shell = EinkShell:new{
+                device_id = "dev-p2",
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = api_client,
+                ui_manager = ui_mgr,
+                network_mgr = makeMockNetworkMgr(true),
+                device = dev,
+                screen = screen,
+                theme = Theme,
+                modal_sheet = spy_modal,
+                detail_view = spy_dv,
+                remote_control_enabled = true,
+            }
+
+            -- 1. _handleSettingsAuthChanged preserves & syncs proxy fields.
+            shell:_handleSettingsAuthChanged({
+                server_url = "https://manga.example.test",
+                api_key = "fk115_testkey_p2_02", -- privacy-scan: allow-test-fixture
+                insecure_tls = true,
+                proxy_mode = "always",
+                proxy_url = "http://127.0.0.1:8080",
+                proxy_username = "bob",
+                proxy_password = "pw2",
+            })
+            assert.are.equal("always", shell.auth.proxy_mode)
+            assert.are.equal("http://127.0.0.1:8080", shell.auth.proxy_url)
+            assert.are.equal("bob", shell.auth.proxy_username)
+            assert.are.equal("pw2", shell.auth.proxy_password)
+            assert.are.equal("always", applied_auth.proxy_mode)
+            assert.are.equal("http://127.0.0.1:8080", applied_auth.proxy_url)
+
+            -- 2. openSeriesDetail forwards screen, device, remote_control_enabled.
+            shell:openSeriesDetail({ id = "s1", title = "Demo" })
+            assert.are.equal(screen, captured_dv_opts.screen)
+            assert.are.equal(dev, captured_dv_opts.device)
+            assert.is_true(captured_dv_opts.remote_control_enabled)
+
+            -- 3. Shell pickers/dialogs forward screen, ui_manager, text_scale (+ is_remote_enabled on choice).
+            shell:openLibraryPicker()
+            shell:openSortPicker()
+            shell:openSearchDialog()
+            shell:openJumpPageDialog()
+            shell:_onGridItemHold({ id = "s1", kind = "series", title = "Demo" })
+            assert.are.equal(5, #modal_calls)
+            for i = 1, #modal_calls do
+                local o = modal_calls[i].opts
+                assert.are.equal(screen, o.screen)
+                assert.are.equal(ui_mgr, o.ui_manager)
+                assert.are.equal(shell.text_scale, o.text_scale)
+                if modal_calls[i].kind == "choice" then
+                    assert.is_function(o.is_remote_enabled)
+                    assert.is_true(o.is_remote_enabled())
+                end
+            end
+
+            -- 4. DetailView:openVersionModal forwards screen, ui_manager, text_scale, is_remote_enabled.
+            local dv_modal_opts = nil
+            local dv = DetailView:new{
+                series_id = "s1",
+                versions = {
+                    { series_id = "s1", label = "V1" },
+                    { series_id = "s2", label = "V2" },
+                },
+                storage = Storage,
+                storage_opts = storage_opts,
+                ui_manager = ui_mgr,
+                device = dev,
+                screen = screen,
+                theme = Theme,
+                widgets = DetailHelpers.Fallback,
+                remote_control_enabled = true,
+                modal_sheet = {
+                    showChoiceDialog = function(o) dv_modal_opts = o; return o end,
+                },
+            }
+            dv:openVersionModal()
+            assert.are.equal(screen, dv_modal_opts.screen)
+            assert.are.equal(ui_mgr, dv_modal_opts.ui_manager)
+            assert.are.equal(dv.text_scale, dv_modal_opts.text_scale)
+            assert.is_function(dv_modal_opts.is_remote_enabled)
+            assert.is_true(dv_modal_opts.is_remote_enabled())
+            dv:onCloseWidget()
+            shell:onCloseWidget()
+
+            -- 5. SettingsBlocks.Util.resolveScreen accepts LuaJIT FFI cdata screen safely.
+            local ffi = require("ffi")
+            local SettingsBlocks = require("ui/settings_blocks")
+            local cdata_screen = ffi.new("int[1]", 42)
+            assert.are.equal(cdata_screen, SettingsBlocks.Util.resolveScreen({ screen = cdata_screen }))
+            assert.are.equal(cdata_screen, SettingsBlocks.Util.resolveScreen({ device = { screen = cdata_screen } }))
+        end)
+    end)
 end)

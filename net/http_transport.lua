@@ -136,7 +136,7 @@ function Util.parseHostFromUrl(url)
     if not authority then
         return nil
     end
-    local hostport = authority:match("@(.+)$") or authority
+    local hostport = authority:match("^.*@([^@]+)$") or authority
     local ipv6 = hostport:match("^%[([^%]]+)%]")
     if ipv6 then
         return ipv6
@@ -633,7 +633,7 @@ function HttpTransport.redactUrl(url)
     -- Redact userinfo in `scheme://userinfo@hostport/...` (greedy up to last `@` for passwords with `@`).
     local scheme, authority, path_tail = before_query:match("^([A-Za-z][A-Za-z0-9+.-]*://)([^/]+)(.*)$")
     if scheme and authority then
-        local hostport = authority:match("^.*@(.+)$")
+        local hostport = authority:match("^.*@([^@]+)$")
         if hostport then
             before_query = scheme .. "[REDACTED]@" .. hostport .. (path_tail or "")
         end
@@ -689,7 +689,7 @@ function HttpTransport.sanitizeLogText(text, proxy_secrets)
         padded = padded:gsub("([^%w_%-\"'])(" .. hpat .. ")([ \t]*:[ \t]*)([^\r\n]+)", "%1%2%3[REDACTED]")
     end
     s = padded:sub(2)
-    s = s:gsub("([A-Za-z][A-Za-z0-9%+%.%-]*://)([^/%s@\r\n\"'<>]+@)", "%1[REDACTED]@")
+    s = s:gsub("([A-Za-z][A-Za-z0-9%+%.%-]*://)([^/%s%?#'\"\r\n<>]+@)", "%1[REDACTED]@")
     s = s:gsub("()(%d+%.%d+%.%d+%.%d+)(:?)(%d*)()", function(s_pos, ip, colon, port_digits, e_pos)
         local prev_ch = s_pos > 1 and s:sub(s_pos - 1, s_pos - 1) or ""
         local next_ch = e_pos <= #s and s:sub(e_pos, e_pos) or ""
@@ -1254,6 +1254,7 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
             method = method,
             headers = req_headers,
             source = req_source,
+            redirect = false,
         }
 
         local resp_chunks = nil

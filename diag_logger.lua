@@ -186,10 +186,12 @@ local function extractUrlSensitiveParts(url)
     if not authority or authority == "" then
         return nil
     end
-    local userinfo, hostport = authority:match("^([^@]+)@(.+)$")
+    local userinfo, hostport = authority:match("^(.*)@([^@]+)$")
     local secrets_literals = {}
     if userinfo and hostport then
-        secrets_literals[#secrets_literals + 1] = userinfo
+        if userinfo ~= "" then
+            secrets_literals[#secrets_literals + 1] = userinfo
+        end
         local pass = userinfo:match("^[^:]*:(.+)$")
         if pass and pass ~= "" then
             secrets_literals[#secrets_literals + 1] = pass
@@ -786,7 +788,7 @@ function DiagLogger:redact(text, secrets)
     s = padded:sub(2)
 
     -- 3. URL embedded credentials (https://user:pass@host -> https://[REDACTED]@host).
-    s = s:gsub("([A-Za-z][A-Za-z0-9%+%.%-]*://)([^/%s@\r\n\"'<>]+@)", "%1[REDACTED]@")
+    s = s:gsub("([A-Za-z][A-Za-z0-9%+%.%-]*://)([^/%s%?#'\"\r\n<>]+@)", "%1[REDACTED]@")
 
     -- 4. Query parameters & key=value pairs (quoted first, then unquoted).
     s = s:gsub('([A-Za-z][A-Za-z0-9_%-]*)([ \t]*=[ \t]*)(["\'])([^"\r\n\']*)(["\'])',

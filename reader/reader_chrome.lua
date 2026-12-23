@@ -317,6 +317,18 @@ function Chrome:_getScreen()
     return (type(dev) == "table" and dev.screen) or nil
 end
 
+function Chrome:_resolveRemoteEnabled(override)
+    if override ~= nil then
+        return override
+    end
+    local this = self
+    return function()
+        return this.reader ~= nil
+            and type(this.reader._isRemoteControlEnabled) == "function"
+            and this.reader:_isRemoteControlEnabled()
+    end
+end
+
 function Chrome:_getScreenMetrics()
     if self.reader and type(self.reader.getScreenMetrics) == "function" then
         return self.reader:getScreenMetrics()
@@ -807,7 +819,8 @@ function Chrome:openJumpPageDialog(opts)
         total_pages = math.max(1, total_pages),
         text_scale = self.text_scale,
         ui_manager = options.ui_manager or self.ui_manager,
-        screen = options.screen or self.screen,
+        screen = options.screen or self:_getScreen(),
+        is_remote_enabled = self:_resolveRemoteEnabled(options.is_remote_enabled),
         auto_show = options.auto_show,
         on_confirm = function(target_page)
             this.active_jump_dialog = nil
@@ -855,7 +868,8 @@ function Chrome:showPageLongPressMenu(opts)
         choices = items,
         text_scale = self.text_scale,
         ui_manager = options.ui_manager or self.ui_manager,
-        screen = options.screen or self.screen,
+        screen = options.screen or self:_getScreen(),
+        is_remote_enabled = self:_resolveRemoteEnabled(options.is_remote_enabled),
         auto_show = options.auto_show,
         on_select = function(action_id)
             this.active_long_press_menu = nil
@@ -892,6 +906,12 @@ end
 
 function Chrome:showVolumeTransitionOverlay(opts)
     local options = type(opts) == "table" and opts or {}
+    if self.active_transition_dialog and not self.active_transition_dialog._closed then
+        if type(self.active_transition_dialog.close) == "function" then
+            self.active_transition_dialog:close()
+        end
+        self.active_transition_dialog = nil
+    end
     local dir = options.direction or "next"
     local cur_book = options.current_book or (self.reader and self.reader.book)
     local target_book = options.target_book
@@ -979,9 +999,12 @@ function Chrome:showVolumeTransitionOverlay(opts)
         buttons = { row_btns, { stay_btn } },
         text_scale = self.text_scale,
         ui_manager = options.ui_manager or self.ui_manager,
-        screen = options.screen or self.screen,
+        screen = options.screen or self:_getScreen(),
+        is_remote_enabled = self:_resolveRemoteEnabled(options.is_remote_enabled),
         on_close = function()
-            this.active_transition_dialog = nil
+            if this.active_transition_dialog == dlg then
+                this.active_transition_dialog = nil
+            end
         end,
     }
     dlg.return_button = return_btn
@@ -1000,7 +1023,8 @@ function Chrome:showVolumeTransitionOverlay(opts)
 end
 
 function Chrome:hideVolumeTransitionOverlay()
-    if self.active_transition_dialog and type(self.active_transition_dialog.close) == "function" then
+    if self.active_transition_dialog and not self.active_transition_dialog._closed
+        and type(self.active_transition_dialog.close) == "function" then
         self.active_transition_dialog:close()
     end
     self.active_transition_dialog = nil
@@ -1022,7 +1046,8 @@ function Chrome:showUnlockArchiveDialog(opts)
         cancel_text = _("取消"),
         text_scale = self.text_scale,
         ui_manager = options.ui_manager or self.ui_manager,
-        screen = options.screen or self.screen,
+        screen = options.screen or self:_getScreen(),
+        is_remote_enabled = self:_resolveRemoteEnabled(options.is_remote_enabled),
         auto_show = options.auto_show,
         prefer_native = options.prefer_native,
         on_confirm = function(raw_pwd, dialog_ref)

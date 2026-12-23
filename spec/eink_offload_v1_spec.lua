@@ -901,4 +901,248 @@ describe("ApiClient capable-server 400 guard & ReaderSessionIO offload integrati
         reader2:onCloseWidget()
         assert.are.equal(0, tracker.live_count)
     end)
+
+    it("refetches once with rotate=90|270 after lazy-probing a 0x0 wide page under eink_offload_v1 without looping", function()
+        for _, tc in ipairs({
+            { reverse_180 = false, expected_rot = "rotate=90" },
+            { reverse_180 = true, expected_rot = "rotate=270" },
+        }) do
+            local fetched_urls = {}
+            local client = makeMockApiClient(function(req)
+                if req.url:find("/admin/api/auth/status", 1, true) then
+                    return { ok = true, status = 200, headers = {},
+                        body = ApiClient._builtinJson.encode(auth_golden.authenticatedApiKey) }
+                elseif req.url:find("/api/v1/books/bk%-cold%-rot/pages$", 1, false) then
+                    return { ok = true, status = 200, headers = {}, body = "[{\"number\":1,\"width\":0,\"height\":0}]" }
+                end
+                fetched_urls[#fetched_urls + 1] = req.url
+                if req.url:find("rotate=90", 1, true) or req.url:find("rotate=270", 1, true) then
+                    return {
+                        ok = true, status = 200, body = makeJpegHeader(1200, 1600),
+                        headers = {
+                            ["X-MA-Applied-Ops"] = "cropped,rotated,filtered,fitted",
+                            ["X-MA-Orig-Size"] = "2400x1600",
+                            ["X-MA-Out-Size"] = "1200x1600",
+                        },
+                    }
+                end
+                return {
+                    ok = true, status = 200, body = makeJpegHeader(1200, 800),
+                    headers = {
+                        ["X-MA-Applied-Ops"] = "cropped,filtered,fitted",
+                        ["X-MA-Orig-Size"] = "2400x1600",
+                        ["X-MA-Out-Size"] = "1200x800",
+                    },
+                }
+            end)
+            client:checkAuthStatus(function() end)
+
+            local tracker = makeBufferTracker()
+            local decode_calls = {}
+            local fake_pipeline = {
+                sniffFormat = ImagePipeline.sniffFormat,
+                probeDimensions = ImagePipeline.probeDimensions,
+                decodeAndTransform = function(bytes, dec_opts)
+                    decode_calls[#decode_calls + 1] = dec_opts
+                    local w, h = ImagePipeline.probeDimensions(bytes)
+                    local bb = tracker.newBuffer(w or 100, h or 100, 128)
+                    return bb, { orig_w = 2400, orig_h = 1600, out_w = w or 100, out_h = h or 100 }, nil
+                end,
+            }
+            local eff_rot = {
+                reading_mode = "default_rtl", dual_page_mode = "off", split_wide_pages = false,
+                rotate_wide_pages = true, rotate_wide_180 = tc.reverse_180,
+                auto_crop = true, keep_wifi_alive = false, lockscreen_manga_cover = false,
+                server_offload = { mode = "auto", anti_rainbow = false, custom = {} },
+            }
+            local mock_rs = {
+                getEffective = function() return eff_rot end,
+                getRenderProfileGen = function() return 1 end,
+            }
+            local fake_ui = { setDirty = function() end, scheduleIn = function() end, unschedule = function() end }
+
+            local reader = StreamReader.new({
+                book = { id = "bk-cold-rot", title = "ColdWideRot" },
+                api_client = client,
+                page_source = PageSource.RemotePageSource.new(client),
+                image_pipeline = fake_pipeline,
+                reader_settings = mock_rs,
+                ui_manager = fake_ui,
+                screen = { w = 1200, h = 1600, dpi = 300 },
+                ram_mb = 512,
+            })
+            reader:open()
+
+            assert.are.equal(1, #reader.slots)
+            assert.are.equal("single", reader:getCurrentSlot().kind)
+            assert.are.equal(2400, reader.manifest.pages[1].width)
+            assert.are.equal(1600, reader.manifest.pages[1].height)
+            assert.are.equal(2, #fetched_urls)
+            assert.is_nil(fetched_urls[1]:find("rotate=", 1, true))
+            assert.is_truthy(fetched_urls[2]:find(tc.expected_rot, 1, true))
+            assert.is_truthy(fetched_urls[2]:find("w=1200", 1, true))
+            assert.is_truthy(fetched_urls[2]:find("h=1600", 1, true))
+            assert.are.equal(1, #decode_calls)
+            assert.is_true(decode_calls[1].applied_ops.rotated)
+            -- Old unrotated raw_cache entry was evicted; only rotated key remains
+            local raw_keys = {}
+            for k in pairs(reader.raw_cache) do raw_keys[#raw_keys + 1] = k end
+            assert.are.equal(1, #raw_keys)
+            assert.is_truthy(raw_keys[1]:find(tc.expected_rot, 1, true))
+            reader:onCloseWidget()
+            assert.are.equal(0, tracker.live_count)
+        end
+    end)
+
+    it("protects dirty/deleted settings, skips redundant writes, and preserves in-flight shelf_state on pullFromCloud", function()
+        local tmp_dir = makeTempDir()
+        local storage_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local noop_sched = { scheduleIn = function() end, unschedule = function() end }
+
+        -- Seed disk with baseline settings
+        local seed = Storage.loadConfig(storage_opts)
+        seed.auth.server_url = "https://manga.example.com"
+        seed.auth.api_key = "initial-key"
+        seed.global.reading_mode = "ltr"
+        seed.global.auto_crop = false
+        local dev_node = Storage.ensureDeviceNode(seed, "dev-pull-guard", { model = "KoboLibra2" })
+        dev_node.device_prefs.swipe_mode = "fast"
+        dev_node.device_prefs.server_offload = { mode = "balanced", anti_rainbow = false, custom = {} }
+        dev_node.server_offload = { mode = "balanced", anti_rainbow = false, custom = {} }
+        seed.series["s-same"] = { invert_colors = false }
+        seed.series["s-del-offline"] = { auto_crop = false }
+        seed.series["s-del-inflight"] = { auto_crop = false }
+        assert(Storage.saveConfig(seed, storage_opts))
+
+        local save_count = 0
+        local spy_storage = {
+            loadConfig = Storage.loadConfig,
+            ensureDeviceNode = Storage.ensureDeviceNode,
+            saveAuth = Storage.saveAuth,
+            saveConfig = function(cfg_in, opts_in)
+                save_count = save_count + 1
+                return Storage.saveConfig(cfg_in, opts_in)
+            end,
+        }
+
+        -- Case 1: Cloud returns exact same values -> 0 disk writes & no render_profile_gen bump
+        local same_device_blob = ApiClient._builtinJson.encode({
+            device_prefs = {
+                swipe_mode = "fast",
+                server_offload = { mode = "balanced", anti_rainbow = false },
+            },
+            server_offload = { mode = "balanced", anti_rainbow = false },
+        })
+        local same_payload = ApiClient._builtinJson.encode({
+            ["koreader.reader.global"] = { value = "{\"reading_mode\":\"ltr\",\"auto_crop\":false}" },
+            ["koreader.device.dev-pull-guard"] = { value = same_device_blob },
+            ["koreader.reader.series.s-same"] = { value = "{\"invert_colors\":false}" },
+        })
+        local next_get_body = same_payload
+        local defer_get = false
+        local pending_get_done = nil
+        local delete_should_succeed = false
+
+        local client = makeMockApiClient(function(req, _id, on_done)
+            if req.method == "GET" then
+                if defer_get then
+                    pending_get_done = function(body_override)
+                        on_done({ ok = true, status = 200, headers = {}, body = body_override or next_get_body })
+                    end
+                    return nil
+                end
+                return { ok = true, status = 200, headers = {}, body = next_get_body }
+            elseif req.method == "DELETE" then
+                return { ok = delete_should_succeed, status = delete_should_succeed and 204 or 503, body = "" }
+            end
+            return { ok = true, status = 204, body = "" }
+        end, { device_id = "dev-pull-guard" })
+
+        local rs = ReaderSettings.new({
+            storage = spy_storage,
+            storage_opts = storage_opts,
+            api_client = client,
+            device_id = "dev-pull-guard",
+            scheduler = noop_sched,
+        })
+        local gen0 = rs:getRenderProfileGen()
+        save_count = 0
+        local ok1 = false
+        rs:pullFromCloud(function(ok) ok1 = ok end)
+        assert.is_true(ok1)
+        assert.are.equal(0, save_count)
+        assert.are.equal(gen0, rs:getRenderProfileGen())
+
+        -- Case 2: Local unsynced dirty edits + offline deleted series + in-flight delete MUST NOT be reverted/resurrected
+        rs:setSetting("global", nil, "auto_crop", true)
+        rs:setSetting("device", nil, "swipe_mode", "slow")
+        rs:setSetting("series", "s-dirty", "invert_colors", true)
+        delete_should_succeed = false
+        rs:resetSeriesOverrides("s-del-offline")
+
+        defer_get = true
+        save_count = 0
+        local ok2 = false
+        rs:pullFromCloud(function(ok) ok2 = ok end)
+        assert.is_function(pending_get_done)
+
+        -- Delete s-del-inflight WHILE GET is in flight (even when remote DELETE succeeds!)
+        delete_should_succeed = true
+        rs:resetSeriesOverrides("s-del-inflight")
+        local saves_after_inflight_del = save_count
+
+        pending_get_done(ApiClient._builtinJson.encode({
+            ["koreader.reader.global"] = { value = "{\"reading_mode\":\"default_rtl\",\"auto_crop\":false}" },
+            ["koreader.device.dev-pull-guard"] = { value = "{\"device_prefs\":{\"swipe_mode\":\"off\"}}" },
+            ["koreader.reader.series.s-dirty"] = { value = "{\"invert_colors\":false}" },
+            ["koreader.reader.series.s-del-offline"] = { value = "{\"auto_crop\":false}" },
+            ["koreader.reader.series.s-del-inflight"] = { value = "{\"auto_crop\":false}" },
+        }))
+        assert.is_true(ok2)
+        assert.are.equal(saves_after_inflight_del, save_count)
+        assert.is_true(rs.cfg.global.auto_crop)
+        assert.are.equal("ltr", rs.cfg.global.reading_mode)
+        assert.are.equal("slow", rs.cfg.devices["dev-pull-guard"].device_prefs.swipe_mode)
+        assert.is_true(rs.cfg.series["s-dirty"].invert_colors)
+        assert.is_nil(rs.cfg.series["s-del-offline"])
+        assert.is_nil(rs.cfg.series["s-del-inflight"])
+
+        -- Case 3: Clean pull with external disk shelf_state & auth updates during GET round-trip
+        delete_should_succeed = true
+        rs:flushSyncNow()
+        save_count = 0
+        defer_get = true
+        local ok3 = false
+        rs:pullFromCloud(function(ok) ok3 = ok end)
+        assert.is_function(pending_get_done)
+
+        -- Simulate EinkShell / USB import writing new shelf_state & auth directly to disk while GET is in flight
+        local ext_cfg = Storage.loadConfig(storage_opts)
+        ext_cfg.auth.api_key = "rotated-during-get"
+        local ext_dev = Storage.ensureDeviceNode(ext_cfg, "dev-pull-guard")
+        ext_dev.shelf_state = { tab = "library", page = 3, library_id = "lib-42" }
+        ext_dev.device_prefs.home_mode = "continue"
+        ext_dev.device_prefs.sort_key = "title_asc"
+        assert(Storage.saveConfig(ext_cfg, storage_opts))
+
+        pending_get_done(ApiClient._builtinJson.encode({
+            ["koreader.reader.global"] = { value = "{\"reading_mode\":\"default_rtl\"}" },
+            ["koreader.device.dev-pull-guard"] = { value = "{\"device_prefs\":{\"grid_density\":\"compact\"}}" },
+        }))
+        assert.is_true(ok3)
+        assert.are.equal(1, save_count)
+
+        local final_disk = Storage.loadConfig(storage_opts)
+        assert.are.equal("rotated-during-get", final_disk.auth.api_key)
+        assert.are.equal("default_rtl", final_disk.global.reading_mode)
+        assert.are.equal("compact", final_disk.devices["dev-pull-guard"].device_prefs.grid_density)
+        assert.are.same(
+            { tab = "library", page = 3, library_id = "lib-42" },
+            final_disk.devices["dev-pull-guard"].shelf_state
+        )
+        assert.are.equal("continue", final_disk.devices["dev-pull-guard"].device_prefs.home_mode)
+        assert.are.equal("title_asc", final_disk.devices["dev-pull-guard"].device_prefs.sort_key)
+
+        removeDirRecursive(tmp_dir)
+    end)
 end)

@@ -14,6 +14,17 @@ KOReader (including koreader-headless) and offline LuaJIT/busted environments.
 
 -- INVARIANT(§1.1, §1.6)
 
+-- Check type == "table" on each alias because Lua/LuaJIT require() stores a truthy
+-- userdata sentinel in package.loaded[modname] while the chunk is executing.
+local existing_theme = (type(package.loaded["ui.theme"]) == "table" and package.loaded["ui.theme"])
+    or (type(package.loaded["ui/theme"]) == "table" and package.loaded["ui/theme"])
+    or nil
+if type(existing_theme) == "table" then
+    package.loaded["ui.theme"] = existing_theme
+    package.loaded["ui/theme"] = existing_theme
+    return existing_theme
+end
+
 local Theme = {}
 
 -- ============================================================================
@@ -931,5 +942,8 @@ end
 
 local MonoControls = require("ui.mono_controls")
 MonoControls.attach(Theme, _)
+
+package.loaded["ui.theme"] = Theme
+package.loaded["ui/theme"] = Theme
 
 return Theme

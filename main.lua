@@ -237,7 +237,7 @@ local function isLoopbackUrl(url)
     if not authority then
         return false
     end
-    local hostport = authority:match("@(.+)$") or authority
+    local hostport = authority:match("^.*@([^@]+)$") or authority
     local host = hostport:match("^%[([^%]]+)%]") or hostport:match("^([^:]+)") or ""
     host = string.lower(host)
     return host == "127.0.0.1" or host == "localhost" or host == "::1"
@@ -1003,7 +1003,23 @@ function MangaAlpha:syncAuthCapabilitiesAndSettings(opts)
                 this._cloud_sync_in_flight = false
                 if pull_ok then
                     this._cloud_sync_done = true
-                    this:_applySavedThemeMode(type(pull_data) == "table" and pull_data or nil)
+                    local prev_mode = nil
+                    local Theme = this.theme or package.loaded["ui.theme"]
+                        or safeRequire("ui.theme") or safeRequire("ui/theme")
+                    if type(Theme) == "table" and type(Theme.getThemeMode) == "function" then
+                        local ok_gm, cur = pcall(Theme.getThemeMode)
+                        if ok_gm then
+                            prev_mode = cur
+                        end
+                    end
+                    local shell = this._active_shell
+                    local shell_alive = type(shell) == "table" and shell._closed ~= true
+                    local prev_shell_mode = shell_alive and shell.theme_mode or nil
+                    local resolved = this:_applySavedThemeMode(type(pull_data) == "table" and pull_data or nil)
+                    if shell_alive and type(shell.applyThemeMode) == "function"
+                        and (resolved ~= prev_mode or (prev_shell_mode ~= nil and resolved ~= prev_shell_mode)) then
+                        pcall(shell.applyThemeMode, shell, resolved)
+                    end
                 end
                 if cb then cb(pull_ok, pull_data, pull_meta) end
             end)
@@ -1227,6 +1243,7 @@ function MangaAlpha:openBookshelf(launch_opts)
         usb_auth = self:_getUsbAuth(),
         direct_launch = direct_launch,
         launch_context = effective_ctx,
+        skip_initial_cloud_pull = (type(api_client) == "table" and type(api_client.checkAuthStatus) == "function"),
     }
 
     local ok, shell = diag:xpcall("bookshelf.open", function()
@@ -1270,6 +1287,9 @@ function MangaAlpha:openBookshelf(launch_opts)
     if ok and shell then
         self._active_shell = shell
         self:syncAuthCapabilitiesAndSettings({ api_client = api_client })
+        if type(shell) == "table" and shell.skip_initial_cloud_pull == true then
+            shell.skip_initial_cloud_pull = false
+        end
         return shell
     end
     return nil

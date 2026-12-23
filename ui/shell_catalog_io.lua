@@ -36,6 +36,24 @@ function ShellCatalogIO.attach(EinkShell, deps)
         if self._cloud_settings_pulled or self._closed or self.is_offline then
             return false
         end
+        if self.skip_initial_cloud_pull == true then
+            self.skip_initial_cloud_pull = false
+            if is_initial_enter then
+                return false
+            end
+        end
+        if type(self.plugin) == "table" then
+            if self.plugin._cloud_sync_in_flight == true then
+                return false
+            end
+            if self.plugin._cloud_sync_done == true then
+                local synced_url = self.plugin._cloud_sync_server_url
+                local cur_url = self.auth and self.auth.server_url or ""
+                if synced_url == nil or synced_url == cur_url then
+                    return false
+                end
+            end
+        end
         if not self:_hasValidAuth() or not self.api_client then
             return false
         end
@@ -63,25 +81,44 @@ function ShellCatalogIO.attach(EinkShell, deps)
                     local prev_density = self.grid_density
                     local prev_scale = self.text_scale
                     local prev_refresh = self.shelf_full_refresh_every
+                    local prev_theme_mode = self.theme_mode
                     local prev_page_size = self.grid_layout and self.grid_layout.page_size or nil
                     self:_loadConfigAndPrefs()
-                    if self.mode == "shelf" and (
+                    local theme_changed = (self.theme_mode ~= prev_theme_mode)
+                    if theme_changed and self._theme and type(self._theme.setThemeMode) == "function" then
+                        self._theme.setThemeMode(self.theme_mode, self:_getScreen())
+                    end
+                    local layout_changed = (
                         self.grid_density ~= prev_density
                         or self.text_scale ~= prev_scale
                         or self.shelf_full_refresh_every ~= prev_refresh
-                    ) then
+                    )
+                    if self.mode == "shelf" and (layout_changed or theme_changed) then
                         self:_computeGridLayout()
-                        self:_freeAllCovers()
-                        self.grid = nil
-                        self.pager_bar = nil
+                        if layout_changed then
+                            self:_freeAllCovers()
+                            self.grid = nil
+                            self.pager_bar = nil
+                        end
                         self:_rebuildShelfUI()
-                        if not (is_initial_enter and sync_in_progress)
+                        if theme_changed and self.active_tab == "settings"
+                            and self._embedded_settings and type(self._embedded_settings.rebuild) == "function" then
+                            self._embedded_settings:rebuild()
+                        end
+                        if layout_changed
+                            and not (is_initial_enter and sync_in_progress)
                             and prev_page_size ~= (self.grid_layout and self.grid_layout.page_size) then
                             self.ui_page = 1
                             self:loadCurrentTab()
+                            if theme_changed then
+                                self:_setDirty("full")
+                            end
                         else
-                            self:_setDirty("ui")
+                            self:_setDirty(theme_changed and "full" or "ui")
                         end
+                    elseif theme_changed then
+                        self:rebuild()
+                        self:_setDirty("full")
                     end
                 end)
             end
@@ -1048,6 +1085,42 @@ function ShellCatalogIO.attach(EinkShell, deps)
     -- Dialog Pickers & Sub-Views (DetailView, SettingsView, Reader Handoff)
     -- ========================================================================
 
+    function EinkShell:_captureVisualSnapshot()
+        local scr = self:_getScreen()
+        local metrics = self._theme.getScreenMetrics(scr)
+        local w = metrics and (metrics.width or metrics.w) or 0
+        local h = metrics and (metrics.height or metrics.h) or 0
+        local pol = (self._theme and type(self._theme.getPolarity) == "function")
+            and self._theme.getPolarity(scr) or nil
+        return {
+            w = w,
+            h = h,
+            want_dark_ui = pol and pol.want_dark_ui == true or false,
+            sw_dark_ui = pol and pol.sw_dark_ui == true or false,
+            host_night_mode = pol and pol.host_night_mode == true or false,
+        }
+    end
+
+    function EinkShell:_refreshAfterSubViewReturn(snap)
+        if self._closed then
+            return
+        end
+        local cur = self:_captureVisualSnapshot()
+        local changed = type(snap) == "table" and (
+            cur.w ~= snap.w
+            or cur.h ~= snap.h
+            or cur.want_dark_ui ~= snap.want_dark_ui
+            or cur.sw_dark_ui ~= snap.sw_dark_ui
+            or cur.host_night_mode ~= snap.host_night_mode
+        )
+        if changed then
+            self:rebuild()
+            self:_setDirty("full")
+        else
+            self:_setDirty("ui")
+        end
+    end
+
     function EinkShell:openLibraryPicker()
         local choices = {
             {
@@ -1072,6 +1145,12 @@ function ShellCatalogIO.attach(EinkShell, deps)
             title = _("选择书库"),
             choices = choices,
             selected = self.selected_library_id or "",
+            screen = self:_getScreen(),
+            ui_manager = self.ui_manager,
+            text_scale = self.text_scale,
+            is_remote_enabled = function()
+                return self:_isRemoteControlEnabled()
+            end,
             on_select = function(choice)
                 local val = type(choice) == "table" and (choice.value ~= nil and choice.value or choice.key) or choice
                 self:setLibraryFilter(val)
@@ -1095,6 +1174,12 @@ function ShellCatalogIO.attach(EinkShell, deps)
             title = _("排序方式"),
             choices = choices,
             selected = self.sort_key,
+            screen = self:_getScreen(),
+            ui_manager = self.ui_manager,
+            text_scale = self.text_scale,
+            is_remote_enabled = function()
+                return self:_isRemoteControlEnabled()
+            end,
             on_select = function(choice)
                 local val = type(choice) == "table" and (choice.value or choice.key) or choice
                 self:setSortKey(val)
@@ -1110,6 +1195,9 @@ function ShellCatalogIO.attach(EinkShell, deps)
             text = self.search_query,
             input_hint = _("输入标题关键词（留空则清除搜索）"),
             hint = _("输入标题关键词（留空则清除搜索）"),
+            screen = self:_getScreen(),
+            ui_manager = self.ui_manager,
+            text_scale = self.text_scale,
             on_confirm = function(val)
                 self:applySearch(val)
             end,
@@ -1130,6 +1218,9 @@ function ShellCatalogIO.attach(EinkShell, deps)
             page = self.ui_page,
             current_page = self.ui_page,
             total_pages = self.total_pages,
+            screen = self:_getScreen(),
+            ui_manager = self.ui_manager,
+            text_scale = self.text_scale,
             on_confirm = handleJump,
             on_jump = handleJump,
         })
@@ -1167,6 +1258,12 @@ function ShellCatalogIO.attach(EinkShell, deps)
             choices = {
                 { label = action_label, text = action_label, value = "open" },
             },
+            screen = self:_getScreen(),
+            ui_manager = self.ui_manager,
+            text_scale = self.text_scale,
+            is_remote_enabled = function()
+                return self:_isRemoteControlEnabled()
+            end,
             on_select = function(choice)
                 local val = type(choice) == "table" and choice.value or choice
                 if val == "open" then
@@ -1181,6 +1278,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
         local series_raw = type(item) == "table" and (item.raw or item) or nil
         local DetailView = self.detail_view or H.safeRequire("ui/detail_view")
         if type(DetailView) == "table" and type(DetailView.new) == "function" then
+            local snap = self:_captureVisualSnapshot()
             local view = DetailView:new{
                 series = series_raw,
                 series_id = series_id,
@@ -1197,11 +1295,14 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 widgets = self._raw_widgets,
                 modal_sheet = self._raw_modal_sheet,
                 ui_manager = self.ui_manager,
+                screen = self:_getScreen(),
+                device = self.device,
+                remote_control_enabled = self:_isRemoteControlEnabled(),
                 on_open_book = function(book, ctx)
                     return self:openBook(book, ctx)
                 end,
                 on_back = function()
-                    self:_setDirty("ui")
+                    self:_refreshAfterSubViewReturn(snap)
                 end,
             }
             local ui_mgr = self:_getUIManager()
@@ -1276,6 +1377,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
         --    MangaReader closes itself and delegates here via on_epub_handoff.
         local StreamReader = H.safeRequire("reader/stream_reader")
         if type(StreamReader) == "table" and type(StreamReader.new) == "function" then
+            local snap = self:_captureVisualSnapshot()
             local reader = StreamReader.new({
                 book = book_obj,
                 books = type(ctx) == "table" and ctx.books or nil,
@@ -1296,7 +1398,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
                     return handoffToNativeEpub(hbook, hctx or ctx, true)
                 end,
                 on_close = function()
-                    self:_setDirty("ui")
+                    self:_refreshAfterSubViewReturn(snap)
                 end,
             })
             if reader then
@@ -1370,11 +1472,17 @@ function ShellCatalogIO.attach(EinkShell, deps)
 
     function EinkShell:_handleSettingsAuthChanged(new_auth)
         if type(new_auth) == "table" then
+            local prev = type(self.auth) == "table" and self.auth or {}
             self.auth = {
                 server_url = new_auth.server_url or "",
                 api_key = new_auth.api_key or "",
                 insecure_tls = new_auth.insecure_tls == true,
+                proxy_mode = new_auth.proxy_mode ~= nil and new_auth.proxy_mode or prev.proxy_mode,
+                proxy_url = new_auth.proxy_url ~= nil and new_auth.proxy_url or prev.proxy_url,
+                proxy_username = new_auth.proxy_username ~= nil and new_auth.proxy_username or prev.proxy_username,
+                proxy_password = new_auth.proxy_password ~= nil and new_auth.proxy_password or prev.proxy_password,
             }
+            self._explicit_auth = nil
         else
             self:_loadConfigAndPrefs()
         end

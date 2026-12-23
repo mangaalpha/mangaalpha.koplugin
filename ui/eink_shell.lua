@@ -173,7 +173,7 @@ local function isLoopbackServerUrl(url)
     if not authority then
         return false
     end
-    local hostport = authority:match("@(.+)$") or authority
+    local hostport = authority:match("^.*@([^@]+)$") or authority
     local host = hostport:match("^%[([^%]]+)%]") or hostport:match("^([^:]+)") or ""
     host = string.lower(host)
     return host == "127.0.0.1" or host == "localhost" or host == "::1"
