@@ -42,6 +42,7 @@ INCLUDE_TOP_FILES: tuple[str, ...] = (
     "http_worker.lua",
     "api_client.lua",
     "diag_logger.lua",
+    "remote_control.lua",
 )
 
 INCLUDE_LUA_DIRS: tuple[str, ...] = ("net", "ui", "reader")

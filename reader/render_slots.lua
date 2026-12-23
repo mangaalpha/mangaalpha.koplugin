@@ -1188,6 +1188,8 @@ function RenderSlots.buildRenderProfile(eff, ctx)
         levels_gamma = lvl_ctr,
         invert_colors = cfg.invert_colors == true,
         grayscale_mode = cfg.grayscale_mode == true,
+        offload_plan = c.offload_plan,
+        raw_cache_key = c.raw_cache_key,
     }
 end
 
@@ -1288,6 +1290,8 @@ function RenderSlots.buildDecodeOpts(slot, item, eff, metrics, ctx)
         is_color_screen = is_color,
         device = c.device,
         applied_ops = c.applied_ops,
+        server_orig_size = c.server_orig_size,
+        server_orig_crop_rect = c.server_orig_crop_rect,
         media_type = item.media_type,
     }
 end

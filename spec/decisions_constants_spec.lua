@@ -1,4 +1,4 @@
--- Verify Day-0 plugin metadata and all AT-01 ~ AT-12 constants (42 bindings) defined in docs/DECISIONS.md.
+-- Verify Day-0 plugin metadata and all AT-01 ~ AT-15 constants (47 bindings) defined in docs/DECISIONS.md.
 
 package.preload["gettext"] = function()
     return function(s)
@@ -98,5 +98,22 @@ describe("Day-0 plugin metadata and DECISIONS.md AT-* constants", function()
         local HttpWorker = require("http_worker")
         assert.are.equal(90, HttpWorker.WIFI_KEEPALIVE_INTERVAL_SEC)
         assert.are.equal(75, HttpWorker.WIFI_KEEPALIVE_IDLE_THRESHOLD_SEC)
+    end)
+
+    it("matches AT-13 constants in net/proxy_tunnel.lua", function()
+        local ProxyTunnel = require("net.proxy_tunnel")
+        assert.are.equal(2.5, ProxyTunnel.PROXY_AUTO_PROBE_TIMEOUT_SEC)
+        assert.are.equal(60, ProxyTunnel.PROXY_AUTO_PROBE_TTL_SEC)
+        assert.are.equal(5, ProxyTunnel.PROXY_HANDSHAKE_TIMEOUT_SEC)
+    end)
+
+    it("matches AT-14 constant in reader/offload_client.lua", function()
+        local OffloadClient = require("reader.offload_client")
+        assert.are.equal(64, OffloadClient.DEVICE_ID_MAX_LEN)
+    end)
+
+    it("matches AT-15 constant in remote_control.lua", function()
+        local RemoteControl = require("remote_control")
+        assert.are.equal(50, RemoteControl.REMOTE_MAX_REL_STEP)
     end)
 end)

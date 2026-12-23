@@ -29,6 +29,7 @@ INCLUDE_TOP_FILES = [
     "http_worker.lua",
     "api_client.lua",
     "diag_logger.lua",
+    "remote_control.lua",
 ]
 INCLUDE_DIRS = ["net", "ui", "reader"]
 

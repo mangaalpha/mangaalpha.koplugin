@@ -774,6 +774,74 @@ local function shallowCopyTable(src)
     return out
 end
 
+local VALID_PROXY_MODES = {
+    off = true,
+    auto = true,
+    always = true,
+}
+
+local AUTH_DEFAULTS = {
+    proxy_mode = "off",
+    proxy_url = "",
+    proxy_username = "",
+    proxy_password = "",
+    device_id = "",
+}
+
+local DISPLAY_DEFAULTS = {
+    theme_mode = "follow_host",
+}
+
+local PLUGIN_DEFAULTS = {
+    remote_control_enabled = false,
+}
+
+local AUTH_MT = { __index = AUTH_DEFAULTS }
+local DISPLAY_MT = { __index = DISPLAY_DEFAULTS }
+local PLUGIN_MT = { __index = PLUGIN_DEFAULTS }
+
+local function normalizeProxyMode(val)
+    if type(val) == "string" then
+        local low = string.lower(val:match("^%s*(.-)%s*$"))
+        if VALID_PROXY_MODES[low] then
+            return low
+        end
+    end
+    return "off"
+end
+
+local function makeLazySectionProxy(parent, section_key, defaults, section_mt)
+    return setmetatable({}, {
+        __index = function(_tbl, k)
+            local existing = rawget(parent, section_key)
+            if type(existing) == "table" then
+                return existing[k]
+            end
+            return defaults[k]
+        end,
+        __newindex = function(tbl, k, v)
+            local existing = rawget(parent, section_key)
+            if type(existing) ~= "table" then
+                existing = setmetatable({}, section_mt)
+                rawset(parent, section_key, existing)
+            end
+            existing[k] = v
+            rawset(tbl, k, nil)
+        end,
+    })
+end
+
+local CONFIG_MT = {
+    __index = function(self, key)
+        if key == "display" then
+            return makeLazySectionProxy(self, "display", DISPLAY_DEFAULTS, DISPLAY_MT)
+        elseif key == "plugin" then
+            return makeLazySectionProxy(self, "plugin", PLUGIN_DEFAULTS, PLUGIN_MT)
+        end
+        return nil
+    end,
+}
+
 local function normalizeConfig(raw)
     local cfg = type(raw) == "table" and shallowCopyTable(raw) or {}
     local auth_in = type(cfg.auth) == "table" and cfg.auth or {}
@@ -784,12 +852,49 @@ local function normalizeConfig(raw)
     auth.server_url = type(auth_in.server_url) == "string" and auth_in.server_url or ""
     auth.api_key = type(auth_in.api_key) == "string" and auth_in.api_key or ""
     auth.insecure_tls = auth_in.insecure_tls == true
+    if auth_in.proxy_mode ~= nil then
+        auth.proxy_mode = normalizeProxyMode(auth_in.proxy_mode)
+    end
+    if auth_in.proxy_url ~= nil then
+        auth.proxy_url = type(auth_in.proxy_url) == "string" and auth_in.proxy_url or ""
+    end
+    if auth_in.proxy_username ~= nil then
+        auth.proxy_username = type(auth_in.proxy_username) == "string" and auth_in.proxy_username or ""
+    end
+    if auth_in.proxy_password ~= nil then
+        auth.proxy_password = type(auth_in.proxy_password) == "string" and auth_in.proxy_password or ""
+    end
+    if auth_in.device_id ~= nil then
+        auth.device_id = type(auth_in.device_id) == "string" and auth_in.device_id or ""
+    end
+    setmetatable(auth, AUTH_MT)
 
     cfg.auth = auth
     cfg.global = type(cfg.global) == "table" and cfg.global or {}
     cfg.devices = type(cfg.devices) == "table" and cfg.devices or {}
     cfg.series = type(cfg.series) == "table" and cfg.series or {}
-    return cfg
+
+    local raw_display = rawget(cfg, "display")
+    if raw_display ~= nil then
+        local display = type(raw_display) == "table" and raw_display or {}
+        if display.theme_mode ~= nil and (type(display.theme_mode) ~= "string" or display.theme_mode == "") then
+            display.theme_mode = "follow_host"
+        end
+        setmetatable(display, DISPLAY_MT)
+        cfg.display = display
+    end
+
+    local raw_plugin = rawget(cfg, "plugin")
+    if raw_plugin ~= nil then
+        local plugin = type(raw_plugin) == "table" and raw_plugin or {}
+        if plugin.remote_control_enabled ~= nil then
+            plugin.remote_control_enabled = (plugin.remote_control_enabled == true)
+        end
+        setmetatable(plugin, PLUGIN_MT)
+        cfg.plugin = plugin
+    end
+
+    return setmetatable(cfg, CONFIG_MT)
 end
 
 function Storage.loadConfig(opts)
@@ -817,7 +922,12 @@ function Storage.saveAuth(auth_fields, opts)
     for k, v in pairs(auth_fields) do
         if k == "insecure_tls" then
             cfg.auth.insecure_tls = v == true
-        elseif k == "server_url" or k == "api_key" then
+        elseif k == "proxy_mode" then
+            cfg.auth.proxy_mode = normalizeProxyMode(v)
+        elseif k == "server_url" or k == "api_key"
+            or k == "proxy_url" or k == "proxy_username"
+            or k == "proxy_password" or k == "device_id"
+        then
             cfg.auth[k] = tostring(v)
         elseif type(v) == "table" then
             cfg.auth[k] = shallowCopyTable(v)

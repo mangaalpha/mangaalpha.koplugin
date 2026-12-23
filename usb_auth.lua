@@ -1,11 +1,14 @@
 -- MangaAlpha KOReader Plugin (AGPL-3.0)
 -- Cross-platform USB / MTP auth key scanner, parser, and atomic import-and-burn.
 
+-- INVARIANT(§1.4)
+
 local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
 local ok_std_lfs, std_lfs = pcall(require, "lfs")
 local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
 
 local Storage = require("storage")
+local ProxyTunnel = require("net.proxy_tunnel")
 
 local UsbAuth = {}
 
@@ -221,22 +224,75 @@ function UsbAuth.parseAuthContent(raw)
     end
 
     local insecure_tls = false
-    if lines[3] then
-        local opt_key, opt_val = lines[3]:lower():match("^([a-z0-9_]+)%s*=%s*(%S+)$")
-        if opt_key == "insecure_tls" then
-            if opt_val == "1" or opt_val == "true" then
-                insecure_tls = true
-            elseif opt_val == "0" or opt_val == "false" then
-                insecure_tls = false
+    local proxy_mode = nil
+    local proxy_url = nil
+    local proxy_username = nil
+    local proxy_password = nil
+    local has_proxy_fields = false
+
+    for i = 3, #lines do
+        local raw_key, raw_val = lines[i]:match("^([A-Za-z0-9_]+)%s*=%s*(.-)%s*$")
+        if raw_key then
+            local opt_key = string.lower(raw_key)
+            if opt_key == "insecure_tls" then
+                local low_val = string.lower(raw_val)
+                if low_val == "1" or low_val == "true" then
+                    insecure_tls = true
+                elseif low_val == "0" or low_val == "false" then
+                    insecure_tls = false
+                end
+            elseif opt_key == "proxy_mode" then
+                local low_mode = string.lower(raw_val)
+                if not ProxyTunnel.MODES[low_mode] then
+                    return nil, "invalid_proxy_mode"
+                end
+                proxy_mode = low_mode
+                has_proxy_fields = true
+            elseif opt_key == "proxy_url" or opt_key == "proxy" then
+                proxy_url = raw_val
+                has_proxy_fields = true
+            elseif opt_key == "proxy_username" then
+                proxy_username = raw_val
+                has_proxy_fields = true
+            elseif opt_key == "proxy_password" then
+                proxy_password = raw_val
+                has_proxy_fields = true
             end
         end
     end
 
-    return {
+    if has_proxy_fields then
+        if proxy_url ~= nil and proxy_url ~= "" then
+            local parsed_proxy, proxy_err = ProxyTunnel.parseConfig({
+                proxy_url = proxy_url,
+                proxy_username = proxy_username,
+                proxy_password = proxy_password,
+            })
+            if not parsed_proxy then
+                return nil, "invalid_proxy_url: " .. tostring(proxy_err or "malformed")
+            end
+            if proxy_mode == nil then
+                proxy_mode = "auto"
+            end
+        elseif proxy_mode == "always" then
+            return nil, "invalid_proxy_url: proxy_url required for proxy_mode=always"
+        elseif proxy_mode == nil then
+            proxy_mode = "off"
+        end
+    end
+
+    local result = {
         server_url = server_url,
         api_key = api_key,
         insecure_tls = insecure_tls,
-    }, nil
+    }
+    if has_proxy_fields then
+        result.proxy_mode = proxy_mode
+        result.proxy_url = proxy_url or ""
+        result.proxy_username = proxy_username or ""
+        result.proxy_password = proxy_password or ""
+    end
+    return result, nil
 end
 
 local function readFileAll(path)
@@ -252,12 +308,80 @@ local function readFileAll(path)
     return content, nil
 end
 
--- INVARIANT(§1.4): Burn plaintext USB auth file ONLY after Storage.saveAuth atomically succeeds.
+local function importSingleFile(full_path, root_dir, opts)
+    local storage = opts.storage or Storage
+    local remove_fn = opts.remove_fn or os.remove
+    local raw, read_err = readFileAll(full_path)
+    if not raw then
+        return nil, read_err
+    end
+    local parsed, parse_err = UsbAuth.parseAuthContent(raw)
+    if not parsed then
+        return nil, parse_err
+    end
+    local saved, save_err = storage.saveAuth(parsed, opts)
+    if not saved then
+        return {
+            imported = false,
+            auth = parsed,
+            source_path = full_path,
+            removed = false,
+            error = save_err or "save_auth_failed",
+        }, nil
+    end
+
+    local rm_ok, rm_err = remove_fn(full_path)
+    local removed = rm_ok == true
+    local ffi_util = getFfiUtil(opts)
+    if removed and root_dir and ffi_util and type(ffi_util.fsyncDirectory) == "function" then
+        pcall(ffi_util.fsyncDirectory, root_dir)
+    end
+    local err_out = nil
+    if not removed then
+        err_out = rm_err or "remove_failed"
+    end
+    return {
+        imported = true,
+        auth = parsed,
+        source_path = full_path,
+        removed = removed,
+        error = err_out,
+    }, nil
+end
+
+-- Burn plaintext USB auth file ONLY after Storage.saveAuth atomically succeeds.
+function UsbAuth.importAndBurn(path_or_opts, opts)
+    if type(path_or_opts) == "table" and opts == nil then
+        return UsbAuth.scanAndImport(path_or_opts)
+    end
+    opts = type(opts) == "table" and opts or {}
+    if type(path_or_opts) ~= "string" or path_or_opts == "" then
+        return {
+            imported = false,
+            auth = nil,
+            source_path = nil,
+            removed = false,
+            error = "invalid_path",
+        }
+    end
+    local root_dir = path_or_opts:match("^(.*)/[^/]+$") or "."
+    local outcome, err = importSingleFile(path_or_opts, root_dir, opts)
+    if outcome then
+        return outcome
+    end
+    return {
+        imported = false,
+        auth = nil,
+        source_path = path_or_opts,
+        removed = false,
+        error = err,
+    }
+end
+
+-- Burn plaintext USB auth file ONLY after Storage.saveAuth atomically succeeds.
 function UsbAuth.scanAndImport(opts)
     opts = opts or {}
-    local storage = opts.storage or Storage
     local is_file = opts.is_file or defaultIsFile
-    local remove_fn = opts.remove_fn or os.remove
     local filenames = opts.filenames or UsbAuth.CANDIDATE_FILENAMES
 
     local roots
@@ -283,46 +407,12 @@ function UsbAuth.scanAndImport(opts)
         for f = 1, #filenames do
             local full_path = joinPath(root, filenames[f])
             if is_file(full_path) then
-                local raw, read_err = readFileAll(full_path)
-                if not raw then
-                    last_error = read_err
-                    last_source = full_path
-                else
-                    local parsed, parse_err = UsbAuth.parseAuthContent(raw)
-                    if not parsed then
-                        last_error = parse_err
-                        last_source = full_path
-                    else
-                        local saved, save_err = storage.saveAuth(parsed, opts)
-                        if not saved then
-                            return {
-                                imported = false,
-                                auth = parsed,
-                                source_path = full_path,
-                                removed = false,
-                                error = save_err or "save_auth_failed",
-                            }
-                        end
-
-                        local rm_ok, rm_err = remove_fn(full_path)
-                        local removed = rm_ok == true
-                        local ffi_util = getFfiUtil(opts)
-                        if removed and ffi_util and type(ffi_util.fsyncDirectory) == "function" then
-                            pcall(ffi_util.fsyncDirectory, root)
-                        end
-                        local err_out = nil
-                        if not removed then
-                            err_out = rm_err or "remove_failed"
-                        end
-                        return {
-                            imported = true,
-                            auth = parsed,
-                            source_path = full_path,
-                            removed = removed,
-                            error = err_out,
-                        }
-                    end
+                local outcome, err = importSingleFile(full_path, root, opts)
+                if outcome then
+                    return outcome
                 end
+                last_error = err
+                last_source = full_path
             end
         end
     end

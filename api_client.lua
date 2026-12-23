@@ -11,6 +11,7 @@
 -- (at your option) any later version.
 
 local HttpWorker = require("http_worker")
+local OffloadClient = require("reader.offload_client")
 
 local ApiClient = {}
 ApiClient.__index = ApiClient
@@ -666,7 +667,7 @@ function ApiClient.new(opts)
         owns_pool = true
     end
     local server_url = type(opts.server_url) == "string" and opts.server_url:gsub("/+$", "") or ""
-    return setmetatable({
+    local client = setmetatable({
         server_url = server_url,
         api_key = opts.api_key,
         device_id = opts.device_id,
@@ -679,8 +680,31 @@ function ApiClient.new(opts)
         diag_logger = opts.diag_logger or opts.diag,
         json = Util.resolveJson(opts.json),
         server_capabilities = {},
+        parsed_capabilities = OffloadClient.parseCapabilities(nil),
         cloud_settings_supported = true,
+        proxy_config = nil,
     }, ApiClient)
+    if type(opts.proxy_config) == "table" then
+        client:setProxyConfig(opts.proxy_config)
+    elseif type(opts.proxy) == "table" then
+        client:setProxyConfig(opts.proxy)
+    elseif opts.proxy_mode ~= nil or opts.proxy_url ~= nil
+        or opts.proxy_username ~= nil or opts.proxy_password ~= nil then
+        client:setProxyConfig({
+            mode = opts.proxy_mode,
+            url = opts.proxy_url,
+            username = opts.proxy_username,
+            password = opts.proxy_password,
+        })
+    end
+    return client
+end
+
+function ApiClient:setProxyConfig(proxy_cfg)
+    self.proxy_config = type(proxy_cfg) == "table" and Util.copyTable(proxy_cfg) or nil
+    if type(self.pool) == "table" and type(self.pool.setProxyConfig) == "function" then
+        self.pool:setProxyConfig(self.proxy_config)
+    end
 end
 
 function ApiClient:applyAuthConfig(auth)
@@ -699,17 +723,56 @@ function ApiClient:applyAuthConfig(auth)
     if auth.insecure_tls ~= nil then
         self:setInsecureTls(auth.insecure_tls == true)
     end
+    if type(auth.proxy) == "table" then
+        self:setProxyConfig(auth.proxy)
+    elseif auth.proxy_mode ~= nil or auth.proxy_url ~= nil
+        or auth.proxy_username ~= nil or auth.proxy_password ~= nil then
+        self:setProxyConfig({
+            mode = auth.proxy_mode,
+            url = auth.proxy_url,
+            username = auth.proxy_username,
+            password = auth.proxy_password,
+        })
+    end
 end
 
 function ApiClient:onNetworkConnected()
-    -- Reserved lifecycle hook invoked by main.lua when Wi-Fi/network connects.
+    if type(self.pool) == "table" and type(self.pool.invalidateProxyProbe) == "function" then
+        self.pool:invalidateProxyProbe()
+    end
     return true
+end
+
+function ApiClient:testProxyConnection(server_url, opts, cb)
+    if type(opts) == "function" and cb == nil then
+        cb = opts
+        opts = {}
+    end
+    opts = type(opts) == "table" and Util.copyTable(opts) or {}
+    local target = (type(server_url) == "string" and server_url ~= "") and server_url or self.server_url
+    if opts.insecure_tls == nil then
+        opts.insecure_tls = self.insecure_tls
+    end
+    if opts.custom_cafile == nil then
+        opts.custom_cafile = self.custom_cafile
+    end
+    if type(self.pool) == "table" and type(self.pool.testProxyConnection) == "function" then
+        return self.pool:testProxyConnection(target, opts, cb)
+    end
+    if type(cb) == "function" then
+        cb(false, { ok = false, route = "direct", error = "proxy test unavailable" })
+    end
+    return nil
 end
 
 function ApiClient:setServerUrl(url)
     self.server_url = type(url) == "string" and url:gsub("/+$", "") or ""
     self.server_capabilities = {}
+    self.parsed_capabilities = OffloadClient.parseCapabilities(nil)
     self.cloud_settings_supported = true
+    if type(self.pool) == "table" and type(self.pool.invalidateProxyProbe) == "function" then
+        self.pool:invalidateProxyProbe()
+    end
 end
 
 function ApiClient:setApiKey(api_key)
@@ -857,7 +920,9 @@ function ApiClient:checkAuthStatus(cb)
             return
         end
         local caps = (type(data) == "table" and type(data.capabilities) == "table") and data.capabilities or {}
+        local parsed_caps = OffloadClient.parseCapabilities(caps)
         self.server_capabilities = caps
+        self.parsed_capabilities = parsed_caps
         if type(cb) == "function" then
             cb(true, {
                 claimed = data.claimed == true,
@@ -865,6 +930,7 @@ function ApiClient:checkAuthStatus(cb)
                 username = data.username,
                 isAdmin = data.isAdmin == true,
                 capabilities = caps,
+                parsed_capabilities = parsed_caps,
             }, meta)
         end
     end)
@@ -1081,10 +1147,30 @@ function ApiClient:buildPageRequest(book_id, slot_item, render_profile)
         return nil, "invalid page number: " .. tostring(page)
     end
     local is_raw = is_tbl and slot_item.raw == true
+    local offload_plan = (not is_raw and type(render_profile) == "table"
+        and type(render_profile.offload_plan) == "table"
+        and render_profile.offload_plan.enabled == true)
+        and render_profile.offload_plan or nil
     local enc_id = Util.urlEncodePath(book_id)
     local url
     if is_raw then
         url = (self.server_url or "") .. "/api/v1/books/" .. enc_id .. "/pages/" .. tostring(page_num) .. "/raw"
+    elseif offload_plan then
+        local offload_query = Util.copyTable(offload_plan.query)
+        offload_query.convert = nil
+        offload_query.low_bw = nil
+        offload_query.zero_based = nil
+        offload_query.updateProgress = nil
+        if offload_query.eink == nil then
+            offload_query.eink = 1
+        end
+        local qs = Util.buildQuery(offload_query)
+        url = (self.server_url or "")
+            .. "/opds/v1.2/books/" .. enc_id .. "/pages/" .. tostring(page_num)
+            .. "?zero_based=false&updateProgress=false"
+        if qs ~= "" then
+            url = url .. "&" .. qs
+        end
     else
         url = (self.server_url or "")
             .. "/opds/v1.2/books/" .. enc_id .. "/pages/" .. tostring(page_num)
@@ -1098,8 +1184,20 @@ function ApiClient:buildPageRequest(book_id, slot_item, render_profile)
         or (type(render_profile) == "table" and render_profile.lane)
         or HttpWorker.LANE_INTERACTIVE
 
-    -- Phase 2 seam: `applied_ops` stays false in v0.1.0 (zero backend changes, UD-03)
-    -- and can be negotiated via `self.server_capabilities` in future server versions.
+    -- Never pre-assume server ops succeeded; actual applied_ops are decided strictly from X-MA-* response headers.
+    local default_applied_ops = offload_plan and {
+        cropped = false,
+        rotated = false,
+        filtered = false,
+        fitted = false,
+        dithered = false,
+    } or {
+        cropped = false,
+        filtered = false,
+        fitted = false,
+        dithered = false,
+    }
+
     return {
         url = url,
         method = "GET",
@@ -1107,12 +1205,8 @@ function ApiClient:buildPageRequest(book_id, slot_item, render_profile)
         lane = lane,
         insecure_tls = self.insecure_tls,
         custom_cafile = self.custom_cafile,
-        applied_ops = {
-            cropped = false,
-            filtered = false,
-            fitted = false,
-            dithered = false,
-        },
+        eink_offload = offload_plan ~= nil,
+        applied_ops = default_applied_ops,
     }
 end
 
@@ -1433,6 +1527,13 @@ function ApiClient:fetchClientSettings(cb)
     return self:_requestJson("GET", "/api/v1/client-settings/user/list", nil, cb)
 end
 
+function ApiClient:_serverSupportsKoreaderSettings()
+    return (type(self.server_capabilities) == "table"
+        and self.server_capabilities.koreader_settings == true)
+        or (type(self.parsed_capabilities) == "table"
+            and self.parsed_capabilities.koreader_settings == true)
+end
+
 function ApiClient:patchClientSettings(patch_map, cb)
     if self.cloud_settings_supported == false then
         if type(cb) == "function" then
@@ -1444,6 +1545,13 @@ function ApiClient:patchClientSettings(patch_map, cb)
         body = patch_map,
     }, function(ok, data, meta)
         if not ok and meta and meta.status == 400 then
+            if self:_serverSupportsKoreaderSettings() then
+                self:_logWarn("cloud client-settings PATCH returned HTTP 400 on capable server; keeping sync enabled")
+                if type(cb) == "function" then
+                    cb(false, data, meta)
+                end
+                return
+            end
             self.cloud_settings_supported = false
             self:_logWarn("cloud client-settings returned HTTP 400; degrading silently for this session")
             if type(cb) == "function" then
@@ -1473,6 +1581,13 @@ function ApiClient:deleteClientSettings(keys_list, cb)
     end
     return self:_requestJson("DELETE", "/api/v1/client-settings/user", req_cfg, function(ok, data, meta)
         if not ok and meta and meta.status == 400 then
+            if self:_serverSupportsKoreaderSettings() then
+                self:_logWarn("cloud client-settings DELETE returned HTTP 400 on capable server; keeping sync enabled")
+                if type(cb) == "function" then
+                    cb(false, data, meta)
+                end
+                return
+            end
             self.cloud_settings_supported = false
             self:_logWarn("cloud client-settings DELETE returned HTTP 400; degrading silently for this session")
             if type(cb) == "function" then

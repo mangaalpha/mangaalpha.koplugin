@@ -102,6 +102,7 @@ def _populate_mini_repo_for_lock4(repo: Path, *, version: str = "0.1.0") -> str:
         "http_worker.lua",
         "api_client.lua",
         "diag_logger.lua",
+        "remote_control.lua",
     ):
         anchor = "-- INVARIANT(§1.1)\n" if mod == "main.lua" else ""
         _write(repo / mod, f"{anchor}local M = {{}}\nM.TEST_CONST = 42\nreturn M\n")

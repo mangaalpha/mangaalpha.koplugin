@@ -39,6 +39,8 @@ local function safeRequire(mod_name)
     return nil
 end
 
+local ProxyTunnel = safeRequire("net.proxy_tunnel") or safeRequire("net/proxy_tunnel")
+
 local function ciPattern(word)
     local out = {}
     for i = 1, #word do
@@ -750,6 +752,13 @@ function DiagLogger:redact(text, secrets)
         return ""
     end
 
+    local resolved = self:_resolveSecrets(secrets)
+
+    -- 0. Scrub proxy URLs, Proxy-Authorization headers, and known proxy credentials first.
+    if ProxyTunnel and type(ProxyTunnel.redactProxyText) == "function" then
+        s = ProxyTunnel.redactProxyText(s, resolved)
+    end
+
     -- 1. Quoted/JSON/Lua-table sensitive keys & headers (e.g. "X-API-Key": "val", ["authorization"] = "val").
     s = s:gsub('(%[?)(["\'])([A-Za-z0-9_%-]+)(["\'])(%]?%s*[:=]%s*)(")([^"\r\n]*)(")',
         function(lb, q1, key, q2, sep, q3, val, q4)
@@ -809,8 +818,7 @@ function DiagLogger:redact(text, secrets)
     s = s:gsub("[Ff][Kk]115_[A-Za-z0-9_%-]+", "fk115_[REDACTED]")
 
     -- 6. Literal scrubbing of known runtime secrets via plain string.find(..., 1, true).
-    local resolved = self:_resolveSecrets(secrets)
-    local literal_secret_fields = { "api_key", "token", "password", "secret" }
+    local literal_secret_fields = { "api_key", "token", "password", "secret", "proxy_password" }
     for i = 1, #literal_secret_fields do
         local secret_val = resolved[literal_secret_fields[i]]
         if type(secret_val) == "string" and secret_val ~= "" then

@@ -14,6 +14,8 @@ comic archives can swap in an OfflinePageSource with zero reader changes.
 
 -- INVARIANT(§1.3, §1.5)
 
+local OffloadClient = require("reader.offload_client")
+
 local PageSource = {}
 
 -- ============================================================================
@@ -340,20 +342,29 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
             local headers = type(res.headers) == "table" and res.headers or {}
             local low_bw = isLowBandwidthHeader(headers)
             local archive_locked = isArchiveLockedResponse(res, headers)
+            local offload_meta = OffloadClient.parseResponseHeaders(headers)
+            local is_eink_req = (cur_req.eink_offload == true)
+                or (type(cur_req.url) == "string" and cur_req.url:find("[?&]eink=1", 1, false) ~= nil)
+            local offload_fallback = (offload_meta.fallback == true)
+            local skip_low_bw_retry = is_eink_req and (not offload_fallback)
 
             -- Automatically retry once with bypass_low_bw=true (&low_bw=0) when high-res decoding
-            -- (e.g. wide-page split or 10-inch dual-page spread) receives a low-bandwidth response,
-            -- unless caller explicitly requested server JPEG transcode fallback (force_transcode).
+            -- receives a low-bandwidth response; skip redundant retry when eink=1 succeeded without fallback,
+            -- and fall back to standard low_bw=0 fetch when eink=1 degraded with X-MA-Offload-Fallback: 1.
             if attempt == 1
                 and res.ok == true
                 and not archive_locked
                 and low_bw == true
                 and not is_raw
+                and not skip_low_bw_retry
                 and profile.force_transcode ~= true
                 and profile.prefer_high_res == true
-                and profile.bypass_low_bw ~= true then
+                and (profile.bypass_low_bw ~= true or is_eink_req) then
                 local retry_profile = shallowCopy(profile)
                 retry_profile.bypass_low_bw = true
+                if is_eink_req then
+                    retry_profile.offload_plan = nil
+                end
                 local retry_req, retry_err = self.api_client:buildPageRequest(book_id, slot_item, retry_profile)
                 if retry_req then
                     dispatchAttempt(retry_req, 2)
@@ -364,7 +375,12 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
                     cb(false, nil, {
                         status = res.status,
                         headers = headers,
-                        applied_ops = cur_req.applied_ops,
+                        applied_ops = offload_meta.applied_ops,
+                        orig_size = offload_meta.orig_size,
+                        crop_rect = offload_meta.crop_rect,
+                        out_size = offload_meta.out_size,
+                        offload_preset = offload_meta.offload_preset,
+                        offload_fallback = offload_fallback,
                         low_bandwidth = true,
                         archive_locked = false,
                     }, retry_err or "retry_request_build_failed")
@@ -377,7 +393,12 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
             local meta = {
                 status = res.status,
                 headers = headers,
-                applied_ops = cur_req.applied_ops,
+                applied_ops = offload_meta.applied_ops,
+                orig_size = offload_meta.orig_size,
+                crop_rect = offload_meta.crop_rect,
+                out_size = offload_meta.out_size,
+                offload_preset = offload_meta.offload_preset,
+                offload_fallback = offload_fallback,
                 low_bandwidth = low_bw,
                 archive_locked = archive_locked,
                 retried_high_res = (attempt > 1),

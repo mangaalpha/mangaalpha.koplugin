@@ -11,6 +11,8 @@
 
 -- INVARIANT(§1.2, §1.3, §1.4, §1.5, §1.6)
 
+local ProxyTunnel = require("net.proxy_tunnel")
+
 local HttpTransport = {}
 
 -- Default 64 KiB streaming sink chunk ceiling when invoked directly without HttpWorker facade override
@@ -75,14 +77,6 @@ local SENSITIVE_QUERY_KEYS = {
     ["secret"] = true,
     ["client_secret"] = true,
     ["api_secret"] = true,
-}
-
--- Proxy schemes reserved for future HTTP CONNECT / SOCKS5 tunnel support.
-local SUPPORTED_PROXY_SCHEMES = {
-    http = true,
-    https = true,
-    socks5 = true,
-    socks5h = true,
 }
 
 local State = {
@@ -615,10 +609,13 @@ function HttpTransport.redactHeaders(headers)
     return out
 end
 
---- Redact URL authority userinfo (`user:pass@`) and sensitive query parameter values case-insensitively.
+--- Redact URL authority userinfo (`user:pass@`), proxy URLs, and sensitive query parameter values.
 function HttpTransport.redactUrl(url)
     if type(url) ~= "string" or url == "" then
         return url
+    end
+    if url:match("^[Ss][Oo][Cc][Kk][Ss]5[Hh]?://") then
+        return ProxyTunnel.redactProxyUrl(url)
     end
     -- Split off fragment first so query parsing never corrupts #...
     local base_and_query, fragment = url:match("^([^#]*)(#.*)$")
@@ -672,10 +669,69 @@ function HttpTransport.redactUrl(url)
     return before_query .. "?" .. table.concat(parts, "&") .. fragment
 end
 
+--- Redact sensitive headers, proxy credentials/URLs, URL userinfo, and private LAN endpoints in log text.
+function HttpTransport.sanitizeLogText(text, proxy_secrets)
+    if text == nil then
+        return ""
+    end
+    local s = ProxyTunnel.redactProxyText(tostring(text), proxy_secrets)
+    if s == "" then
+        return ""
+    end
+    local padded = "\n" .. s
+    for _idx, hpat in ipairs({
+        "[Xx]%-[Aa][Pp][Ii]%-[Kk][Ee][Yy]",
+        "[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]",
+        "[Pp][Rr][Oo][Xx][Yy]%-[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]",
+        "[Ss][Ee][Tt]%-[Cc][Oo][Oo][Kk][Ii][Ee]",
+        "[Cc][Oo][Oo][Kk][Ii][Ee]",
+    }) do
+        padded = padded:gsub("([^%w_%-\"'])(" .. hpat .. ")([ \t]*:[ \t]*)([^\r\n]+)", "%1%2%3[REDACTED]")
+    end
+    s = padded:sub(2)
+    s = s:gsub("([A-Za-z][A-Za-z0-9%+%.%-]*://)([^/%s@\r\n\"'<>]+@)", "%1[REDACTED]@")
+    s = s:gsub("()(%d+%.%d+%.%d+%.%d+)(:?)(%d*)()", function(s_pos, ip, colon, port_digits, e_pos)
+        local prev_ch = s_pos > 1 and s:sub(s_pos - 1, s_pos - 1) or ""
+        local next_ch = e_pos <= #s and s:sub(e_pos, e_pos) or ""
+        local suffix = colon .. port_digits
+        if prev_ch:match("[%w%.]") or next_ch:match("[%d%.]") then
+            return ip .. suffix
+        end
+        local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+        a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+        if a and b and c and d and a <= 255 and b <= 255 and c <= 255 and d <= 255 and (
+            a == 10 or (a == 192 and b == 168) or (a == 172 and b >= 16 and b <= 31)
+            or (a == 100 and b >= 64 and b <= 127) or (a == 169 and b == 254)
+        ) then
+            if colon == ":" and port_digits ~= "" then
+                return "[REDACTED_HOST]"
+            end
+            return "[REDACTED_HOST]" .. suffix
+        end
+        return ip .. suffix
+    end)
+    return s
+end
+
 --- Build a redacted summary table for safe diagnostic logging of outbound transport requests.
 function HttpTransport.redactRequestForLog(req_opts)
     if type(req_opts) ~= "table" then
         return {}
+    end
+    local redacted_proxy = nil
+    if req_opts.proxy ~= nil and req_opts.proxy ~= false and req_opts.proxy ~= "" then
+        if type(req_opts.proxy) == "table" then
+            local raw_p = req_opts.proxy.proxy_url or req_opts.proxy.proxy or req_opts.proxy.url
+            if type(raw_p) == "string" and raw_p ~= "" then
+                redacted_proxy = ProxyTunnel.redactProxyUrl(raw_p)
+            elseif type(req_opts.proxy.scheme) == "string" and req_opts.proxy.scheme ~= "" then
+                redacted_proxy = string.lower(req_opts.proxy.scheme) .. "://<redacted-proxy>"
+            else
+                redacted_proxy = "<redacted-proxy>"
+            end
+        else
+            redacted_proxy = ProxyTunnel.redactProxyUrl(tostring(req_opts.proxy))
+        end
     end
     return {
         method = string.upper(req_opts.method or "GET"),
@@ -684,76 +740,17 @@ function HttpTransport.redactRequestForLog(req_opts)
         has_body = type(req_opts.body) == "string" and #req_opts.body > 0,
         sink_path = req_opts.sink_path,
         insecure_tls = req_opts.insecure_tls == true,
+        proxy = redacted_proxy,
     }
 end
 
 -- ============================================================================
--- Socket / TLS Factory & Proxy Extension Seam (Direct TCP/TLS + Future CONNECT/SOCKS5)
+-- Socket / TLS Factory & Proxy Tunnel Integration (Direct + HTTP/CONNECT/SOCKS5)
 -- ============================================================================
 
 --- Parse optional proxy configuration (`opts.proxy`) into a normalized descriptor.
--- Returns nil when direct connection is requested (default). Reserved for future HTTP CONNECT / SOCKS5.
 function HttpTransport.parseProxyConfig(proxy_opt)
-    if proxy_opt == nil or proxy_opt == false or proxy_opt == "" then
-        return nil
-    end
-    if type(proxy_opt) == "table" then
-        local scheme = type(proxy_opt.scheme) == "string" and string.lower(proxy_opt.scheme) or nil
-        local host = type(proxy_opt.host) == "string" and proxy_opt.host or nil
-        local port = tonumber(proxy_opt.port)
-        if scheme and SUPPORTED_PROXY_SCHEMES[scheme] and host and host ~= ""
-            and port and port > 0 and port <= 65535
-        then
-            return {
-                scheme = scheme,
-                host = host,
-                port = math.floor(port),
-                username = type(proxy_opt.username) == "string" and proxy_opt.username or nil,
-                password = type(proxy_opt.password) == "string" and proxy_opt.password or nil,
-            }
-        end
-        return nil, "invalid proxy configuration table"
-    end
-    if type(proxy_opt) == "string" then
-        local trimmed = proxy_opt:match("^%s*(.-)%s*$")
-        local scheme, authority = trimmed:match("^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]+)")
-        if not scheme or not authority then
-            return nil, "malformed proxy url"
-        end
-        scheme = string.lower(scheme)
-        if not SUPPORTED_PROXY_SCHEMES[scheme] then
-            return nil, "unsupported proxy scheme: " .. scheme
-        end
-        local userinfo, hostport = authority:match("^(.*)@([^@]+)$")
-        if not hostport then
-            hostport = authority
-        end
-        local username, password
-        if userinfo then
-            local u, p = userinfo:match("^([^:]*):(.*)$")
-            if u ~= nil then
-                username, password = u, p
-            else
-                username = userinfo
-            end
-        end
-        local host, port_str = hostport:match("^%[([^%]]+)%]:(%d+)$")
-        if not host then
-            host, port_str = hostport:match("^([^:]+):(%d+)$")
-        end
-        local port = tonumber(port_str)
-        if not host or host == "" or not port or port <= 0 or port > 65535 then
-            return nil, "invalid proxy host/port"
-        end
-        return {
-            scheme = scheme,
-            host = host,
-            port = math.floor(port),
-            username = username,
-            password = password,
-        }
-    end
-    return nil, "unsupported proxy config type"
+    return ProxyTunnel.parseConfig(proxy_opt)
 end
 
 -- Custom socket.http.request `create` factory for `insecure_tls = true` on HTTPS.
@@ -862,23 +859,42 @@ local function makeInsecureTlsCreate(socket_mod, ssl_mod, fallback_host, block_t
 end
 
 -- Resolve underlying transport function and socket/TLS options for a single request.
--- Keeps direct HTTP, direct HTTPS, custom CA, and insecure_tls paths cleanly separated while
--- reserving a single extension seam for future HTTP CONNECT / SOCKS5 proxy socket factories.
+-- Routes valid proxy configs through ProxyTunnel unless `_direct_probe == true`.
 local function resolveTransportRequest(url, req, opts, deps, block_timeout, total_timeout)
-    if opts.proxy ~= nil and opts.proxy ~= false and opts.proxy ~= "" then
-        local proxy_cfg, proxy_err = HttpTransport.parseProxyConfig(opts.proxy)
-        if not proxy_cfg then
-            return nil, proxy_err or "invalid proxy configuration"
+    if opts._direct_probe ~= true and opts.proxy ~= nil and opts.proxy ~= false and opts.proxy ~= "" then
+        local proxy_cfg, proxy_err = ProxyTunnel.parseConfig(opts.proxy)
+        if proxy_err then
+            return nil, proxy_err
         end
-        -- Extension hook: future HTTP CONNECT / SOCKS5 dialer plugs in here without touching callers.
-        if type(opts._proxy_factory) == "function" then
+        if proxy_cfg then
             if not deps.http_mod then
                 return nil, "missing socket.http"
             end
-            req.create = opts._proxy_factory(proxy_cfg, url, opts, deps, block_timeout, total_timeout)
+            if type(opts._proxy_factory) == "function" then
+                req.create = opts._proxy_factory(proxy_cfg, url, opts, deps, block_timeout, total_timeout)
+                return deps.http_mod.request, nil
+            end
+            local transport, prep_err = ProxyTunnel.prepareTransport(
+                proxy_cfg,
+                url,
+                opts,
+                deps,
+                block_timeout,
+                total_timeout
+            )
+            if not transport then
+                return nil, prep_err or "proxy transport setup failed"
+            end
+            req.create = transport.create
+            if type(transport.override_uri) == "string" and transport.override_uri ~= "" then
+                req.uri = transport.override_uri
+            end
+            if type(transport.proxy_auth_header) == "string" and transport.proxy_auth_header ~= "" then
+                req.headers = req.headers or {}
+                req.headers["Proxy-Authorization"] = transport.proxy_auth_header
+            end
             return deps.http_mod.request, nil
         end
-        return nil, "proxy transport not implemented for scheme: " .. tostring(proxy_cfg.scheme)
     end
 
     local is_https = url:match("^[Hh][Tt][Tt][Pp][Ss]://") ~= nil
@@ -1422,7 +1438,20 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
         }
     end
 
+    local http_mod_ref = deps.http_mod
+    local has_saved_proxy = type(http_mod_ref) == "table" and http_mod_ref.PROXY ~= nil
+    local saved_global_proxy = has_saved_proxy and http_mod_ref.PROXY or nil
+    if has_saved_proxy then
+        -- Isolate host socket.http.PROXY (prevents Lua `false or _M.PROXY` fallthrough).
+        http_mod_ref.PROXY = nil
+    end
+
     local ok_exec, exec_res = pcall(execute_request)
+
+    -- Unconditionally restore host socket.http.PROXY outside pcall.
+    if has_saved_proxy then
+        http_mod_ref.PROXY = saved_global_proxy
+    end
 
     -- Always close any leaked file handle on unexpected exception.
     if stream_state and stream_state.fh then

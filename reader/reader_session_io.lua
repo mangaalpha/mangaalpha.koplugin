@@ -28,6 +28,7 @@ MangaReader session I/O & cache mixin (`ReaderSessionIO.attach(MangaReader, deps
 local Theme = require("ui.theme")
 local Storage = require("storage")
 local RenderSlots = require("reader.render_slots")
+local OffloadClient = require("reader.offload_client")
 
 local gettext_mod = Theme.safeRequire("gettext")
 local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
@@ -111,28 +112,7 @@ function IO.estimateBlitbufferBytes(bb, meta, is_color)
     return math.floor(bw * bh * bytes_per_px)
 end
 
-function IO.detectMimeFromBytes(bytes, fallback_mime)
-    if type(bytes) == "string" and #bytes >= 12 then
-        if bytes:sub(1, 3) == "\255\216\255" then
-            return "image/jpeg", ".jpg"
-        elseif bytes:sub(1, 8) == "\137PNG\r\n\26\n" then
-            return "image/png", ".png"
-        elseif bytes:sub(1, 4) == "RIFF" and bytes:sub(9, 12) == "WEBP" then
-            return "image/webp", ".webp"
-        elseif bytes:sub(1, 6) == "GIF87a" or bytes:sub(1, 6) == "GIF89a" then
-            return "image/gif", ".gif"
-        end
-    end
-    if type(fallback_mime) == "string" and fallback_mime ~= "" then
-        if fallback_mime:find("png", 1, true) then
-            return fallback_mime, ".png"
-        elseif fallback_mime:find("webp", 1, true) then
-            return fallback_mime, ".webp"
-        end
-        return fallback_mime, ".jpg"
-    end
-    return "image/jpeg", ".jpg"
-end
+IO.detectMimeFromBytes = OffloadClient.detectMimeFromBytes
 
 function IO.isLoopbackUrl(url)
     if type(url) ~= "string" or url == "" then
@@ -153,15 +133,7 @@ function IO.isLoopbackUrl(url)
     return host == "localhost" or host == "127.0.0.1" or host == "::1" or host:match("^127%.") ~= nil
 end
 
-function IO.isUnsupportedFormatError(err)
-    if type(err) ~= "string" or err == "" then
-        return false
-    end
-    local low = string.lower(err)
-    return low:find("unsupported", 1, true) ~= nil
-        or low:find("unknown", 1, true) ~= nil
-        or low:find("format", 1, true) ~= nil
-end
+IO.isUnsupportedFormatError = OffloadClient.isUnsupportedFormatError
 
 function IO.isNetworkError(err, meta)
     local m = type(meta) == "table" and meta or {}
@@ -278,19 +250,22 @@ local Methods = {}
 -- Two-Layer Cache Management (`raw_cache` & `decoded_stash`)
 -- ----------------------------------------------------------------------------
 
-function Methods:_makeRawKey(book_id, page_num)
-    return tostring(book_id) .. ":" .. tostring(page_num)
+function Methods:_makeRawKey(book_id, page_num, key_or_plan)
+    if type(key_or_plan) == "string" and key_or_plan ~= "" then
+        return key_or_plan
+    end
+    return OffloadClient.makeRawCacheKey(book_id, page_num, key_or_plan)
 end
 
 function Methods:_makeStashKey(book_id, slot_key, gen)
     return tostring(book_id) .. ":" .. tostring(slot_key) .. ":" .. tostring(gen)
 end
 
-function Methods:_putRawCache(book_id, page_num, bytes, meta, bypass_low_bw)
+function Methods:_putRawCache(book_id, page_num, bytes, meta, bypass_low_bw, key_or_plan)
     if type(bytes) ~= "string" then
         return
     end
-    local key = self:_makeRawKey(book_id, page_num)
+    local key = self:_makeRawKey(book_id, page_num, key_or_plan)
     self._cache_tick = self._cache_tick + 1
     local existing = self.raw_cache[key]
     if existing then
@@ -321,8 +296,8 @@ function Methods:_putRawCache(book_id, page_num, bytes, meta, bypass_low_bw)
     self:_evictRawCache(cur_page)
 end
 
-function Methods:_deleteRawCacheEntry(book_id, page_num)
-    local key = self:_makeRawKey(book_id, page_num)
+function Methods:_deleteRawCacheEntry(book_id, page_num, key_or_plan)
+    local key = self:_makeRawKey(book_id, page_num, key_or_plan)
     local existing = self.raw_cache[key]
     if existing then
         self._raw_cache_bytes = math.max(0, self._raw_cache_bytes - (existing.size or 0))
@@ -332,8 +307,8 @@ function Methods:_deleteRawCacheEntry(book_id, page_num)
     return false
 end
 
-function Methods:_getRawCache(book_id, page_num)
-    local key = self:_makeRawKey(book_id, page_num)
+function Methods:_getRawCache(book_id, page_num, key_or_plan)
+    local key = self:_makeRawKey(book_id, page_num, key_or_plan)
     local entry = self.raw_cache[key]
     if entry then
         self._cache_tick = self._cache_tick + 1
@@ -919,21 +894,26 @@ function Methods:loadManifest(opts)
     return true
 end
 
-function Methods:_buildRenderProfile(slot, lane, page_num)
+function Methods:_buildRenderProfile(slot, lane, page_num, item)
     local eff = self:getEffectiveSettings()
     local book_id = self:getBookId()
-    local pno = page_num
-    if pno == nil and type(slot) == "table" and type(slot.items) == "table" and slot.items[1] then
-        pno = slot.items[1].page
-    end
+    local pno = page_num or (type(item) == "table" and item.page)
+        or (type(slot) == "table" and type(slot.items) == "table" and slot.items[1] and slot.items[1].page)
     local fb_key = (pno ~= nil) and self:_makeRawKey(book_id, pno) or nil
-    local force_transcode = (fb_key ~= nil
-        and type(self._transcode_fallback_pages) == "table"
+    local force_transcode = (fb_key ~= nil and type(self._transcode_fallback_pages) == "table"
         and self._transcode_fallback_pages[fb_key] == true)
-    return RenderSlots.buildRenderProfile(eff, {
+    local deps = IO.getDeps(self)
+    local sr = deps.StreamReader
+    return OffloadClient.buildSlotRenderProfile(slot, item, eff, self:getScreenMetrics(), {
         lane = lane or "interactive",
+        page_num = pno,
+        book_id = book_id,
         force_transcode = force_transcode,
         render_profile_gen = self:getRenderProfileGen(),
+        capabilities = OffloadClient.resolveClientCapabilities(self.api_client, self.page_source),
+        is_color_screen = IO.isColorScreen(self.device),
+        spread_aspect_threshold = type(sr) == "table" and sr.SPREAD_ASPECT_THRESHOLD or nil,
+        build_base_profile_fn = RenderSlots.buildRenderProfile,
     })
 end
 
@@ -951,20 +931,20 @@ function Methods:_buildDecodeOpts(slot, item, meta)
         lowmem_work_max_bytes = self.ram_tier.lowmem_work_max_bytes,
         device = self.device,
         applied_ops = type(meta) == "table" and meta.applied_ops or nil,
+        server_orig_size = type(meta) == "table" and meta.orig_size or nil,
+        server_orig_crop_rect = type(meta) == "table" and meta.crop_rect or nil,
         spread_aspect_threshold = type(sr) == "table" and sr.SPREAD_ASPECT_THRESHOLD or nil,
     })
 end
 
-function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes)
+function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta)
     if not slot or not slot.lazy_probe or not item
         or (item.width and item.width > 0 and item.height and item.height > 0) then
         return false
     end
-    if not self.image_pipeline or type(self.image_pipeline.probeDimensions) ~= "function" then
-        return false
-    end
-    local ok, pw, ph = pcall(self.image_pipeline.probeDimensions, bytes)
-    if not ok or type(pw) ~= "number" or type(ph) ~= "number" or pw <= 0 or ph <= 0 then
+    local probe_fn = self.image_pipeline and self.image_pipeline.probeDimensions or nil
+    local pw, ph = OffloadClient.extractOriginalDimensions(meta, bytes, probe_fn)
+    if not pw or not ph then
         return false
     end
     if type(self.manifest) == "table" and type(self.manifest.pages) == "table" then
@@ -1042,31 +1022,7 @@ function Methods:_isSlotFullyDecoded(book_id, slot, gen)
     return true
 end
 
-local function enrichDecodeMeta(dec_meta, decode_opts)
-    local out = {}
-    if type(dec_meta) == "table" then
-        for k, v in pairs(dec_meta) do
-            out[k] = v
-        end
-    end
-    if type(decode_opts) == "table" then
-        if decode_opts.half_rect ~= nil and out.half_rect == nil then
-            out.half_rect = decode_opts.half_rect
-        end
-        if decode_opts.crop_rect ~= nil and out.strip_crop_rect == nil then
-            out.strip_crop_rect = decode_opts.crop_rect
-        end
-        if out.rotate_deg == nil then
-            out.rotate_deg = decode_opts.rotate_deg or 0
-        end
-        if out.auto_crop == nil then
-            out.auto_crop = (decode_opts.auto_crop == true)
-        end
-    end
-    return out
-end
-
-function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts)
+function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts, offload_plan)
     if not self.image_pipeline or type(self.image_pipeline.decodeAndTransform) ~= "function" then
         self.last_error = "image_pipeline_unavailable"
         return false, self.last_error
@@ -1087,23 +1043,30 @@ function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts
 
     local sk = RenderSlots.slotItemCacheKey(slot, item)
     local protected = self:_getSlotProtectedKeys(book_id, slot, gen)
-    self:_putDecodedStash(book_id, sk, item.page, gen, bb, enrichDecodeMeta(dec_meta, decode_opts), protected)
+    self:_putDecodedStash(book_id, sk, item.page, gen, bb, OffloadClient.enrichDecodeMeta(dec_meta, decode_opts), protected)
 
-    -- When page 1 decodes cleanly, pass raw image bytes as screensaver cover fallback if no cover exists yet.
-    if item.page == 1 and type(bytes) == "string" and #bytes > 0 then
-        local fmt_ok = true
-        if type(self.image_pipeline.sniffFormat) == "function" then
-            local ok_sn, fmt = pcall(self.image_pipeline.sniffFormat, bytes)
-            fmt_ok = (not ok_sn) or (fmt ~= "unknown")
-        end
-        if fmt_ok then
-            self:_syncScreensaverCover({ bytes = bytes })
+    -- Sync page 1 as lockscreen cover; when server offloaded a sliced half/strip, trigger full book cover thumbnail.
+    if item.page == 1 then
+        if type(offload_plan) == "table" and offload_plan.is_sliced == true then
+            if self._screensaver_synced_book_id ~= book_id then
+                self:_syncScreensaverCover()
+            end
+        elseif type(bytes) == "string" and #bytes > 0 then
+            local fmt_ok = true
+            if type(self.image_pipeline.sniffFormat) == "function" then
+                local ok_sn, fmt = pcall(self.image_pipeline.sniffFormat, bytes)
+                fmt_ok = (not ok_sn) or (fmt ~= "unknown")
+            end
+            if fmt_ok then
+                self:_syncScreensaverCover({ bytes = bytes })
+            end
         end
     end
 
-    -- opdsforcomic 0.1.5 optimization: when split wide page is decoded, pre-stash sibling half from same bytes
-    -- if RAM tier allows (disabled automatically in ultra_low tier), avoiding redundant decode work.
-    local allow_sibling = (not self.ram_tier or self.ram_tier.stash_sibling ~= false)
+    -- opdsforcomic 0.1.5 optimization: pre-stash sibling half only when offload is off (offloaded bytes are already sliced).
+    local offload_active = (type(offload_plan) == "table" and offload_plan.enabled == true)
+    local allow_sibling = (not offload_active)
+        and (not self.ram_tier or self.ram_tier.stash_sibling ~= false)
         and (not opts or opts.stash_sibling ~= false)
     if slot.kind == "split" and allow_sibling then
         local sibling_idx = (item.half == "first") and (slot.slot_index + 1) or (slot.slot_index - 1)
@@ -1121,7 +1084,8 @@ function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts
                         Theme.safeFree(sib_bb)
                     else
                         self:_putDecodedStash(
-                            book_id, sib_sk, sib_item.page, gen, sib_bb, enrichDecodeMeta(sib_meta, sib_opts), protected
+                            book_id, sib_sk, sib_item.page, gen, sib_bb,
+                            OffloadClient.enrichDecodeMeta(sib_meta, sib_opts), protected
                         )
                     end
                 end
@@ -1234,32 +1198,36 @@ function Methods:_schedulePrefetch()
     end
     local book_id = self:getBookId()
     local seq = self._load_seq
-    local seen_pages = {}
+    local seen_keys = {}
     for offset = 1, ahead do
         local s = self.slots[self.current_slot_index + offset]
         if s and type(s.items) == "table" then
             for j = 1, #s.items do
                 local item = s.items[j]
-                if item.page and not seen_pages[item.page] and not self:_getRawCache(book_id, item.page) then
-                    seen_pages[item.page] = true
-                    local profile = self:_buildRenderProfile(s, "prefetch", item.page)
-                    self.page_source:fetchSlotBytes(book_id, item, profile, function(ok, bytes, meta)
-                        if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
-                            return
-                        end
-                        if ok and type(bytes) == "string" then
-                            self:_putRawCache(book_id, item.page, bytes, meta, profile.bypass_low_bw)
-                        end
-                    end)
+                if item.page then
+                    local profile = self:_buildRenderProfile(s, "prefetch", item.page, item)
+                    local rkey = profile.raw_cache_key
+                    if not seen_keys[rkey] and not self:_getRawCache(book_id, item.page, rkey) then
+                        seen_keys[rkey] = true
+                        self.page_source:fetchSlotBytes(book_id, item, profile, function(ok, bytes, meta)
+                            if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
+                                return
+                            end
+                            if ok and type(bytes) == "string" then
+                                self:_putRawCache(book_id, item.page, bytes, meta, profile.bypass_low_bw, rkey)
+                            end
+                        end)
+                    end
                 end
             end
         end
     end
 end
 
-function Methods:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opts)
-    local profile = self:_buildRenderProfile(slot, "interactive", item.page)
+function Methods:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opts, prebuilt_profile)
+    local profile = prebuilt_profile or self:_buildRenderProfile(slot, "interactive", item.page, item)
     local used_bypass = (profile.bypass_low_bw == true)
+    local rkey = profile.raw_cache_key
 
     self.page_source:fetchSlotBytes(book_id, item, profile, function(ok, bytes, meta, err)
         if self._closed or seq ~= self._load_seq or book_id ~= self:getBookId() then
@@ -1301,14 +1269,14 @@ function Methods:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opt
 
         self._archive_locked = false
         self.last_error = nil
-        self:_putRawCache(book_id, item.page, bytes, meta, used_bypass)
+        self:_putRawCache(book_id, item.page, bytes, meta, used_bypass, rkey)
 
         if self:getCurrentSlot() ~= slot then
             return
         end
 
-        -- Check lazy dimension probe before decoding!
-        if self:_maybeLazyProbeAndReanchor(slot, item, bytes) then
+        -- Check lazy dimension probe before decoding (prefers server X-MA-Orig-Size).
+        if self:_maybeLazyProbeAndReanchor(slot, item, bytes, meta) then
             self:loadCurrentSlot(opts)
             return
         end
@@ -1322,9 +1290,11 @@ function Methods:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opt
             return
         end
 
-        local dec_ok, dec_err = self:_decodeAndStashItem(book_id, active_slot, item, bytes, meta, cur_gen, opts)
+        local dec_ok, dec_err = self:_decodeAndStashItem(
+            book_id, active_slot, item, bytes, meta, cur_gen, opts, profile.offload_plan
+        )
         if not dec_ok then
-            if self:_tryTranscodeFallback(book_id, active_slot, item, used_bypass, dec_err, seq, slot_idx, opts) then
+            if self:_tryTranscodeFallback(book_id, active_slot, item, used_bypass, dec_err, seq, slot_idx, opts, rkey) then
                 return
             end
             if not self._closed and book_id == self:getBookId() and self.current_slot_index == slot_idx then
@@ -1340,7 +1310,7 @@ end
 
 -- When bypass_low_bw=true returns a rare format (e.g. AVIF/HEIC/JXL) unsupported by local
 -- decoders, transparently fall back ONCE to server JPEG transcoding (bypass_low_bw=false).
-function Methods:_tryTranscodeFallback(book_id, slot, item, used_bypass, dec_err, seq, slot_idx, opts)
+function Methods:_tryTranscodeFallback(book_id, slot, item, used_bypass, dec_err, seq, slot_idx, opts, raw_key)
     if not used_bypass or not IO.isUnsupportedFormatError(dec_err) then
         return false
     end
@@ -1352,6 +1322,7 @@ function Methods:_tryTranscodeFallback(book_id, slot, item, used_bypass, dec_err
         return false
     end
     self._transcode_fallback_pages[fb_key] = true
+    self:_deleteRawCacheEntry(book_id, item.page, raw_key)
     self:_deleteRawCacheEntry(book_id, item.page)
     self.last_error = nil
     self._slot_load_state = "loading"
@@ -1387,13 +1358,17 @@ function Methods:loadCurrentSlot(opts)
 
     local seq = self._load_seq
     local slot_idx = self.current_slot_index
+    local profiles = {}
     local needs_network = false
     for i = 1, #slot.items do
         local item = slot.items[i]
         local sk = RenderSlots.slotItemCacheKey(slot, item)
-        if not self:_getDecodedStash(book_id, sk, gen) and not self:_getRawCache(book_id, item.page) then
-            needs_network = true
-            break
+        if not self:_getDecodedStash(book_id, sk, gen) then
+            local prof = self:_buildRenderProfile(slot, "interactive", item.page, item)
+            profiles[i] = prof
+            if not self:_getRawCache(book_id, item.page, prof.raw_cache_key) then
+                needs_network = true
+            end
         end
     end
 
@@ -1430,15 +1405,19 @@ function Methods:loadCurrentSlot(opts)
         local item = slot.items[i]
         local sk = RenderSlots.slotItemCacheKey(slot, item)
         if not self:_getDecodedStash(book_id, sk, gen) then
-            local cached = self:_getRawCache(book_id, item.page)
+            local prof = profiles[i] or self:_buildRenderProfile(slot, "interactive", item.page, item)
+            local rkey = prof.raw_cache_key
+            local cached = self:_getRawCache(book_id, item.page, rkey)
             if cached then
-                if self:_maybeLazyProbeAndReanchor(slot, item, cached.bytes) then
+                if self:_maybeLazyProbeAndReanchor(slot, item, cached.bytes, cached.meta) then
                     return self:loadCurrentSlot(opts)
                 end
-                local dec_ok, dec_err = self:_decodeAndStashItem(book_id, slot, item, cached.bytes, cached.meta, gen, opts)
+                local dec_ok, dec_err = self:_decodeAndStashItem(
+                    book_id, slot, item, cached.bytes, cached.meta, gen, opts, prof.offload_plan
+                )
                 if not dec_ok then
                     local fb_triggered = self:_tryTranscodeFallback(
-                        book_id, slot, item, cached.bypass_low_bw ~= false, dec_err, seq, slot_idx, opts
+                        book_id, slot, item, cached.bypass_low_bw ~= false, dec_err, seq, slot_idx, opts, rkey
                     )
                     if not fb_triggered then
                         self:_setSlotError(dec_err or "decode_failed")
@@ -1446,7 +1425,7 @@ function Methods:loadCurrentSlot(opts)
                     end
                 end
             else
-                self:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opts)
+                self:_fetchAndDecodeSlotItem(book_id, slot, item, seq, slot_idx, opts, prof)
             end
         end
     end
@@ -1466,6 +1445,8 @@ function Methods:reloadCurrentPage(opts)
     local gen = self:getRenderProfileGen()
     for i = 1, #slot.items do
         local item = slot.items[i]
+        local prof = self:_buildRenderProfile(slot, "interactive", item.page, item)
+        self:_deleteRawCacheEntry(book_id, item.page, prof.raw_cache_key)
         self:_deleteRawCacheEntry(book_id, item.page)
         local sk = RenderSlots.slotItemCacheKey(slot, item)
         self:_freeStashEntry(self:_makeStashKey(book_id, sk, gen))

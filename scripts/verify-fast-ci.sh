@@ -67,7 +67,7 @@ if [[ -n "$FREEZE_SHA" ]]; then
   echo "[verify-fast-ci] [0/7] Freeze check against ${FREEZE_SHA}..."
   git -C "$REPO_ROOT" diff --exit-code "$FREEZE_SHA" -- \
     _meta.lua main.lua storage.lua usb_auth.lua launcher.lua \
-    http_worker.lua api_client.lua diag_logger.lua net/ ui/ reader/
+    http_worker.lua api_client.lua diag_logger.lua remote_control.lua net/ ui/ reader/
 fi
 
 echo "[verify-fast-ci] [1/7] Running privacy & secret scan..."

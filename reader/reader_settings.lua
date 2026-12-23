@@ -16,6 +16,7 @@ with legacy-server HTTP 400 silent degradation (UD-01, UD-06).
 
 local ApiClient = require("api_client")
 local Storage = require("storage")
+local OffloadClient = require("reader.offload_client")
 
 local ReaderSettings = {}
 ReaderSettings.__index = ReaderSettings
@@ -33,6 +34,7 @@ ReaderSettings.DEVICE_ONLY_KEYS = {
     swipe_mode = true,
     exit_to_native = true,
     server_offload = true,
+    theme_mode = true,
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
 }
@@ -79,7 +81,8 @@ ReaderSettings.DEFAULTS = {
     auto_full_refresh_pages = 5,
     default_layout_mode = "single",
     exit_to_native = true,
-    server_offload = false,
+    theme_mode = "follow_host",
+    server_offload = { mode = "auto", anti_rainbow = false, custom = {} },
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
 }
@@ -142,6 +145,11 @@ local VALID_ENUMS = {
         fast = true,
         standard = true,
         slow = true,
+    },
+    theme_mode = {
+        follow_host = true,
+        light = true,
+        dark = true,
     },
 }
 
@@ -356,28 +364,31 @@ local function isTableEmpty(tbl)
     return type(tbl) ~= "table" or next(tbl) == nil
 end
 
-local function resolveDeviceId(opts, hw_profile)
+local function resolveDeviceId(opts, hw_profile, cfg)
+    local raw_id = nil
     if opts and type(opts.device_id) == "string" and opts.device_id ~= "" then
-        return opts.device_id
-    end
-    if opts and type(opts.api_client) == "table"
+        raw_id = opts.device_id
+    elseif opts and type(opts.api_client) == "table"
         and type(opts.api_client.device_id) == "string" and opts.api_client.device_id ~= "" then
-        return opts.api_client.device_id
-    end
-    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        raw_id = opts.api_client.device_id
+    elseif type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
         local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
         if ok and type(sid) == "string" and sid ~= "" then
-            return sid
+            raw_id = sid
         end
     end
-    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
-        return DEVICE_ID
+    if not raw_id and type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        raw_id = DEVICE_ID
     end
-    if type(hw_profile) == "table" and type(hw_profile.model) == "string"
+    if not raw_id and type(hw_profile) == "table" and type(hw_profile.model) == "string"
         and hw_profile.model ~= "" and hw_profile.model ~= "unknown" then
-        return hw_profile.model
+        raw_id = hw_profile.model
     end
-    return "default-device"
+    local persisted_id = (type(cfg) == "table" and type(cfg.auth) == "table"
+        and type(cfg.auth.device_id) == "string" and cfg.auth.device_id ~= "")
+        and cfg.auth.device_id or nil
+    local rand_fn = (type(opts) == "table" and type(opts.rand_hex_fn) == "function") and opts.rand_hex_fn or nil
+    return OffloadClient.sanitizeDeviceId(raw_id, persisted_id, rand_fn)
 end
 
 -- ============================================================================
@@ -481,7 +492,6 @@ function ReaderSettings.new(opts)
     end
 
     local hw_profile = ReaderSettings.collectHardwareProfile(device, screen, opts.meminfo_content)
-    local device_id = resolveDeviceId(opts, hw_profile)
 
     local cfg = nil
     if type(storage.loadConfig) == "function" then
@@ -498,6 +508,21 @@ function ReaderSettings.new(opts)
             series = {},
         }
     end
+
+    local device_id, generated_id = resolveDeviceId(opts, hw_profile, cfg)
+    if generated_id then
+        cfg.auth = type(cfg.auth) == "table" and cfg.auth or {}
+        cfg.auth.device_id = device_id
+        if type(storage.saveAuth) == "function" then
+            pcall(storage.saveAuth, { device_id = device_id }, opts.storage_opts)
+        elseif type(storage.saveConfig) == "function" then
+            pcall(storage.saveConfig, cfg, opts.storage_opts)
+        end
+        if type(opts.on_device_id_generated) == "function" then
+            pcall(opts.on_device_id_generated, device_id)
+        end
+    end
+
     if type(storage.ensureDeviceNode) == "function" then
         storage.ensureDeviceNode(cfg, device_id, hw_profile)
     else
@@ -747,7 +772,13 @@ function ReaderSettings:getEffective(series_id)
     for k in pairs(keys_seen) do
         if ReaderSettings.DEVICE_ONLY_KEYS[k] then
             local dv = readLayerCanonical(dev_prefs, k)
-            if dv ~= nil then
+            if k == "server_offload" then
+                if dv == nil and type(dev_node) == "table" and type(dev_node.server_offload) == "table"
+                    and next(dev_node.server_offload) ~= nil then
+                    dv = dev_node.server_offload
+                end
+                effective[k] = OffloadClient.normalizeOffloadConfig(dv ~= nil and dv or ReaderSettings.DEFAULTS[k])
+            elseif dv ~= nil then
                 effective[k] = deepCopy(dv)
             else
                 effective[k] = deepCopy(ReaderSettings.DEFAULTS[k])
@@ -790,10 +821,16 @@ function ReaderSettings:_writeCanonicalEntry(scope, sid, key, value)
     if ReaderSettings.DEVICE_ONLY_KEYS[key] then
         -- Device-only preferences never leak into cfg.global or cfg.series.
         local node = self:_ensureOwnDeviceNode()
-        prev_val = node.device_prefs[key]
-        node.device_prefs[key] = deepCopy(value)
-        if key == "server_offload" and type(value) == "table" then
+        if key == "server_offload" then
+            prev_val = OffloadClient.normalizeOffloadConfig(
+                node.device_prefs[key] ~= nil and node.device_prefs[key] or node.server_offload
+            )
+            value = OffloadClient.normalizeOffloadConfig(value)
+            node.device_prefs[key] = deepCopy(value)
             node.server_offload = deepCopy(value)
+        else
+            prev_val = node.device_prefs[key]
+            node.device_prefs[key] = deepCopy(value)
         end
         layer = "device"
     elseif scope == "series" then
@@ -1068,6 +1105,7 @@ function ReaderSettings:flushSyncNow(cb)
                 end
             end
         end
+        clean_global = OffloadClient.stripLocalOnlyFields(clean_global)
         patch_map[ApiClient.KEY_GLOBAL] = {
             value = encodeSettingBlob(self.json, clean_global),
         }
@@ -1075,12 +1113,13 @@ function ReaderSettings:flushSyncNow(cb)
 
     if snap_device then
         local node = self:_ensureOwnDeviceNode()
+        local device_payload = OffloadClient.stripLocalOnlyFields({
+            hardware_profile = node.hardware_profile,
+            device_prefs = node.device_prefs,
+            server_offload = node.server_offload,
+        })
         patch_map[ApiClient.deviceKey(self.device_id)] = {
-            value = encodeSettingBlob(self.json, {
-                hardware_profile = node.hardware_profile,
-                device_prefs = node.device_prefs,
-                server_offload = node.server_offload,
-            }),
+            value = encodeSettingBlob(self.json, device_payload),
         }
     end
 
@@ -1094,6 +1133,7 @@ function ReaderSettings:flushSyncNow(cb)
                     clean_series[k] = v
                 end
             end
+            clean_series = OffloadClient.stripLocalOnlyFields(clean_series)
             patch_map[ApiClient.seriesKey(sid)] = {
                 value = encodeSettingBlob(self.json, clean_series),
             }
@@ -1235,6 +1275,7 @@ function ReaderSettings:pullFromCloud(cb)
                     if cloud_key == ApiClient.KEY_GLOBAL then
                         local blob = decodeSettingBlob(self.json, raw_entry)
                         if type(blob) == "table" then
+                            blob = OffloadClient.stripLocalOnlyFields(blob)
                             self.cfg.global = type(self.cfg.global) == "table" and self.cfg.global or {}
                             for k, v in pairs(blob) do
                                 if not ReaderSettings.DEVICE_ONLY_KEYS[k] then
@@ -1250,6 +1291,7 @@ function ReaderSettings:pullFromCloud(cb)
                     elseif cloud_key == own_device_key then
                         local blob = decodeSettingBlob(self.json, raw_entry)
                         if type(blob) == "table" then
+                            blob = OffloadClient.stripLocalOnlyFields(blob)
                             local node = self:_ensureOwnDeviceNode()
                             local src_prefs = type(blob.device_prefs) == "table" and blob.device_prefs or blob
                             for k, v in pairs(src_prefs) do
@@ -1260,10 +1302,24 @@ function ReaderSettings:pullFromCloud(cb)
                                     node.device_prefs[k] = deepCopy(v)
                                     any_changed = true
                                     changed_device = true
+                                elseif k == "server_offload" then
+                                    local norm_so = OffloadClient.normalizeOffloadConfig(v)
+                                    if not valuesEqual(node.device_prefs.server_offload, norm_so) then
+                                        visual_changed = true
+                                    end
+                                    node.device_prefs.server_offload = deepCopy(norm_so)
+                                    node.server_offload = deepCopy(norm_so)
+                                    any_changed = true
+                                    changed_device = true
                                 end
                             end
-                            if type(blob.server_offload) == "table" then
-                                node.server_offload = deepCopy(blob.server_offload)
+                            if type(blob.server_offload) == "table" and next(blob.server_offload) ~= nil then
+                                local norm_so = OffloadClient.normalizeOffloadConfig(blob.server_offload)
+                                if not valuesEqual(node.server_offload, norm_so) then
+                                    visual_changed = true
+                                end
+                                node.server_offload = deepCopy(norm_so)
+                                node.device_prefs.server_offload = deepCopy(norm_so)
                                 any_changed = true
                                 changed_device = true
                             end
@@ -1273,6 +1329,7 @@ function ReaderSettings:pullFromCloud(cb)
                         if sid and sid ~= "" then
                             local blob = decodeSettingBlob(self.json, raw_entry)
                             if type(blob) == "table" then
+                                blob = OffloadClient.stripLocalOnlyFields(blob)
                                 self.cfg.series = type(self.cfg.series) == "table" and self.cfg.series or {}
                                 if type(self.cfg.series[sid]) ~= "table" then
                                     self.cfg.series[sid] = {}

@@ -16,6 +16,7 @@
 -- INVARIANT(§1.2, §1.3, §1.4, §1.5, §1.6)
 
 local Transport = require("net.http_transport")
+local ProxyTunnel = require("net.proxy_tunnel")
 
 local HttpWorker = {}
 
@@ -55,11 +56,14 @@ local TransportUtil = Transport.Util
 
 -- Backward-compatible re-exports of transport codec, header stripping, and credential redaction helpers.
 HttpWorker._transport = Transport
+HttpWorker._proxy_tunnel = ProxyTunnel
 HttpWorker._codec = Codec
 HttpWorker.stripForbiddenHeaders = Transport.stripForbiddenHeaders
 HttpWorker.redactHeaders = Transport.redactHeaders
 HttpWorker.redactUrl = Transport.redactUrl
 HttpWorker.redactRequestForLog = Transport.redactRequestForLog
+HttpWorker.redactProxyUrl = ProxyTunnel.redactProxyUrl
+HttpWorker.redactProxyText = ProxyTunnel.redactProxyText
 
 -- Module-level registries for FD isolation across multiple pools and onExit cleanup.
 -- Track every active pipe FD across all pools so forked children close every non-self FD.
@@ -141,6 +145,26 @@ end
 local Pool = {}
 Pool.__index = Pool
 HttpWorker.Pool = Pool
+
+local function extractOriginFromUrl(url)
+    if type(url) ~= "string" then
+        return nil
+    end
+    local trimmed = url:match("^%s*(.-)%s*$")
+    local scheme, authority = trimmed:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]+)")
+    if not scheme or not authority or authority == "" then
+        return nil
+    end
+    local hostport = authority:match("@(.+)$") or authority
+    if hostport == "" then
+        return nil
+    end
+    return string.lower(scheme) .. "://" .. hostport
+end
+
+local function makePoolErrorResult(err_msg)
+    return { ok = false, status = nil, headers = {}, body = nil, sink_path = nil, bytes_written = 0, error = err_msg }
+end
 
 local function resolvePoolMaxWorkers(opts)
     local explicit = tonumber(opts.max_workers)
@@ -235,8 +259,47 @@ function Pool.new(opts)
         self:pollOnce()
     end
 
+    self._proxy_router = ProxyTunnel.newPoolRouter({
+        clock = function() return self._clock() end,
+        is_closed = function() return self._closed end,
+        alloc_id = function()
+            self._next_task_id = self._next_task_id + 1
+            return self._next_task_id
+        end,
+        enqueue_raw = function(job_id, lane, req_opts, on_done, on_progress)
+            return self:_enqueueRawJob(job_id, lane, req_opts, on_done, on_progress)
+        end,
+        lane_interactive = HttpWorker.LANE_INTERACTIVE,
+        lane_prefetch = HttpWorker.LANE_PREFETCH,
+        lane_download = HttpWorker.LANE_DOWNLOAD,
+    })
+
+    if opts.proxy_config ~= nil then
+        self:setProxyConfig(opts.proxy_config)
+    end
+
     State.active_pools[self._pool_id] = self
     return self
+end
+
+--- Configure unified pool-level proxy routing (`off` / `auto` / `always`) for all traffic.
+function Pool:setProxyConfig(proxy_cfg)
+    return self._proxy_router:setConfig(proxy_cfg)
+end
+
+--- Return non-sensitive diagnostic snapshot of current pool proxy state.
+function Pool:getProxyState()
+    return self._proxy_router:getState()
+end
+
+--- Invalidate cached direct-reachability probe (e.g. on Wi-Fi reconnect or proxy change).
+function Pool:invalidateProxyProbe()
+    return self._proxy_router:invalidate()
+end
+
+--- Test explicit or configured proxy reachability against `<server_url>/health` via worker pool.
+function Pool:testProxyConnection(server_url, opts, cb)
+    return self._proxy_router:testConnection(server_url, opts, cb)
 end
 
 function Pool:_acquireStandby(job)
@@ -601,39 +664,28 @@ function Pool:_dispatch()
     end
 end
 
---- Enqueue a request onto the bounded worker pool (`interactive > prefetch > download`).
-function Pool:enqueue(req_opts, on_done, on_progress)
-    if self._closed then
-        if type(on_done) == "function" then
-            pcall(on_done, {
-                ok = false,
-                status = nil,
-                headers = {},
-                body = nil,
-                sink_path = nil,
-                bytes_written = 0,
-                error = "pool closed",
-            })
-        end
-        return nil
-    end
-    req_opts = type(req_opts) == "table" and req_opts or {}
-    local lane = Util.normalizeLane(req_opts.lane)
-    self._next_task_id = self._next_task_id + 1
+function Pool:_enqueueRawJob(job_id, lane, req_opts, on_done, on_progress)
     local job = {
-        id = self._next_task_id,
-        lane = lane,
-        req_opts = req_opts,
-        on_done = on_done,
+        id = job_id, lane = lane, req_opts = req_opts, on_done = on_done,
         on_progress = on_progress or req_opts.on_progress,
-        standby = false,
-        cancelled = false,
-        done = false,
+        standby = false, cancelled = false, done = false,
     }
     local q = self._queues[lane]
     q[#q + 1] = job
     self:_dispatch()
     return job.id
+end
+
+--- Enqueue a request onto the bounded worker pool (`interactive > prefetch > download`).
+-- Unifies proxy routing (`off` / `auto` single-flight probe / `always`) for all pool traffic.
+function Pool:enqueue(req_opts, on_done, on_progress)
+    if self._closed then
+        if type(on_done) == "function" then pcall(on_done, makePoolErrorResult("pool closed")) end
+        return nil
+    end
+    req_opts = type(req_opts) == "table" and req_opts or {}
+    local lane = Util.normalizeLane(req_opts.lane)
+    return self._proxy_router:enqueue(lane, req_opts, on_done, on_progress or req_opts.on_progress)
 end
 
 --- Round-Robin pipe drain loop sharing a single `PIPE_POLL_BUDGET_SEC` (2ms) budget across all active workers.
@@ -778,6 +830,9 @@ function Pool:cancel(task_id)
         end
         return true
     end
+    if self._proxy_router:cancel(task_id) then
+        return true
+    end
     for i = 1, #LANE_ORDER do
         local q = self._queues[LANE_ORDER[i]]
         for idx = 1, #q do
@@ -795,7 +850,7 @@ end
 --- Cancel all queued and active tasks belonging to a specific lane.
 function Pool:cancelLane(lane)
     local norm_lane = Util.normalizeLane(lane)
-    local count = 0
+    local count = self._proxy_router:cancelLane(norm_lane)
     local q = self._queues[norm_lane]
     count = count + #q
     for i = 1, #q do
@@ -827,7 +882,7 @@ end
 
 --- Cancel all queued and active tasks across all lanes.
 function Pool:cancelAll()
-    local count = 0
+    local count = self._proxy_router:cancelAll()
     for i = 1, #LANE_ORDER do
         local lane = LANE_ORDER[i]
         local q = self._queues[lane]
@@ -909,9 +964,10 @@ function Pool:closeAll()
 end
 
 function Pool:stats()
-    local qi = #self._queues[HttpWorker.LANE_INTERACTIVE]
-    local qp = #self._queues[HttpWorker.LANE_PREFETCH]
-    local qd = #self._queues[HttpWorker.LANE_DOWNLOAD]
+    local pi, pp, pd = self._proxy_router:countPendingByLane()
+    local qi = #self._queues[HttpWorker.LANE_INTERACTIVE] + pi
+    local qp = #self._queues[HttpWorker.LANE_PREFETCH] + pp
+    local qd = #self._queues[HttpWorker.LANE_DOWNLOAD] + pd
     return {
         active = #self._active_order,
         active_by_lane = {
@@ -1076,22 +1132,6 @@ local function getDefaultClock()
 end
 
 local function keepaliveNoop() end
-
-local function extractOriginFromUrl(url)
-    if type(url) ~= "string" then
-        return nil
-    end
-    local trimmed = url:match("^%s*(.-)%s*$")
-    local scheme, authority = trimmed:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]+)")
-    if not scheme or not authority or authority == "" then
-        return nil
-    end
-    local hostport = authority:match("@(.+)$") or authority
-    if hostport == "" then
-        return nil
-    end
-    return string.lower(scheme) .. "://" .. hostport
-end
 
 --- Record the monotonic timestamp of the latest HTTP request dispatch.
 function HttpWorker.noteActivity(ts)

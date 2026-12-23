@@ -778,7 +778,7 @@ ensure_koreader_arm64_root() {
         return 0
     fi
 
-    local cache_dir="${KOREADER_CACHE_DIR:-$OUT_DIR/cache}"
+    local cache_dir="${KOREADER_CACHE_DIR:-${MA_WORK_ROOT:-/var/tmp/ma-work}/cache}"
     local tarball="$cache_dir/$KOREADER_ARM64_TARBALL"
     local unpack_dir="$cache_dir/koreader-arm64-${KOREADER_VERSION}"
 
@@ -1325,7 +1325,7 @@ run_stage_arm64_android14_apk() {
         return 1
     fi
 
-    local cache_dir="${KOREADER_CACHE_DIR:-$OUT_DIR/cache}"
+    local cache_dir="${KOREADER_CACHE_DIR:-${MA_WORK_ROOT:-/var/tmp/ma-work}/cache}"
     local apk_path="${KOREADER_ANDROID_APK_PATH:-$cache_dir/$KOREADER_ANDROID_APK}"
     download_and_verify "$KOREADER_ANDROID_APK_URL" "$apk_path" "${KOREADER_ANDROID_APK_SHA256:-}" "apk"
 

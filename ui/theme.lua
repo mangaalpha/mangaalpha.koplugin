@@ -59,6 +59,8 @@ Theme.DIALOG_INNER_BORDER = 1
 
 Theme.TEXT_SCALES = { 1.0, 1.15, 1.30 }
 Theme.GRID_DENSITIES = { "large", "standard", "compact" }
+Theme.THEME_MODES = { "follow_host", "light", "dark" }
+Theme.DEFAULT_THEME_MODE = "follow_host"
 Theme.LOCAL_STATES = {
     NONE = "none",
     QUEUED = "queued",
@@ -777,6 +779,150 @@ function Theme.formatItemBadge(item)
         return _("离线"), local_state
     end
     return base, local_state
+end
+
+-- ============================================================================
+-- Polarity Palette & Zero-Copy Media Invert Compensation (Night Mode)
+-- ============================================================================
+
+local current_theme_mode = Theme.DEFAULT_THEME_MODE
+
+function Theme.normalizeThemeMode(mode)
+    if mode == "follow_host" or mode == "light" or mode == "dark" then
+        return mode
+    end
+    return Theme.DEFAULT_THEME_MODE
+end
+
+function Theme.getThemeModeLabel(mode)
+    local norm = Theme.normalizeThemeMode(mode)
+    if norm == "light" then return _("白天") end
+    if norm == "dark" then return _("黑夜") end
+    return _("跟随宿主")
+end
+
+-- Reads host Screen.night_mode safely in live KOReader and offline tests.
+function Theme.isHostNightMode(screen)
+    if type(screen) ~= "nil" then
+        local t = type(screen)
+        if t == "table" or t == "userdata" or t == "cdata" then
+            local ok_nm, nm = pcall(indexField, screen, "night_mode")
+            return ok_nm and nm == true or false
+        end
+        return false
+    end
+    local Device = safeRequire("device")
+    if type(Device) == "table" and type(Device.screen) ~= "nil" and Device.screen ~= false then
+        local ok_nm, nm = pcall(indexField, Device.screen, "night_mode")
+        if ok_nm and type(nm) == "boolean" then
+            return nm
+        end
+    end
+    if type(G_reader_settings) ~= "nil" then
+        local fn = Theme.getMethod(G_reader_settings, "isTrue") or Theme.getMethod(G_reader_settings, "readSetting")
+        if fn then
+            local ok_s, val = pcall(fn, G_reader_settings, "night_mode")
+            if ok_s then return val == true end
+        end
+    end
+    return false
+end
+
+-- XOR anti-double-invert polarity resolver: host Screen.night_mode inverts the
+-- framebuffer on blit, so logical software polarity flips only when desired UI
+-- polarity differs from host framebuffer inversion.
+function Theme.resolvePolarity(theme_mode, screen)
+    local mode = Theme.normalizeThemeMode(theme_mode)
+    local host_night = Theme.isHostNightMode(screen)
+    local want_dark_ui = (mode == "dark") or (mode == "follow_host" and host_night)
+    return {
+        theme_mode = mode,
+        host_night_mode = host_night,
+        want_dark_ui = want_dark_ui,
+        sw_dark_ui = (want_dark_ui ~= host_night),
+        compensate_media_invert = host_night,
+    }
+end
+
+function Theme.setThemeMode(theme_mode, screen)
+    current_theme_mode = Theme.normalizeThemeMode(theme_mode)
+    return Theme.resolvePolarity(current_theme_mode, screen)
+end
+
+function Theme.getThemeMode()
+    return current_theme_mode
+end
+
+function Theme.getPolarity(screen)
+    return Theme.resolvePolarity(current_theme_mode, screen)
+end
+
+local function pickPolarityColor(use_dark, dark_color, light_color)
+    if use_dark then return dark_color end
+    return light_color
+end
+
+function Theme.surface(screen)
+    return pickPolarityColor(Theme.getPolarity(screen).sw_dark_ui, Theme.BLACK, Theme.WHITE)
+end
+
+function Theme.ink(screen)
+    return pickPolarityColor(Theme.getPolarity(screen).sw_dark_ui, Theme.WHITE, Theme.BLACK)
+end
+
+function Theme.accentBg(screen)
+    return pickPolarityColor(Theme.getPolarity(screen).sw_dark_ui, Theme.WHITE, Theme.BLACK)
+end
+
+function Theme.accentInk(screen)
+    return pickPolarityColor(Theme.getPolarity(screen).sw_dark_ui, Theme.BLACK, Theme.WHITE)
+end
+
+-- Keeps reader margins physically black under dark UI or inverted manga without double-invert.
+function Theme.readerCanvasBg(screen, user_invert_colors)
+    local pol = Theme.getPolarity(screen)
+    local want_dark_canvas = pol.want_dark_ui or (user_invert_colors == true)
+    return pickPolarityColor(want_dark_canvas ~= pol.host_night_mode, Theme.BLACK, Theme.WHITE)
+end
+
+-- Zero-copy in-place framebuffer compensation for media rects when host night mode
+-- will invert the final output. Never allocates via copy():invert() (512MB RAM cap).
+function Theme.applyMediaInvertCompensation(bb, rect, screen)
+    if Theme.getPolarity(screen).compensate_media_invert ~= true then
+        return false
+    end
+    if type(bb) == "nil" or bb == false or type(rect) ~= "table" then
+        return false
+    end
+    local invert_fn = Theme.getMethod(bb, "invertRect")
+    if not invert_fn then
+        return false
+    end
+    local bb_w = readScreenDimension(bb, "getWidth", "w", "width")
+    local bb_h = readScreenDimension(bb, "getHeight", "h", "height")
+    if not bb_w or not bb_h then
+        return false
+    end
+    local rx, ry = tonumber(rect.x), tonumber(rect.y)
+    local rw, rh = tonumber(rect.w), tonumber(rect.h)
+    if not rx or not ry or not rw or not rh
+        or rx ~= rx or ry ~= ry or rw ~= rw or rh ~= rh then
+        return false
+    end
+    rw, rh = math.floor(rw), math.floor(rh)
+    if rw <= 0 or rh <= 0 then
+        return false
+    end
+    local x1, y1 = math.floor(rx), math.floor(ry)
+    local x2 = math.min(math.floor(bb_w), x1 + rw)
+    local y2 = math.min(math.floor(bb_h), y1 + rh)
+    x1, y1 = math.max(0, x1), math.max(0, y1)
+    local cw, ch = x2 - x1, y2 - y1
+    if cw <= 0 or ch <= 0 then
+        return false
+    end
+    local ok_inv = pcall(invert_fn, bb, x1, y1, cw, ch)
+    return ok_inv == true
 end
 
 -- ============================================================================

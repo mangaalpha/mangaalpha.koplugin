@@ -895,23 +895,30 @@ local function mapWorkRectToOrigSpace(work_rect, cur_w, cur_h, base_orig, orig_w
 end
 
 -- Transform short-circuit seam: resolves local step skips from server-side applied_ops
--- metadata so future server-offloaded crop/filter/fit/dither passes bypass duplicate client work.
+-- metadata so server-offloaded crop/rotate/filter/fit/dither passes bypass duplicate client work.
 local function resolveAppliedOpsSkipPlan(applied_ops, rotate_deg, auto_crop)
     local applied = type(applied_ops) == "table" and applied_ops or {}
+    local skip_crop = (applied.cropped == true)
+    local skip_rotate = (applied.rotated == true)
     local skip_fit = (applied.fitted == true) or (applied.dithered == true)
     local skip_filter = (applied.filtered == true)
-    local skip_auto_crop = (applied.cropped == true) or (rotate_deg ~= 0)
+    local skip_auto_crop = skip_crop or (rotate_deg ~= 0)
     return {
+        skip_crop = skip_crop,
+        skip_rotate = skip_rotate,
         skip_fit = skip_fit,
         skip_filter = skip_filter,
         skip_auto_crop = skip_auto_crop,
         skipped_ops = {
-            crop = (applied.cropped == true) or (auto_crop == true and rotate_deg ~= 0),
+            crop = skip_crop or (auto_crop == true and rotate_deg ~= 0),
+            rotate = skip_rotate,
             filter = skip_filter,
             fit = skip_fit,
         },
     }
 end
+
+ImagePipeline.resolveAppliedOpsSkipPlan = resolveAppliedOpsSkipPlan
 
 -- ============================================================================
 -- Public High-Level Entrypoints: decodeAndTransform, decodeRegionCrop, decodeCoverFile
@@ -959,14 +966,20 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
     local rotate_deg = Transforms.normalizeRotation(o.rotate_deg)
 
     local skip_plan = resolveAppliedOpsSkipPlan(o.applied_ops, rotate_deg, o.auto_crop)
+    local skip_crop = skip_plan.skip_crop
+    local skip_rotate = skip_plan.skip_rotate
     local skip_fit = skip_plan.skip_fit
     local skip_filter = skip_plan.skip_filter
     local skip_auto_crop = skip_plan.skip_auto_crop
     local skipped_ops = skip_plan.skipped_ops
+    local need_local_rotate = (rotate_deg ~= 0) and (not skip_rotate)
 
     local fmt = ImagePipeline.sniffFormat(bytes)
     local probed_w, probed_h = ImagePipeline.probeDimensions(bytes)
-    local promoted_region = planCropRegionPromotion(o, fmt, probed_w, probed_h, rotate_deg)
+    -- P0 anti-double-split: when server already applied cropping/splitting, NEVER promote
+    -- half_rect/crop_rect into hardware decoder region cropping (prevents 1/4-page double cut).
+    local promoted_region = (not skip_crop)
+        and planCropRegionPromotion(o, fmt, probed_w, probed_h, rotate_deg) or nil
 
     -- Compute decode target box (preserve resolution for half_rect / crop_rect / rotation; nil when skip_fit).
     local raw_req_w = o.max_w or o.fit_max_w
@@ -982,10 +995,10 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
         elseif o.scale_type == "fit_height" then
             dec_max_w = nil
         end
-        if rotate_deg == 90 or rotate_deg == 270 then
+        if need_local_rotate and (rotate_deg == 90 or rotate_deg == 270) then
             dec_max_w, dec_max_h = dec_max_h, dec_max_w
         end
-        if promoted_region == nil then
+        if not skip_crop and promoted_region == nil then
             -- Fallback path (non-region format/decoder or rotate_deg ~= 0): relax decode box by
             -- half_rect / crop_rect ratios (still strictly bounded by AT-03 byte budgets).
             local combined_w_ratio, combined_h_ratio = nil, nil
@@ -1050,85 +1063,110 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
         end
 
         -- Step 3: Record original uncropped aspect ratio before any cropping or rotation.
-        local orig_w = (dec_meta and tonumber(dec_meta.orig_w)) or probed_w or bb:getWidth()
-        local orig_h = (dec_meta and tonumber(dec_meta.orig_h)) or probed_h or bb:getHeight()
+        -- Prefer server X-MA-Orig-Size when provided so /raw zoom & layout metrics use true source dimensions.
+        local srv_orig = (type(o.server_orig_size) == "table"
+            and tonumber(o.server_orig_size.w) and tonumber(o.server_orig_size.w) > 0
+            and tonumber(o.server_orig_size.h) and tonumber(o.server_orig_size.h) > 0)
+            and o.server_orig_size or nil
+        local srv_crop = (type(o.server_orig_crop_rect) == "table"
+            and tonumber(o.server_orig_crop_rect.w) and tonumber(o.server_orig_crop_rect.w) > 0
+            and tonumber(o.server_orig_crop_rect.h) and tonumber(o.server_orig_crop_rect.h) > 0)
+            and o.server_orig_crop_rect or nil
+
+        local orig_w = (srv_orig and math.floor(tonumber(srv_orig.w)))
+            or (dec_meta and tonumber(dec_meta.orig_w)) or probed_w or bb:getWidth()
+        local orig_h = (srv_orig and math.floor(tonumber(srv_orig.h)))
+            or (dec_meta and tonumber(dec_meta.orig_h)) or probed_h or bb:getHeight()
         local orig_aspect = (orig_h > 0) and (orig_w / orig_h) or 0
 
         -- Step 4: Fused half_rect + crop_rect + auto_crop (STRICTLY BEFORE LUT).
-        -- When Step 1 applied promoted_region via hardware subregion decode, skip redundant
-        -- half_rect/crop_rect cropping (or trim only residual MCU-alignment expansion).
+        -- When applied_ops.cropped == true, short-circuit all local cropping & adopt X-MA-Crop-Rect directly.
         local cur_w, cur_h = bb:getWidth(), bb:getHeight()
         local work_rect = { x = 0, y = 0, w = cur_w, h = cur_h }
         local base_orig = { x = 0, y = 0, w = orig_w, h = orig_h }
         local exact_orig_override = nil
         local hw_crop_applied = false
+        local orig_crop
 
-        if promoted_region ~= nil then
-            local applied_ok, applied_reg = detectDecoderAppliedRegion(
-                promoted_region, dec_meta, cur_w, cur_h, orig_w, orig_h
+        if skip_crop then
+            if srv_crop ~= nil then
+                orig_crop = {
+                    x = math.max(0, math.floor(tonumber(srv_crop.x) or 0)),
+                    y = math.max(0, math.floor(tonumber(srv_crop.y) or 0)),
+                    w = math.max(1, math.floor(tonumber(srv_crop.w))),
+                    h = math.max(1, math.floor(tonumber(srv_crop.h))),
+                }
+            else
+                orig_crop = { x = 0, y = 0, w = orig_w, h = orig_h }
+            end
+        else
+            if promoted_region ~= nil then
+                local applied_ok, applied_reg = detectDecoderAppliedRegion(
+                    promoted_region, dec_meta, cur_w, cur_h, orig_w, orig_h
+                )
+                if applied_ok then
+                    hw_crop_applied = true
+                    base_orig = applied_reg or promoted_region
+                    exact_orig_override = promoted_region
+                    if applied_reg ~= nil
+                        and (applied_reg.x ~= promoted_region.x or applied_reg.y ~= promoted_region.y
+                            or applied_reg.w ~= promoted_region.w or applied_reg.h ~= promoted_region.h) then
+                        local aw = math.max(1, tonumber(applied_reg.w) or promoted_region.w)
+                        local ah = math.max(1, tonumber(applied_reg.h) or promoted_region.h)
+                        local ax = tonumber(applied_reg.x) or 0
+                        local ay = tonumber(applied_reg.y) or 0
+                        local sx = cur_w / aw
+                        local sy = cur_h / ah
+                        local rx = Transforms.clampInt(math.floor((promoted_region.x - ax) * sx + 0.5), 0, cur_w - 1)
+                        local ry = Transforms.clampInt(math.floor((promoted_region.y - ay) * sy + 0.5), 0, cur_h - 1)
+                        local rw = Transforms.clampInt(math.max(1, math.floor(promoted_region.w * sx + 0.5)), 1, cur_w - rx)
+                        local rh = Transforms.clampInt(math.max(1, math.floor(promoted_region.h * sy + 0.5)), 1, cur_h - ry)
+                        work_rect = { x = rx, y = ry, w = rw, h = rh }
+                    end
+                end
+            elseif type(o.region) == "table" then
+                base_orig = (type(dec_meta) == "table" and type(dec_meta.applied_region) == "table")
+                    and dec_meta.applied_region or o.region
+            end
+
+            if not hw_crop_applied then
+                if type(o.half_rect) == "table" then
+                    local hrect = resolveSubRect(o.half_rect, cur_w, cur_h, orig_w, orig_h)
+                    if hrect then
+                        work_rect = intersectRect(work_rect, hrect)
+                    end
+                end
+
+                if type(o.crop_rect) == "table" then
+                    local crect = resolveSubRect(o.crop_rect, cur_w, cur_h, orig_w, orig_h)
+                    if crect then
+                        work_rect = intersectRect(work_rect, crect)
+                    end
+                end
+            end
+
+            local pre_auto_rect = work_rect
+            if o.auto_crop == true and not skip_auto_crop then
+                work_rect = ImagePipeline.detectAutoCropRect(bb, {
+                    region = work_rect,
+                    white_threshold = o.auto_crop_threshold,
+                    margin_ratio = o.auto_crop_margin_ratio,
+                    min_area_ratio = o.auto_crop_min_area_ratio,
+                    has_bgr = has_bgr,
+                })
+                if work_rect.x ~= pre_auto_rect.x or work_rect.y ~= pre_auto_rect.y
+                    or work_rect.w ~= pre_auto_rect.w or work_rect.h ~= pre_auto_rect.h then
+                    exact_orig_override = nil
+                end
+            end
+
+            orig_crop = mapWorkRectToOrigSpace(
+                work_rect, cur_w, cur_h, base_orig, orig_w, orig_h, exact_orig_override
             )
-            if applied_ok then
-                hw_crop_applied = true
-                base_orig = applied_reg or promoted_region
-                exact_orig_override = promoted_region
-                if applied_reg ~= nil
-                    and (applied_reg.x ~= promoted_region.x or applied_reg.y ~= promoted_region.y
-                        or applied_reg.w ~= promoted_region.w or applied_reg.h ~= promoted_region.h) then
-                    local aw = math.max(1, tonumber(applied_reg.w) or promoted_region.w)
-                    local ah = math.max(1, tonumber(applied_reg.h) or promoted_region.h)
-                    local ax = tonumber(applied_reg.x) or 0
-                    local ay = tonumber(applied_reg.y) or 0
-                    local sx = cur_w / aw
-                    local sy = cur_h / ah
-                    local rx = Transforms.clampInt(math.floor((promoted_region.x - ax) * sx + 0.5), 0, cur_w - 1)
-                    local ry = Transforms.clampInt(math.floor((promoted_region.y - ay) * sy + 0.5), 0, cur_h - 1)
-                    local rw = Transforms.clampInt(math.max(1, math.floor(promoted_region.w * sx + 0.5)), 1, cur_w - rx)
-                    local rh = Transforms.clampInt(math.max(1, math.floor(promoted_region.h * sy + 0.5)), 1, cur_h - ry)
-                    work_rect = { x = rx, y = ry, w = rw, h = rh }
-                end
+
+            if work_rect.x ~= 0 or work_rect.y ~= 0 or work_rect.w ~= cur_w or work_rect.h ~= cur_h then
+                bb = Transforms.cropBlitbuffer(bb, work_rect)
             end
-        elseif type(o.region) == "table" then
-            base_orig = (type(dec_meta) == "table" and type(dec_meta.applied_region) == "table")
-                and dec_meta.applied_region or o.region
-        end
-
-        if not hw_crop_applied then
-            if type(o.half_rect) == "table" then
-                local hrect = resolveSubRect(o.half_rect, cur_w, cur_h, orig_w, orig_h)
-                if hrect then
-                    work_rect = intersectRect(work_rect, hrect)
-                end
-            end
-
-            if type(o.crop_rect) == "table" then
-                local crect = resolveSubRect(o.crop_rect, cur_w, cur_h, orig_w, orig_h)
-                if crect then
-                    work_rect = intersectRect(work_rect, crect)
-                end
-            end
-        end
-
-        local pre_auto_rect = work_rect
-        if o.auto_crop == true and not skip_auto_crop then
-            work_rect = ImagePipeline.detectAutoCropRect(bb, {
-                region = work_rect,
-                white_threshold = o.auto_crop_threshold,
-                margin_ratio = o.auto_crop_margin_ratio,
-                min_area_ratio = o.auto_crop_min_area_ratio,
-                has_bgr = has_bgr,
-            })
-            if work_rect.x ~= pre_auto_rect.x or work_rect.y ~= pre_auto_rect.y
-                or work_rect.w ~= pre_auto_rect.w or work_rect.h ~= pre_auto_rect.h then
-                exact_orig_override = nil
-            end
-        end
-
-        local orig_crop = mapWorkRectToOrigSpace(
-            work_rect, cur_w, cur_h, base_orig, orig_w, orig_h, exact_orig_override
-        )
-
-        if work_rect.x ~= 0 or work_rect.y ~= 0 or work_rect.w ~= cur_w or work_rect.h ~= cur_h then
-            bb = Transforms.cropBlitbuffer(bb, work_rect)
         end
 
         -- Step 5: 256-byte LUT levels + invert (STRICTLY AFTER auto_crop, BEFORE scale/rotate).
@@ -1161,8 +1199,8 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
         if not skip_fit then
             local raw_fit_w = o.fit_max_w or o.max_w
             local raw_fit_h = o.fit_max_h or o.max_h
-            local fit_max_w = (rotate_deg == 90 or rotate_deg == 270) and raw_fit_h or raw_fit_w
-            local fit_max_h = (rotate_deg == 90 or rotate_deg == 270) and raw_fit_w or raw_fit_h
+            local fit_max_w = (need_local_rotate and (rotate_deg == 90 or rotate_deg == 270)) and raw_fit_h or raw_fit_w
+            local fit_max_h = (need_local_rotate and (rotate_deg == 90 or rotate_deg == 270)) and raw_fit_w or raw_fit_h
             local cur_bw, cur_bh = bb:getWidth(), bb:getHeight()
             local scale_type = o.scale_type
             local dst_w, dst_h
@@ -1188,7 +1226,9 @@ function ImagePipeline.decodeAndTransform(bytes, opts)
             end
         end
 
-        if rotate_deg ~= 0 then
+        -- P0 anti-double-rotation: rotate locally only if server did not already rotate;
+        -- meta.rotate_deg ALWAYS records visual rotation angle for /raw QuadrantZoom back-mapping.
+        if need_local_rotate then
             bb = Transforms.rotateBlitbuffer(bb, rotate_deg)
         end
 
