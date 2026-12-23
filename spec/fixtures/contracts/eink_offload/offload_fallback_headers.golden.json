@@ -1,0 +1,82 @@
+{
+  "cases": [
+    {
+      "expectedStatus": 200,
+      "forbiddenETagSubstring": "-eink-",
+      "mustNotWriteOffloadCache": true,
+      "mustReturnOriginalBytes": true,
+      "name": "offload_disabled",
+      "reason": "eink_server_offload_enabled_false",
+      "requiredHeaders": {
+        "Cache-Control": "private, no-store",
+        "X-MA-Applied-Ops": "none",
+        "X-MA-Offload-Fallback": "1"
+      }
+    },
+    {
+      "expectedStatus": 200,
+      "forbiddenETagSubstring": "-eink-",
+      "mustNotWriteOffloadCache": true,
+      "mustReturnOriginalBytes": true,
+      "name": "pixel_bomb_40m",
+      "reason": "exceeds_40m_pixels",
+      "requiredHeaders": {
+        "Cache-Control": "private, no-store",
+        "X-MA-Applied-Ops": "none",
+        "X-MA-Offload-Fallback": "1"
+      }
+    },
+    {
+      "expectedStatus": 200,
+      "forbiddenETagSubstring": "-eink-",
+      "mustNotWriteOffloadCache": true,
+      "mustReturnOriginalBytes": true,
+      "name": "pixel_bomb_16bit_png",
+      "reason": "exceeds_20m_16bit_pixels",
+      "requiredHeaders": {
+        "Cache-Control": "private, no-store",
+        "X-MA-Applied-Ops": "none",
+        "X-MA-Offload-Fallback": "1"
+      }
+    },
+    {
+      "expectedStatus": 200,
+      "forbiddenETagSubstring": "-eink-",
+      "mustNotWriteOffloadCache": true,
+      "mustReturnOriginalBytes": true,
+      "name": "animated_gif",
+      "reason": "multi_frame_gif",
+      "requiredHeaders": {
+        "Cache-Control": "private, no-store",
+        "X-MA-Applied-Ops": "none",
+        "X-MA-Offload-Fallback": "1"
+      }
+    },
+    {
+      "expectedStatus": 200,
+      "forbiddenETagSubstring": "-eink-",
+      "mustNotWriteOffloadCache": true,
+      "mustReturnOriginalBytes": true,
+      "name": "animated_webp",
+      "reason": "animated_webp",
+      "requiredHeaders": {
+        "Cache-Control": "private, no-store",
+        "X-MA-Applied-Ops": "none",
+        "X-MA-Offload-Fallback": "1"
+      }
+    },
+    {
+      "expectedStatus": 200,
+      "forbiddenETagSubstring": "-eink-",
+      "mustNotWriteOffloadCache": true,
+      "mustReturnOriginalBytes": true,
+      "name": "queue_timeout",
+      "reason": "transcode_queue_timeout",
+      "requiredHeaders": {
+        "Cache-Control": "private, no-store",
+        "X-MA-Applied-Ops": "none",
+        "X-MA-Offload-Fallback": "1"
+      }
+    }
+  ]
+}

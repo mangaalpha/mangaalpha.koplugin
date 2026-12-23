@@ -1,0 +1,168 @@
+{
+  "cases": [
+    {
+      "endpoint": "/opds/v1.2/books/{bookId}/pages/0",
+      "expectGrayscaleNonInterlacedPng": true,
+      "expectedContentType": "image/png",
+      "expectedHeaders": {
+        "X-MA-Applied-Ops": "cropped,filtered,fitted,dithered",
+        "X-MA-Crop-Rect": "10,10,90,100",
+        "X-MA-Offload-Preset": "crisp_bw",
+        "X-MA-Orig-Size": "240x120",
+        "X-MA-Out-Size": "180x200"
+      },
+      "fixture": "spread_with_outer_and_gutter",
+      "name": "kobo_bw_crisp_split_gutter",
+      "query": "zero_based=true&updateProgress=false&eink=1&eink_preset=crisp_bw&part=left&crop=1&w=180&h=200"
+    },
+    {
+      "endpoint": "/opds/v1.2/books/{bookId}/pages/0",
+      "expectGrayscaleNonInterlacedPng": false,
+      "expectedContentType": "image/jpeg",
+      "expectedHeaders": {
+        "X-MA-Applied-Ops": "cropped",
+        "X-MA-Crop-Rect": "100,0,100,100",
+        "X-MA-Offload-Preset": "custom",
+        "X-MA-Orig-Size": "200x100",
+        "X-MA-Out-Size": "100x100"
+      },
+      "fixture": "fullbleed_spread",
+      "name": "fullbleed_spread_part_right",
+      "query": "zero_based=true&updateProgress=false&eink=1&eink_preset=custom&part=right&crop=0&gray=0&fmt=jpeg"
+    },
+    {
+      "endpoint": "/api/v1/books/{bookId}/pages/1",
+      "expectGrayscaleNonInterlacedPng": false,
+      "expectedContentType": "image/jpeg",
+      "expectedHeaders": {
+        "X-MA-Applied-Ops": "cropped,rotated,filtered,fitted",
+        "X-MA-Crop-Rect": "140,10,90,100",
+        "X-MA-Offload-Preset": "balanced",
+        "X-MA-Orig-Size": "240x120",
+        "X-MA-Out-Size": "200x180"
+      },
+      "fixture": "spread_with_outer_and_gutter",
+      "name": "landscape_rotate_90",
+      "query": "eink=1&eink_preset=balanced&part=right&crop=1&rotate=90&w=200&h=180"
+    },
+    {
+      "endpoint": "/opds/v1.2/books/{bookId}/pages/0",
+      "expectGrayscaleNonInterlacedPng": false,
+      "expectedContentType": "image/jpeg",
+      "expectedHeaders": {
+        "X-MA-Applied-Ops": "cropped,filtered,fitted",
+        "X-MA-Crop-Rect": "10,10,140,200",
+        "X-MA-Offload-Preset": "balanced",
+        "X-MA-Orig-Size": "160x220",
+        "X-MA-Out-Size": "140x200"
+      },
+      "fixture": "color_page",
+      "name": "color_kaleido_balanced_anti_rainbow",
+      "query": "zero_based=true&updateProgress=false&eink=1&eink_preset=balanced&gray=0&anti_rainbow=1&w=140&h=200"
+    },
+    {
+      "endpoint": "/opds/v1.2/books/{bookId}/pages/0",
+      "expectGrayscaleNonInterlacedPng": false,
+      "expectedContentType": "image/jpeg",
+      "expectedHeaders": {
+        "X-MA-Applied-Ops": "cropped,filtered",
+        "X-MA-Crop-Rect": "20,150,80,300",
+        "X-MA-Offload-Preset": "balanced",
+        "X-MA-Orig-Size": "120x600",
+        "X-MA-Out-Size": "80x300"
+      },
+      "fixture": "webtoon_strip",
+      "name": "webtoon_subrect_horizontal_crop",
+      "query": "zero_based=true&updateProgress=false&eink=1&eink_preset=balanced&subrect=0,0.25,1,0.5&part=right&crop=1"
+    },
+    {
+      "endpoint": "/api/v1/books/{bookId}/pages/1",
+      "expectGrayscaleNonInterlacedPng": false,
+      "expectedContentType": "image/jpeg",
+      "expectedHeaders": {
+        "X-MA-Applied-Ops": "cropped,filtered,fitted",
+        "X-MA-Crop-Rect": "10,10,140,200",
+        "X-MA-Offload-Preset": "fast",
+        "X-MA-Orig-Size": "160x220",
+        "X-MA-Out-Size": "140x200"
+      },
+      "fixture": "color_page",
+      "name": "android_eink_fast",
+      "query": "eink=1&eink_preset=fast&w=140&h=200"
+    }
+  ],
+  "presets": {
+    "balanced": {
+      "antiRainbow": false,
+      "autoLevels": true,
+      "crop": true,
+      "descreen": 20,
+      "dither": "none",
+      "effectiveMimeColor": "image/jpeg",
+      "effectiveMimeGray": "image/jpeg",
+      "fmt": "auto",
+      "gamma": 1,
+      "gray": true,
+      "invert": false,
+      "q": 85,
+      "resample": "catmullrom",
+      "usm": 25,
+      "usmR": 1,
+      "usmT": 4
+    },
+    "crisp_bw": {
+      "antiRainbow": false,
+      "autoLevels": true,
+      "crop": true,
+      "descreen": 40,
+      "dither": "floyd16",
+      "effectiveMimeColor": "image/jpeg",
+      "effectiveMimeGray": "image/png",
+      "fmt": "auto",
+      "gamma": 1,
+      "gray": true,
+      "invert": false,
+      "q": 85,
+      "resample": "lanczos3",
+      "usm": 35,
+      "usmR": 1,
+      "usmT": 4
+    },
+    "custom": {
+      "antiRainbow": false,
+      "autoLevels": false,
+      "crop": false,
+      "descreen": 0,
+      "dither": "none",
+      "effectiveMimeColor": "image/jpeg",
+      "effectiveMimeGray": "image/jpeg",
+      "fmt": "auto",
+      "gamma": 1,
+      "gray": true,
+      "invert": false,
+      "q": 85,
+      "resample": "catmullrom",
+      "usm": 0,
+      "usmR": 1,
+      "usmT": 4
+    },
+    "fast": {
+      "antiRainbow": false,
+      "autoLevels": true,
+      "crop": true,
+      "descreen": 0,
+      "dither": "none",
+      "effectiveMimeColor": "image/jpeg",
+      "effectiveMimeGray": "image/jpeg",
+      "fmt": "auto",
+      "gamma": 1,
+      "gray": true,
+      "invert": false,
+      "q": 82,
+      "resample": "catmullrom",
+      "usm": 0,
+      "usmR": 1,
+      "usmT": 4
+    }
+  }
+}

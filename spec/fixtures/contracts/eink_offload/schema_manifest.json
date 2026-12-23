@@ -1,0 +1,234 @@
+{
+  "contractVersion": "v1.2",
+  "einkOffloadV1": {
+    "appliedOpsTokens": [
+      "cropped",
+      "rotated",
+      "filtered",
+      "fitted",
+      "dithered"
+    ],
+    "dithers": [
+      "none",
+      "floyd16",
+      "bayer16"
+    ],
+    "endpoints": [
+      "/api/v1/books/{bookId}/pages/{pageNumber}",
+      "/opds/v1.2/books/{bookId}/pages/{pageNumber}"
+    ],
+    "envelopeMagic": "MAEINK01",
+    "fits": [
+      "contain",
+      "width",
+      "height",
+      "original"
+    ],
+    "formats": [
+      "auto",
+      "png",
+      "jpeg"
+    ],
+    "ignoredEndpoints": [
+      "/api/v1/books/{bookId}/pages/{pageNumber}/raw"
+    ],
+    "maxEdge": 3200,
+    "maxPixels": 40000000,
+    "ops": [
+      "crop",
+      "part",
+      "subrect",
+      "rotate",
+      "descreen",
+      "resample",
+      "usm",
+      "levels",
+      "gamma",
+      "invert",
+      "grayscale",
+      "anti_rainbow",
+      "dither"
+    ],
+    "parts": [
+      "full",
+      "left",
+      "right"
+    ],
+    "presets": [
+      "balanced",
+      "crisp_bw",
+      "fast",
+      "custom"
+    ],
+    "resamplers": [
+      "catmullrom",
+      "mitchell",
+      "lanczos3",
+      "area"
+    ],
+    "responseHeaders": [
+      "X-MA-Applied-Ops",
+      "X-MA-Orig-Size",
+      "X-MA-Crop-Rect",
+      "X-MA-Out-Size",
+      "X-MA-Offload-Preset",
+      "X-MA-Offload-Fallback"
+    ],
+    "rotates": [
+      0,
+      90,
+      180,
+      270
+    ],
+    "settingKey": "eink_server_offload_enabled",
+    "version": 1
+  },
+  "files": {
+    "auth_status_capabilities.golden.json": "6e742c25f2ea61507c855f3c3140c541e9c8ce29d376be18f39fcd027072765a",
+    "offload_fallback_headers.golden.json": "f6903d53187ac1b9e047a2d9a45405ce02e4e241015a88f37d620cf02695c18c",
+    "offload_presets_and_query.golden.json": "b9a03f1faa7cce712d131600bfc8221765d644132ff896620ba414fe83cb0ec9"
+  },
+  "koreaderSettings": {
+    "allowUnauthenticated": false,
+    "allowedPatterns": [
+      "^koreader\\.reader\\.global$",
+      "^koreader\\.reader\\.series\\.[a-zA-Z0-9_-]+$",
+      "^koreader\\.device\\.[a-zA-Z0-9._-]+$"
+    ],
+    "endpoint": "/api/v1/client-settings/user",
+    "forbiddenLocalOnlyFields": [
+      "api_key",
+      "proxy_mode",
+      "proxy_url",
+      "proxy_username",
+      "proxy_password",
+      "insecure_tls"
+    ],
+    "keyVectors": {
+      "invalid": [
+        {
+          "key": "koreader.other",
+          "name": "unknown_subspace",
+          "reason": "not_in_whitelist"
+        },
+        {
+          "key": "koreader.token",
+          "name": "sensitive_root_key",
+          "reason": "not_in_whitelist"
+        },
+        {
+          "key": "koreader.reader.global.extra",
+          "name": "global_extra_segment",
+          "reason": "not_in_whitelist"
+        },
+        {
+          "key": "koreader.reader.series.",
+          "name": "series_empty_suffix",
+          "reason": "empty_suffix"
+        },
+        {
+          "key": "koreader.reader.series.a/b",
+          "name": "series_slash",
+          "reason": "illegal_slash"
+        },
+        {
+          "key": "koreader.reader.series.a..b",
+          "name": "series_dotdot",
+          "reason": "illegal_dot"
+        },
+        {
+          "key": "koreader.reader.series.a b",
+          "name": "series_whitespace",
+          "reason": "illegal_whitespace"
+        },
+        {
+          "key": "koreader.device.",
+          "name": "device_empty_suffix",
+          "reason": "empty_suffix"
+        },
+        {
+          "key": "koreader.device..",
+          "name": "device_dotdot_only",
+          "reason": "path_traversal"
+        },
+        {
+          "key": "koreader.device.a..b",
+          "name": "device_dotdot_inner",
+          "reason": "path_traversal"
+        },
+        {
+          "key": "koreader.device.a/b",
+          "name": "device_slash",
+          "reason": "illegal_slash"
+        },
+        {
+          "key": "koreader.device.Kobo Aura ONE",
+          "name": "device_spaces",
+          "reason": "illegal_whitespace"
+        },
+        {
+          "key": " koreader.device.kobo_1",
+          "name": "leading_whitespace",
+          "reason": "illegal_whitespace"
+        }
+      ],
+      "valid": [
+        {
+          "key": "koreader.reader.global",
+          "name": "global"
+        },
+        {
+          "key": "koreader.reader.series.0A1B2C3D4E5F6",
+          "name": "series_tsid"
+        },
+        {
+          "key": "koreader.reader.series.s_token_password_1",
+          "name": "series_sensitive_word_exempt"
+        },
+        {
+          "key": "koreader.device.kobo_libra_2",
+          "name": "device_simple"
+        },
+        {
+          "key": "koreader.device.kobo.aura-v1_token",
+          "name": "device_dots_and_sensitive_word_exempt"
+        }
+      ]
+    },
+    "listEndpoint": "/api/v1/client-settings/user/list",
+    "maxKeyLength": 256,
+    "maxValueBytes": 8192
+  },
+  "requiredFields": {
+    "auth_status_capabilities.golden.json": [
+      "authenticatedApiKey.authenticated",
+      "authenticatedApiKey.capabilities.eink_offload_v1.applied_ops_tokens",
+      "authenticatedApiKey.capabilities.eink_offload_v1.dithers",
+      "authenticatedApiKey.capabilities.eink_offload_v1.enabled",
+      "authenticatedApiKey.capabilities.eink_offload_v1.endpoints",
+      "authenticatedApiKey.capabilities.eink_offload_v1.formats",
+      "authenticatedApiKey.capabilities.eink_offload_v1.max_edge",
+      "authenticatedApiKey.capabilities.eink_offload_v1.max_pixels",
+      "authenticatedApiKey.capabilities.eink_offload_v1.ops",
+      "authenticatedApiKey.capabilities.eink_offload_v1.presets",
+      "authenticatedApiKey.capabilities.eink_offload_v1.resamplers",
+      "authenticatedApiKey.capabilities.eink_offload_v1.version",
+      "authenticatedApiKey.capabilities.koreader_settings",
+      "authenticatedOffloadDisabled.capabilities.eink_offload_v1.enabled",
+      "authenticatedSession.capabilities.eink_offload_v1.enabled",
+      "unauthenticated.authenticated",
+      "unauthenticated.forbiddenFields"
+    ],
+    "offload_fallback_headers.golden.json": [
+      "cases"
+    ],
+    "offload_presets_and_query.golden.json": [
+      "cases",
+      "presets.balanced",
+      "presets.crisp_bw",
+      "presets.custom",
+      "presets.fast"
+    ]
+  },
+  "schemaVersion": "1.2"
+}

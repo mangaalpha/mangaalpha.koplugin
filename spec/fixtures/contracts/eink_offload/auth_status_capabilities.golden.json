@@ -1,0 +1,210 @@
+{
+  "authenticatedApiKey": {
+    "authenticated": true,
+    "capabilities": {
+      "eink_offload_v1": {
+        "applied_ops_tokens": [
+          "cropped",
+          "rotated",
+          "filtered",
+          "fitted",
+          "dithered"
+        ],
+        "dithers": [
+          "none",
+          "floyd16",
+          "bayer16"
+        ],
+        "enabled": true,
+        "endpoints": [
+          "/api/v1/books/{bookId}/pages/{pageNumber}",
+          "/opds/v1.2/books/{bookId}/pages/{pageNumber}"
+        ],
+        "formats": [
+          "auto",
+          "png",
+          "jpeg"
+        ],
+        "max_edge": 3200,
+        "max_pixels": 40000000,
+        "ops": [
+          "crop",
+          "part",
+          "subrect",
+          "rotate",
+          "descreen",
+          "resample",
+          "usm",
+          "levels",
+          "gamma",
+          "invert",
+          "grayscale",
+          "anti_rainbow",
+          "dither"
+        ],
+        "presets": [
+          "balanced",
+          "crisp_bw",
+          "fast",
+          "custom"
+        ],
+        "resamplers": [
+          "catmullrom",
+          "mitchell",
+          "lanczos3",
+          "area"
+        ],
+        "version": 1
+      },
+      "koreader_settings": true
+    },
+    "claimed": true,
+    "isAdmin": false,
+    "method": "apikey",
+    "userId": "u_contract_reader",
+    "username": "contract-reader",
+    "version": "v0.0.0-contract"
+  },
+  "authenticatedOffloadDisabled": {
+    "authenticated": true,
+    "capabilities": {
+      "eink_offload_v1": {
+        "applied_ops_tokens": [
+          "cropped",
+          "rotated",
+          "filtered",
+          "fitted",
+          "dithered"
+        ],
+        "dithers": [
+          "none",
+          "floyd16",
+          "bayer16"
+        ],
+        "enabled": false,
+        "endpoints": [
+          "/api/v1/books/{bookId}/pages/{pageNumber}",
+          "/opds/v1.2/books/{bookId}/pages/{pageNumber}"
+        ],
+        "formats": [
+          "auto",
+          "png",
+          "jpeg"
+        ],
+        "max_edge": 3200,
+        "max_pixels": 40000000,
+        "ops": [
+          "crop",
+          "part",
+          "subrect",
+          "rotate",
+          "descreen",
+          "resample",
+          "usm",
+          "levels",
+          "gamma",
+          "invert",
+          "grayscale",
+          "anti_rainbow",
+          "dither"
+        ],
+        "presets": [
+          "balanced",
+          "crisp_bw",
+          "fast",
+          "custom"
+        ],
+        "resamplers": [
+          "catmullrom",
+          "mitchell",
+          "lanczos3",
+          "area"
+        ],
+        "version": 1
+      },
+      "koreader_settings": true
+    },
+    "claimed": true,
+    "isAdmin": true,
+    "method": "session",
+    "userId": "admin",
+    "username": "contract-owner",
+    "version": "v0.0.0-contract"
+  },
+  "authenticatedSession": {
+    "authenticated": true,
+    "capabilities": {
+      "eink_offload_v1": {
+        "applied_ops_tokens": [
+          "cropped",
+          "rotated",
+          "filtered",
+          "fitted",
+          "dithered"
+        ],
+        "dithers": [
+          "none",
+          "floyd16",
+          "bayer16"
+        ],
+        "enabled": true,
+        "endpoints": [
+          "/api/v1/books/{bookId}/pages/{pageNumber}",
+          "/opds/v1.2/books/{bookId}/pages/{pageNumber}"
+        ],
+        "formats": [
+          "auto",
+          "png",
+          "jpeg"
+        ],
+        "max_edge": 3200,
+        "max_pixels": 40000000,
+        "ops": [
+          "crop",
+          "part",
+          "subrect",
+          "rotate",
+          "descreen",
+          "resample",
+          "usm",
+          "levels",
+          "gamma",
+          "invert",
+          "grayscale",
+          "anti_rainbow",
+          "dither"
+        ],
+        "presets": [
+          "balanced",
+          "crisp_bw",
+          "fast",
+          "custom"
+        ],
+        "resamplers": [
+          "catmullrom",
+          "mitchell",
+          "lanczos3",
+          "area"
+        ],
+        "version": 1
+      },
+      "koreader_settings": true
+    },
+    "claimed": true,
+    "isAdmin": true,
+    "method": "session",
+    "userId": "admin",
+    "username": "contract-owner",
+    "version": "v0.0.0-contract"
+  },
+  "unauthenticated": {
+    "authenticated": false,
+    "claimed": true,
+    "forbiddenFields": [
+      "capabilities",
+      "version",
+      "codename",
+      "codenameQuote"
+    ]
+  }
+}
