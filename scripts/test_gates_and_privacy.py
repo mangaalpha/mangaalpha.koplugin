@@ -1721,6 +1721,138 @@ class TestVerifyInvariantsAndReleaseNotesLock(unittest.TestCase):
         self.assertIn("Lock 3", res_empty.stderr)
         self.assertIn("empty", res_empty.stderr)
 
+    def test_capacity_90pct_soft_warnings_and_hard_blocks(self) -> None:
+        # 1. 1,650-line production .lua -> non-blocking [capacity-90pct] warning, rc == 0, ok == True
+        prod_warn_file = self.repo / "ui" / "near_cap_panel.lua"
+        _write(
+            prod_warn_file,
+            "-- INVARIANT(§1.1)\n" + "\n".join(f"-- P{i}" for i in range(1648)) + "\nreturn {}\n",
+        )
+        res_pw_cli = self._run_verify_invariants()
+        self.assertEqual(res_pw_cli.returncode, 0, res_pw_cli.stderr)
+        self.assertIn("WARN: [capacity-90pct]", res_pw_cli.stderr)
+        self.assertIn("ui/near_cap_panel.lua", res_pw_cli.stderr)
+        self.assertIn("warnings=1", res_pw_cli.stdout)
+
+        res_pw_json = self._run_verify_invariants("--json")
+        self.assertEqual(res_pw_json.returncode, 0, res_pw_json.stderr)
+        data_pw = json.loads(res_pw_json.stdout)
+        self.assertTrue(data_pw["ok"])
+        self.assertEqual(data_pw["errors"], [])
+        self.assertEqual(len(data_pw["warnings"]), 1)
+        self.assertIn("[capacity-90pct]", data_pw["warnings"][0])
+        prod_warn_file.unlink()
+
+        # 2. 1,801-line production .lua -> hard [line-limit] block, rc == 1
+        prod_hard_file = self.repo / "ui" / "over_cap_panel.lua"
+        _write(
+            prod_hard_file,
+            "-- INVARIANT(§1.1)\n" + "\n".join(f"-- P{i}" for i in range(1799)) + "\nreturn {}\n",
+        )
+        res_ph = self._run_verify_invariants()
+        self.assertEqual(res_ph.returncode, 1)
+        self.assertIn("[line-limit]", res_ph.stderr)
+        self.assertIn("ui/over_cap_panel.lua", res_ph.stderr)
+        prod_hard_file.unlink()
+
+        # 3. 1,850-line spec .lua -> non-blocking [capacity-90pct] warning, rc == 0
+        spec_warn_file = self.repo / "spec" / "near_cap_spec.lua"
+        _write(
+            spec_warn_file,
+            "\n".join(f"-- S{i}" for i in range(1850)) + "\n",
+        )
+        res_sw = self._run_verify_invariants("--json")
+        self.assertEqual(res_sw.returncode, 0, res_sw.stderr)
+        data_sw = json.loads(res_sw.stdout)
+        self.assertTrue(data_sw["ok"])
+        self.assertEqual(len(data_sw["warnings"]), 1)
+        self.assertIn("[capacity-90pct]", data_sw["warnings"][0])
+        self.assertIn("spec/near_cap_spec.lua", data_sw["warnings"][0])
+        spec_warn_file.unlink()
+
+    def test_invariants_doc_size_single_and_sharded_limits_and_90pct_warnings(self) -> None:
+        # Helper producing clean non-bullet filler lines to avoid triggering [bullet-size] or [section-size]
+        def pad_lines(target_bytes: int) -> str:
+            line = "Filler prose line for document byte budget verification 0123456789.\n"
+            repeats = (target_bytes // len(line)) + 1
+            return (line * repeats)[:target_bytes] + "\n"
+
+        # 1. Single-file mode: > 7,200 B (90% of 8,000 B) -> soft warning, rc == 0; > 8,000 B -> [doc-size], rc == 1
+        _write(
+            self.repo / "docs" / "INVARIANTS.md",
+            "# Invariants\n\n" + pad_lines(7300) + "\n### 1.1 Explicit Resource Free\n- Always free buffers.\n",
+        )
+        res_single_warn = self._run_verify_invariants("--json")
+        self.assertEqual(res_single_warn.returncode, 0, res_single_warn.stderr)
+        d_sw = json.loads(res_single_warn.stdout)
+        self.assertTrue(d_sw["ok"])
+        self.assertTrue(any("[capacity-90pct]" in w and "docs/INVARIANTS.md" in w for w in d_sw["warnings"]))
+
+        _write(
+            self.repo / "docs" / "INVARIANTS.md",
+            "# Invariants\n\n" + pad_lines(8100) + "\n### 1.1 Explicit Resource Free\n- Always free buffers.\n",
+        )
+        res_single_over = self._run_verify_invariants()
+        self.assertEqual(res_single_over.returncode, 1)
+        self.assertIn("[doc-size]", res_single_over.stderr)
+        self.assertIn("docs/INVARIANTS.md", res_single_over.stderr)
+
+        # 2. Sharded mode: master <= 24,000 B, shard <= 40,960 B; test > 90% warnings & > 100% hard blocks
+        shard_path = self.repo / "docs" / "invariants" / "01-runtime.md"
+        _write(self.repo / "docs" / "INVARIANTS.md", "# Invariants Routing\n\n- Route to shard.\n")
+        _write(shard_path, "# Runtime Shard\n\n### 1.1 Explicit Resource Free\n- Always free buffers.\n")
+        res_sharded_ok = self._run_verify_invariants("--json")
+        self.assertEqual(res_sharded_ok.returncode, 0, res_sharded_ok.stderr)
+        self.assertEqual(json.loads(res_sharded_ok.stdout)["warnings"], [])
+
+        # Sharded master > 21,600 B (90% of 24,000 B) -> soft warning, rc == 0
+        _write(self.repo / "docs" / "INVARIANTS.md", "# Invariants Routing\n\n" + pad_lines(22000))
+        res_mw = self._run_verify_invariants("--json")
+        self.assertEqual(res_mw.returncode, 0, res_mw.stderr)
+        d_mw = json.loads(res_mw.stdout)
+        self.assertTrue(d_mw["ok"])
+        self.assertTrue(any("[capacity-90pct]" in w and "docs/INVARIANTS.md" in w for w in d_mw["warnings"]))
+
+        # Sharded master > 24,000 B -> hard block [doc-size], rc == 1
+        _write(self.repo / "docs" / "INVARIANTS.md", "# Invariants Routing\n\n" + pad_lines(24200))
+        res_mo = self._run_verify_invariants()
+        self.assertEqual(res_mo.returncode, 1)
+        self.assertIn("[doc-size]", res_mo.stderr)
+        self.assertIn("docs/INVARIANTS.md", res_mo.stderr)
+
+        # Reset master; test shard > 36,864 B (90% of 40,960 B) -> soft warning, rc == 0
+        _write(self.repo / "docs" / "INVARIANTS.md", "# Invariants Routing\n\n- Route to shard.\n")
+        _write(
+            shard_path,
+            "# Runtime Shard\n\n" + pad_lines(37200) + "\n### 1.1 Explicit Resource Free\n- Always free buffers.\n",
+        )
+        res_shw = self._run_verify_invariants("--json")
+        self.assertEqual(res_shw.returncode, 0, res_shw.stderr)
+        d_shw = json.loads(res_shw.stdout)
+        self.assertTrue(d_shw["ok"])
+        self.assertTrue(any("[capacity-90pct]" in w and "01-runtime.md" in w for w in d_shw["warnings"]))
+
+        # Shard > 40,960 B -> hard block [doc-size], rc == 1
+        _write(
+            shard_path,
+            "# Runtime Shard\n\n" + pad_lines(41100) + "\n### 1.1 Explicit Resource Free\n- Always free buffers.\n",
+        )
+        res_sho = self._run_verify_invariants()
+        self.assertEqual(res_sho.returncode, 1)
+        self.assertIn("[doc-size]", res_sho.stderr)
+        self.assertIn("01-runtime.md", res_sho.stderr)
+
+        # Section > 7,650 B (90% of 8,500 B) -> soft warning, rc == 0
+        _write(
+            shard_path,
+            "# Runtime Shard\n\n### 1.1 Explicit Resource Free\n- Always free buffers.\n\n" + pad_lines(7800),
+        )
+        res_secw = self._run_verify_invariants("--json")
+        self.assertEqual(res_secw.returncode, 0, res_secw.stderr)
+        d_secw = json.loads(res_secw.stdout)
+        self.assertTrue(d_secw["ok"])
+        self.assertTrue(any("[capacity-90pct]" in w and "### 1.1" in w for w in d_secw["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

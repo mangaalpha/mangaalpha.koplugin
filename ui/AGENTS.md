@@ -6,11 +6,11 @@
 
 | 模块 | 职责与边界 |
 | :--- | :--- |
-| `eink_shell.lua` | `EinkShell` 主类、筛选持久化、黑夜极性/远程翻页绑定、6-Tab 内嵌 `SettingsView` 布局与退出清理 |
+| `eink_shell.lua` / `shell_subviews.lua` | `EinkShell` 主类、筛选持久化、黑夜极性/远程翻页绑定与退出清理；配对向导装配、第 6 Tab 内嵌 `SettingsView`、顶栏状态栏与子筛选栏混入 |
 | `shell_fallbacks.lua` | 通用工具函数与离线无头兜底组件（`FallbackTheme` / `Widgets` / `Coalescer` / `StaticGrid` / `PagerBar` / `ModalSheet`） |
 | `shell_catalog_io.lua` | 在途请求取消与封面 `Blitbuffer` 显式释放、列表归一化/分页、离线重连、5-Tab/书库数据拉取、冷封面磁盘缓存与子视图跳转混入 |
 | `detail_view.lua` / `detail_helpers.lua` | 作品详情控制器、多版本与分卷加载（含 `req_page_size` 竞态自愈与远程翻页）；纯工具、`StatusBarWidget`、封面零拷贝补偿与组件拼装 |
-| `settings_view.lua` / `settings_blocks.lua` | 6-Tab 内嵌设置主控制器（含顶行常驻 `[搜索漫画]`/`[退出 MangaAlpha]`、零滚动分页、`mangaalpha.txt` 导入、NickelMenu 装卸）；脱敏与三子栏块构造 |
+| `settings_view.lua` / `settings_actions.lua` / `settings_blocks.lua` | 6-Tab 内嵌设置主控制器与零滚动分页；代理保存/探活、设备偏好/卸载写盘与登出/清缓存/诊断上传动作混入；脱敏与三子栏块构造 |
 | `modal_sheet.lua` / `bottom_sheet.lua` | `paginateBlocks`、`MonoDialog` 双线框弹窗与 4 大工厂；`MonoBottomSheet` 定高零滚动底置抽屉与物理键翻页 |
 | `theme.lua` / `mono_controls.lua` | 双环境宿主加载器、1-bit `0dp` 极性色板/边框常量、离线几何焦点基类与物理英寸度量；`MonoButton`/`Chip`/`ToggleRow`/`Stepper`/`Header`/`Divider` 六大控件 |
 | `widgets.lua` / `setup_login_view.lua` | 静态翻页封面网格（`prefer_min_rows = 2`）、分页栏与 `200/450ms` 封面合批刷屏；首次配对页（`mangaalpha.txt` 导入 / 换签 / 密钥 / 网络代理配置） |

@@ -14,11 +14,13 @@ the Free Software Foundation, either version 3 of the License, or
 Long-lived streaming comic reader facade (`StreamReader` / `MangaReader`):
 - Preserves locked AT-04 / AT-05 threshold literals and 100% backward-compatible
   re-exports of pure functions from `reader/render_slots.lua`.
-- Mixes two-layer caching, prefetch, Wi-Fi keepalive/reconnect, screensaver
-  cover sync, manifest/lazy-probe pipeline, 10s atomic progress outbox, 423
-  unlock, and admin set-cover from `reader/reader_session_io.lua`.
-- Owns `MangaReader` main lifecycle, slot navigation, quadrant zoom, in-place
-  flashless `switchVolume`, input/hardware-key dispatch, zero-composite direct
+- Mixes two-layer caching, prefetch, Wi-Fi keepalive/reconnect, manifest &
+  lazy-probe pipeline, progress/screensaver/unlock/set-cover from
+  `reader/reader_session_io.lua` (and `reader/reader_progress_and_covers.lua`),
+  and remote-control & quadrant-zoom rendering from
+  `reader/reader_remote_and_zoom.lua`.
+- Owns `MangaReader` main lifecycle, slot navigation, in-place flashless
+  `switchVolume`, input/hardware-key dispatch, zero-composite direct
   side-by-side dual-page `paintTo` (including loading/reconnect/error panels),
   and strict teardown (closing `quadrant_zoom` before freeing parent buffers).
 --]]--
@@ -29,12 +31,7 @@ local Theme = require("ui.theme")
 local Storage = require("storage")
 local RenderSlots = require("reader.render_slots")
 local ReaderSessionIO = require("reader.reader_session_io")
-local RemoteControl = Theme.safeRequire("remote_control")
-
-local gettext_mod = Theme.safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
-    return s
-end
+local ReaderRemoteAndZoom = require("reader.reader_remote_and_zoom")
 
 local StreamReader = {}
 
@@ -451,101 +448,6 @@ function MangaReader:init()
     self:_syncScreensaverCover()
 end
 
-function MangaReader:_isRemoteControlEnabled()
-    if type(self.remote_control_enabled) == "boolean" then
-        return self.remote_control_enabled
-    end
-    if self.storage and type(self.storage.loadConfig) == "function" then
-        local ok, cfg = pcall(self.storage.loadConfig, self.storage_opts)
-        if ok and type(cfg) == "table" and type(cfg.plugin) == "table" then
-            return cfg.plugin.remote_control_enabled == true
-        end
-    end
-    return false
-end
-
-function MangaReader:_bindRemoteControl()
-    if type(RemoteControl) ~= "table" or type(RemoteControl.bindView) ~= "function" then
-        return
-    end
-    local function hasOpenTransition(reader)
-        return reader.chrome ~= nil
-            and type(reader.chrome.active_transition_dialog) == "table"
-            and not reader.chrome.active_transition_dialog._closed
-    end
-    local function stepTurn(reader, is_next)
-        if not reader.manifest or type(reader.slots) ~= "table" or #reader.slots == 0
-            or hasOpenTransition(reader) then
-            return false
-        end
-        local prev_bid = reader:getBookId()
-        local at_boundary, ok
-        if is_next then
-            at_boundary = reader.current_slot_index >= #reader.slots
-            ok = reader:nextSlot()
-        else
-            at_boundary = reader.current_slot_index <= 1
-            ok = reader:prevSlot()
-        end
-        if at_boundary or ok == false or reader:getBookId() ~= prev_bid or hasOpenTransition(reader) then
-            return false
-        end
-        return true
-    end
-    RemoteControl.bindView(self, {
-        is_enabled = function(reader)
-            return reader:_isRemoteControlEnabled()
-        end,
-        on_before_turn = function(reader)
-            if reader._zoom_active then
-                reader:exitZoomMode()
-            end
-        end,
-        on_next = function(reader)
-            return stepTurn(reader, true)
-        end,
-        on_prev = function(reader)
-            return stepTurn(reader, false)
-        end,
-        on_goto_view = function(idx, reader)
-            reader:goToSlot(idx)
-        end,
-        on_goto_page = function(page, reader)
-            reader:goToPage(page)
-        end,
-        on_full_refresh = function(reader)
-            local gov = reader.swipe_governor or reader.governor
-            if type(gov) == "table" then
-                if type(gov.onFullRefresh) == "function" then
-                    pcall(gov.onFullRefresh, gov)
-                elseif type(gov.resetGhosting) == "function" then
-                    pcall(gov.resetGhosting, gov)
-                elseif type(gov.reset) == "function" then
-                    pcall(gov.reset, gov)
-                end
-            end
-        end,
-        on_set_rotation = function(mode, reader)
-            reader._applied_rotation_mode = mode
-            local m = reader:getScreenMetrics()
-            reader.dimen = Theme.newGeom(0, 0, m.w, m.h)
-            local cur_slot = reader:getCurrentSlot()
-            local anchor_page = cur_slot and cur_slot.progress_page or 1
-            reader:_clearDecodedStash()
-            if type(reader.rebuildSlots) == "function" and type(reader.manifest) == "table" then
-                reader:rebuildSlots(anchor_page, false)
-            end
-            if reader.chrome and type(reader.chrome.syncFromReader) == "function" then
-                reader.chrome:syncFromReader()
-            end
-            if type(reader.loadCurrentSlot) == "function" and #reader.slots > 0 then
-                reader:loadCurrentSlot({ skip_swipe = true })
-            end
-            reader:_markDirty("full")
-        end,
-    })
-end
-
 -- Q3A: Night mode toggle repaints full screen on nextTick without clearing decoded_stash or swallowing the event.
 function MangaReader:_scheduleNightModeRepaint()
     if self._closed then
@@ -945,203 +847,6 @@ function MangaReader:prevVolume(opts)
     return self:switchVolume(prev_book, prev_idx, opts)
 end
 
-function MangaReader:isQuadrantZoomActive()
-    return self._zoom_active == true
-end
-
--- Explicitly free cached upscaled quadrant-zoom Blitbuffer on every change/exit.
-function MangaReader:_releaseZoomScaledBuffer()
-    if type(self._zoom_scaled_bb) ~= "nil" then
-        Theme.safeFree(self._zoom_scaled_bb)
-        self._zoom_scaled_bb = nil
-    end
-    self._zoom_scaled_src = nil
-    self._zoom_scaled_key = nil
-end
-
-function MangaReader:enterQuadrantZoom(start_index)
-    if not self.quadrant_zoom or type(self.quadrant_zoom.openQuadrant) ~= "function" then
-        return false
-    end
-    local slot = self:getCurrentSlot()
-    if not slot or not slot.items or not slot.items[1] then
-        return false
-    end
-    local gen = self:getRenderProfileGen()
-    local entry = self:_getDecodedStash(self:getBookId(), H.slotItemCacheKey(slot, slot.items[1]), gen)
-    if not entry or type(entry.bb) == "nil" or entry.bb == false then
-        return false
-    end
-    self:_releaseZoomScaledBuffer()
-    local eff = self:getEffectiveSettings()
-    local is_rtl = StreamReader.isRtl(eff)
-    self.quadrant_zoom:openQuadrant(entry.bb, start_index or 1, {
-        rtl = is_rtl,
-        is_rtl = is_rtl,
-        screen = self.screen,
-    })
-    self._zoom_active = true
-    self._zoom_parent_bb = entry.bb
-    if self.chrome and type(self.chrome.syncFromReader) == "function" then
-        self.chrome:syncFromReader()
-    end
-    self:_setDirty("partial")
-    return true
-end
-
-function MangaReader:panQuadrantZoom(dx, dy)
-    if not self._zoom_active or not self.quadrant_zoom or type(self.quadrant_zoom.panBy) ~= "function" then
-        return false
-    end
-    self:_releaseZoomScaledBuffer()
-    self.quadrant_zoom:panBy(dx, dy)
-    self:_setDirty("partial")
-    return true
-end
-
-function MangaReader:zoomQuadrantBy(factor)
-    if not self._zoom_active or not self.quadrant_zoom or type(self.quadrant_zoom.zoomBy) ~= "function" then
-        return false
-    end
-    self:_releaseZoomScaledBuffer()
-    self.quadrant_zoom:zoomBy(factor)
-    self:_setDirty("partial")
-    return true
-end
-
-function MangaReader:upgradeZoomToRaw(cb)
-    if not self._zoom_active or not self.quadrant_zoom
-        or type(self.quadrant_zoom.upgradeToRaw) ~= "function" then
-        if type(cb) == "function" then
-            cb(false, "zoom_not_active")
-        end
-        return false
-    end
-    local slot = self:getCurrentSlot()
-    if not slot then
-        if type(cb) == "function" then
-            cb(false, "page_source_unavailable")
-        end
-        return false
-    end
-
-    local book_id = self:getBookId()
-    local page_num = slot.progress_page
-    local seq = self._load_seq
-    local item = slot.items[1] or { page = page_num }
-    local eff = self:getEffectiveSettings()
-    local metrics = self:getScreenMetrics()
-    local want_color = H.isColorScreen(self.device) and (eff.grayscale_mode ~= true)
-    local gen = self:getRenderProfileGen()
-    local stash_entry = self:_getDecodedStash(book_id, H.slotItemCacheKey(slot, item), gen)
-    local stash_meta = (stash_entry and type(stash_entry.meta) == "table") and stash_entry.meta or {}
-    local decode_opts = self:_buildDecodeOpts(slot, item, stash_meta)
-    local rotate_deg = stash_meta.rotate_deg
-    if rotate_deg == nil then
-        rotate_deg = decode_opts.rotate_deg or 0
-    end
-    local source_meta = {
-        half_rect = stash_meta.half_rect or decode_opts.half_rect,
-        strip_crop_rect = stash_meta.strip_crop_rect or decode_opts.crop_rect,
-        orig_crop_rect = stash_meta.orig_crop_rect,
-        crop_rect = stash_meta.crop_rect,
-        auto_crop_rect = stash_meta.auto_crop_rect,
-        orig_w = stash_meta.orig_w,
-        orig_h = stash_meta.orig_h,
-        used_lowmem = stash_meta.used_lowmem,
-        rotate_deg = rotate_deg,
-    }
-
-    local function applyRawBytes(raw_bytes)
-        local orig_w, orig_h = 0, 0
-        if self.image_pipeline and type(self.image_pipeline.probeDimensions) == "function" then
-            local pok, pw, ph = pcall(self.image_pipeline.probeDimensions, raw_bytes)
-            if pok and type(pw) == "number" and type(ph) == "number" and pw > 0 and ph > 0 then
-                orig_w, orig_h = pw, ph
-            end
-        end
-        if orig_w <= 0 or orig_h <= 0 then
-            orig_w = tonumber(stash_meta.orig_w) or tonumber(item.width) or 0
-            orig_h = tonumber(stash_meta.orig_h) or tonumber(item.height) or 0
-        end
-        self:_releaseZoomScaledBuffer()
-        self.quadrant_zoom:upgradeToRaw(raw_bytes, orig_w, orig_h, {
-            max_w = metrics.w,
-            max_h = metrics.h,
-            levels = decode_opts.levels,
-            rotate_deg = rotate_deg,
-            source_meta = source_meta,
-            is_high_ram = self.ram_tier.is_high_ram,
-            is_ultra_low_ram = self.ram_tier.is_ultra_low_ram == true,
-            ram_tier = self.ram_tier.tier,
-            lowmem_output_bytes = self.ram_tier.lowmem_output_bytes,
-            lowmem_work_max_bytes = self.ram_tier.lowmem_work_max_bytes,
-            want_color = want_color,
-            device = self.device,
-        })
-        self:_setDirty("partial")
-        if type(cb) == "function" then
-            cb(true)
-        end
-    end
-
-    if not self.page_source or type(self.page_source.fetchSlotBytes) ~= "function" then
-        local cached = self:_getRawCache(book_id, page_num)
-        if cached and type(cached.bytes) == "string" and #cached.bytes > 0 then
-            applyRawBytes(cached.bytes)
-            return true
-        end
-        if type(cb) == "function" then
-            cb(false, "page_source_unavailable")
-        end
-        return false
-    end
-
-    local raw_item = {
-        page = page_num,
-        raw = true,
-        lane = "interactive",
-    }
-    self.page_source:fetchSlotBytes(book_id, raw_item, { bypass_low_bw = true, lane = "interactive" },
-        function(ok, raw_bytes, _meta, err)
-            if self._closed or seq ~= self._load_seq or not self._zoom_active then
-                if type(cb) == "function" then
-                    cb(false, "stale_or_closed")
-                end
-                return
-            end
-            if not ok or type(raw_bytes) ~= "string" then
-                local cached = self:_getRawCache(book_id, page_num)
-                if cached and type(cached.bytes) == "string" and #cached.bytes > 0 then
-                    applyRawBytes(cached.bytes)
-                    return
-                end
-                if type(cb) == "function" then
-                    cb(false, err or "raw_fetch_failed")
-                end
-                return
-            end
-            applyRawBytes(raw_bytes)
-        end)
-    return true
-end
-
-function MangaReader:exitQuadrantZoom()
-    -- Free cached upscaled zoom buffer before releasing viewport/HD handles.
-    self:_releaseZoomScaledBuffer()
-    if self._zoom_active and self.quadrant_zoom and type(self.quadrant_zoom.close) == "function" then
-        pcall(self.quadrant_zoom.close, self.quadrant_zoom)
-    end
-    self._zoom_active = false
-    self._zoom_parent_bb = nil
-    if self.chrome and type(self.chrome.syncFromReader) == "function" then
-        self.chrome:syncFromReader()
-    end
-    return true
-end
-
-MangaReader.exitZoomMode = MangaReader.exitQuadrantZoom
-
 function MangaReader:triggerFullRefresh()
     if self.swipe_governor and type(self.swipe_governor.resetGhosting) == "function" then
         pcall(self.swipe_governor.resetGhosting, self.swipe_governor)
@@ -1465,126 +1170,6 @@ function MangaReader:_blitCentered(target_bb, src_bb, box_x, box_y, box_w, box_h
     }
 end
 
-function MangaReader:_scaleZoomBlitbuffer(qbb, target_w, target_h)
-    if type(qbb) == "nil" or qbb == false then
-        return nil
-    end
-    if type(qbb) == "table" and type(qbb.scale) == "function" then
-        local ok_sc, scaled = pcall(qbb.scale, qbb, target_w, target_h)
-        if ok_sc and type(scaled) ~= "nil" and scaled ~= false then
-            return scaled
-        end
-    end
-    if self.image_pipeline and type(self.image_pipeline.scaleBlitbufferCopy) == "function" then
-        local has_backing = (type(qbb) == "cdata") or (type(qbb) == "table" and type(qbb.data) ~= "nil")
-        if has_backing then
-            local ok_sc, scaled = pcall(self.image_pipeline.scaleBlitbufferCopy, qbb, target_w, target_h)
-            if ok_sc and type(scaled) ~= "nil" and scaled ~= false then
-                return scaled
-            end
-        end
-    end
-    local scale_fn = Theme.getMethod(qbb, "scale")
-    if scale_fn then
-        local ok_sc, scaled = pcall(scale_fn, qbb, target_w, target_h)
-        if ok_sc and type(scaled) ~= "nil" and scaled ~= false then
-            return scaled
-        end
-    end
-    -- Offline minimal-mock fallback when test Blitbuffer lacks :scale() and raw data.
-    if type(qbb) == "table" then
-        local ok_bpp, bpp = H.safeInvoke(qbb, "getBpp")
-        local mock_scaled = {
-            w = target_w,
-            h = target_h,
-            bpp = (ok_bpp and tonumber(bpp)) or tonumber(qbb.bpp) or 8,
-            tag = "zoom_scaled_" .. tostring(target_w) .. "x" .. tostring(target_h),
-            free_count = 0,
-            freed = false,
-            scaled_from = qbb,
-        }
-        function mock_scaled.getWidth(s) return s.w end
-        function mock_scaled.getHeight(s) return s.h end
-        function mock_scaled.getBpp(s) return s.bpp end
-        function mock_scaled.free(s)
-            s.free_count = s.free_count + 1
-            s.freed = true
-        end
-        return mock_scaled
-    end
-    return nil
-end
-
-function MangaReader:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h)
-    local rx, ry, rw, rh = 0, 0, zw, zh
-    if self.quadrant_zoom and type(self.quadrant_zoom.getCurrentRect) == "function" then
-        local ok_r, r = pcall(self.quadrant_zoom.getCurrentRect, self.quadrant_zoom)
-        if ok_r and type(r) == "table" then
-            rx = tonumber(r.x) or 0
-            ry = tonumber(r.y) or 0
-            rw = tonumber(r.w) or zw
-            rh = tonumber(r.h) or zh
-        end
-    end
-    local is_hd = (self.quadrant_zoom and self.quadrant_zoom.is_hd == true) and "hd" or "vp"
-    return string.format("%s:%d,%d,%d,%d:%dx%d->%dx%d", is_hd, rx, ry, rw, rh, zw, zh, target_w, target_h)
-end
-
-function MangaReader:_paintZoomMode(bb, ox, oy, sw, sh)
-    local ok_q, qbb = pcall(self.quadrant_zoom.getCurrentBlitbuffer, self.quadrant_zoom)
-    if not ok_q or type(qbb) == "nil" or qbb == false then
-        return
-    end
-    local ok_w, raw_w = H.safeInvoke(qbb, "getWidth")
-    local ok_h, raw_h = H.safeInvoke(qbb, "getHeight")
-    local zw = (ok_w and tonumber(raw_w)) or (type(qbb) == "table" and tonumber(qbb.w)) or 0
-    local zh = (ok_h and tonumber(raw_h)) or (type(qbb) == "table" and tonumber(qbb.h)) or 0
-    if zw <= 0 or zh <= 0 then
-        return
-    end
-
-    -- Fit active quadrant/HD crop proportionally to screen so 56% viewports truly zoom (~1.78x)
-    -- instead of painting small with giant white margins, and oversized /raw crops never clip edges.
-    local scale = math.min(sw / zw, sh / zh)
-    local target_w = math.min(sw, math.max(1, math.floor(zw * scale + 0.5)))
-    local target_h = math.min(sh, math.max(1, math.floor(zh * scale + 0.5)))
-    local draw_bb = qbb
-
-    if target_w ~= zw or target_h ~= zh then
-        local cache_key = self:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h)
-        if type(self._zoom_scaled_bb) ~= "nil" and self._zoom_scaled_src == qbb
-            and self._zoom_scaled_key == cache_key then
-            draw_bb = self._zoom_scaled_bb
-        else
-            -- Explicitly free stale scaled zoom Blitbuffer before allocating replacement.
-            self:_releaseZoomScaledBuffer()
-            local scaled_bb = self:_scaleZoomBlitbuffer(qbb, target_w, target_h)
-            if type(scaled_bb) ~= "nil" and scaled_bb ~= false and scaled_bb ~= qbb then
-                self._zoom_scaled_bb = scaled_bb
-                self._zoom_scaled_src = qbb
-                self._zoom_scaled_key = cache_key
-                draw_bb = scaled_bb
-            end
-        end
-    else
-        self:_releaseZoomScaledBuffer()
-    end
-
-    local placed = self:_blitCentered(bb, draw_bb, ox, oy, sw, sh, "center")
-    if placed then
-        Theme.applyMediaInvertCompensation(bb, placed, self:_getScreen())
-    end
-    self._last_paint_layout = {
-        kind = "quadrant_zoom",
-        rect = placed,
-        src_w = zw,
-        src_h = zh,
-        scale = scale,
-        scaled = (draw_bb ~= qbb),
-        composite_allocated = false,
-    }
-end
-
 function MangaReader:_paintSlotStatusOverlay(bb, ox, oy, sw, sh, slot)
     local ChromeMod = Theme.safeRequire("reader.reader_chrome")
     if type(ChromeMod) == "table" and type(ChromeMod.paintSlotStatusOverlay) == "function" then
@@ -1768,6 +1353,14 @@ ReaderSessionIO.attach(MangaReader, {
     StreamReader = StreamReader,
     RenderSlots = RenderSlots,
     Storage = Storage,
+    Theme = Theme,
+    H = H,
+})
+
+-- Attach external remote-control binding & quadrant-zoom / raw-upgrade rendering mixin.
+ReaderRemoteAndZoom.attach(MangaReader, {
+    StreamReader = StreamReader,
+    RenderSlots = RenderSlots,
     Theme = Theme,
     H = H,
 })

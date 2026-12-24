@@ -6,14 +6,18 @@ and .github/workflows/ci.yml.
 
 Enforces four deterministic checks:
   1. Single-file line caps:
-     - Production .lua files (root *.lua, net/**, ui/**, reader/**, etc.): <= 1,800 lines.
-     - Test spec/**/*.lua files: <= 2,000 lines.
+     - Production .lua files (root *.lua, net/**, ui/**, reader/**, etc.): <= 1,800 lines
+       (non-blocking [capacity-90pct] soft warning above 90% = 1,620 lines).
+     - Test spec/**/*.lua files: <= 2,000 lines
+       (non-blocking [capacity-90pct] soft warning above 90% = 1,800 lines).
   2. INVARIANTS bidirectional ref-count GC & anti-bloat:
      - Every `-- INVARIANT(§X.Y)` in production .lua must resolve to an active `### X.Y`
        in docs/INVARIANTS.md (or docs/invariants/*.md) and never to docs/INVARIANTS_RETIRED.md.
      - Every active `### X.Y` must have ref_count >= 1 across production .lua (zero zombies).
      - Active/retired IDs must be disjoint; no duplicate `### X.Y`.
-     - Per-section UTF-8 <= 8,500 B; per-bullet (`^\\s*-\\s+`) UTF-8 <= 1,350 B.
+     - Single-file mode docs/INVARIANTS.md <= 8,000 B; sharded mode docs/INVARIANTS.md <= 24,000 B
+       and each docs/invariants/*.md <= 40,960 B ([doc-size]); non-blocking [capacity-90pct] above 90%.
+     - Per-section UTF-8 <= 8,500 B (soft warning > 90%); per-bullet (`^\\s*-\\s+`) UTF-8 <= 1,350 B.
      - No version numbers (v0.1.0) or temporary wave/review codenames (Wave-*, Rev*, Pro-*, WP*)
        in `##` / `###` headings.
   3. >= 300-line production .lua zero blind-spot:
@@ -41,6 +45,10 @@ DEFAULT_MAX_SPEC_LINES = 2000
 DEFAULT_BLIND_SPOT_MIN_LINES = 300
 DEFAULT_BULLET_MAX_BYTES = 1350
 DEFAULT_SECTION_MAX_BYTES = 8500
+DEFAULT_SINGLE_INVARIANTS_MAX_BYTES = 8000
+DEFAULT_MASTER_INVARIANTS_MAX_BYTES = 24000
+DEFAULT_SHARD_MAX_BYTES = 40960
+DEFAULT_CAPACITY_WARN_RATIO = 0.9
 DEFAULT_LONG_REGEX_MIN_CHARS = 300
 
 _SKIP_DIRS = frozenset({
@@ -243,8 +251,13 @@ def _parse_invariants_docs(
     *,
     bullet_max_bytes: int,
     section_max_bytes: int,
-) -> tuple[dict[str, dict[str, Any]], set[str], list[str]]:
+    single_invariants_max_bytes: int = DEFAULT_SINGLE_INVARIANTS_MAX_BYTES,
+    master_invariants_max_bytes: int = DEFAULT_MASTER_INVARIANTS_MAX_BYTES,
+    shard_max_bytes: int = DEFAULT_SHARD_MAX_BYTES,
+    capacity_warn_ratio: float = DEFAULT_CAPACITY_WARN_RATIO,
+) -> tuple[dict[str, dict[str, Any]], set[str], list[str], list[str]]:
     errors: list[str] = []
+    warnings: list[str] = []
     active_sections: dict[str, dict[str, Any]] = {}
     retired_ids: set[str] = set()
 
@@ -256,14 +269,34 @@ def _parse_invariants_docs(
         doc_paths.append(master)
 
     shards_dir = repo / "docs" / "invariants"
+    shard_paths: list[Path] = []
     if shards_dir.is_dir():
         for p in sorted(shards_dir.glob("*.md")):
-            if p.is_file() and p.resolve() != master.resolve():
+            if p.is_file() and (not master.is_file() or p.resolve() != master.resolve()):
+                shard_paths.append(p)
                 doc_paths.append(p)
+    is_sharded = len(shard_paths) > 0
 
     for md_path in doc_paths:
         rel = md_path.relative_to(repo).as_posix()
-        lines = md_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_text = md_path.read_text(encoding="utf-8", errors="replace")
+        doc_bytes = len(raw_text.encode("utf-8"))
+        if md_path == master:
+            doc_limit = master_invariants_max_bytes if is_sharded else single_invariants_max_bytes
+        else:
+            doc_limit = shard_max_bytes
+        if doc_limit > 0:
+            doc_warn_bytes = int(doc_limit * capacity_warn_ratio)
+            if doc_bytes > doc_limit:
+                errors.append(
+                    f"[doc-size] {rel} is {doc_bytes} B > {doc_limit} B"
+                )
+            elif doc_bytes > doc_warn_bytes:
+                warnings.append(
+                    f"[capacity-90pct] {rel} is {doc_bytes} B > {doc_warn_bytes} B (90% of {doc_limit} B)"
+                )
+
+        lines = raw_text.splitlines()
         in_fence = False
         fence_char = ""
         fence_len = 0
@@ -293,10 +326,17 @@ def _parse_invariants_docs(
                 return
             sec_bytes = len("\n".join(cur_sec_lines).encode("utf-8"))
             active_sections[cur_sec_id]["bytes"] = sec_bytes
-            if sec_bytes > section_max_bytes:
-                errors.append(
-                    f"[section-size] {rel}:L{cur_sec_start} ### {cur_sec_id} is {sec_bytes} B > {section_max_bytes} B"
-                )
+            if section_max_bytes > 0:
+                sec_warn_bytes = int(section_max_bytes * capacity_warn_ratio)
+                if sec_bytes > section_max_bytes:
+                    errors.append(
+                        f"[section-size] {rel}:L{cur_sec_start} ### {cur_sec_id} is {sec_bytes} B > {section_max_bytes} B"
+                    )
+                elif sec_bytes > sec_warn_bytes:
+                    warnings.append(
+                        f"[capacity-90pct] {rel}:L{cur_sec_start} ### {cur_sec_id} "
+                        f"is {sec_bytes} B > {sec_warn_bytes} B (90% of {section_max_bytes} B)"
+                    )
             cur_sec_id = None
             cur_sec_lines = []
 
@@ -391,7 +431,7 @@ def _parse_invariants_docs(
                         f"[retired-overlap] §{sec_id} appears in both docs/INVARIANTS_RETIRED.md:L{idx} and active {active_sections[sec_id]['file']}:L{active_sections[sec_id]['line']}"
                     )
 
-    return active_sections, retired_ids, errors
+    return active_sections, retired_ids, errors, warnings
 
 
 def _load_valid_seals(repo: Path) -> set[str]:
@@ -612,37 +652,59 @@ def verify_repo(
     blind_spot_min_lines: int = DEFAULT_BLIND_SPOT_MIN_LINES,
     bullet_max_bytes: int = DEFAULT_BULLET_MAX_BYTES,
     section_max_bytes: int = DEFAULT_SECTION_MAX_BYTES,
+    single_invariants_max_bytes: int = DEFAULT_SINGLE_INVARIANTS_MAX_BYTES,
+    master_invariants_max_bytes: int = DEFAULT_MASTER_INVARIANTS_MAX_BYTES,
+    shard_max_bytes: int = DEFAULT_SHARD_MAX_BYTES,
+    capacity_warn_ratio: float = DEFAULT_CAPACITY_WARN_RATIO,
     long_regex_min_chars: int = DEFAULT_LONG_REGEX_MIN_CHARS,
 ) -> dict[str, Any]:
     repo = repo.resolve()
     errors: list[str] = []
+    warnings: list[str] = []
 
     prod_files, spec_files = _collect_lua_files(repo)
 
-    # Check 1: Single-file line limits
+    # Check 1: Single-file line limits (+ non-blocking 90% capacity soft warnings)
     prod_line_counts: dict[str, int] = {}
+    prod_warn_lines = int(max_prod_lines * capacity_warn_ratio) if max_prod_lines > 0 else 0
     for fpath in prod_files:
         rel = fpath.relative_to(repo).as_posix()
         text = fpath.read_text(encoding="utf-8", errors="replace")
         lc = len(text.splitlines())
         prod_line_counts[rel] = lc
-        if max_prod_lines > 0 and lc > max_prod_lines:
-            errors.append(f"[line-limit] production file {rel} has {lc} lines > {max_prod_lines}")
+        if max_prod_lines > 0:
+            if lc > max_prod_lines:
+                errors.append(f"[line-limit] production file {rel} has {lc} lines > {max_prod_lines}")
+            elif lc > prod_warn_lines:
+                warnings.append(
+                    f"[capacity-90pct] production file {rel} has {lc} lines > {prod_warn_lines} (90% of {max_prod_lines})"
+                )
 
+    spec_warn_lines = int(max_spec_lines * capacity_warn_ratio) if max_spec_lines > 0 else 0
     for fpath in spec_files:
         rel = fpath.relative_to(repo).as_posix()
         text = fpath.read_text(encoding="utf-8", errors="replace")
         lc = len(text.splitlines())
-        if max_spec_lines > 0 and lc > max_spec_lines:
-            errors.append(f"[line-limit] spec file {rel} has {lc} lines > {max_spec_lines}")
+        if max_spec_lines > 0:
+            if lc > max_spec_lines:
+                errors.append(f"[line-limit] spec file {rel} has {lc} lines > {max_spec_lines}")
+            elif lc > spec_warn_lines:
+                warnings.append(
+                    f"[capacity-90pct] spec file {rel} has {lc} lines > {spec_warn_lines} (90% of {max_spec_lines})"
+                )
 
     # Check 2: INVARIANTS docs + bidirectional ref-count GC
-    active_sections, retired_ids, doc_errors = _parse_invariants_docs(
+    active_sections, retired_ids, doc_errors, doc_warnings = _parse_invariants_docs(
         repo,
         bullet_max_bytes=bullet_max_bytes,
         section_max_bytes=section_max_bytes,
+        single_invariants_max_bytes=single_invariants_max_bytes,
+        master_invariants_max_bytes=master_invariants_max_bytes,
+        shard_max_bytes=shard_max_bytes,
+        capacity_warn_ratio=capacity_warn_ratio,
     )
     errors.extend(doc_errors)
+    warnings.extend(doc_warnings)
 
     file_anchors: dict[str, set[str]] = {p.relative_to(repo).as_posix(): set() for p in prod_files}
     total_anchor_refs = 0
@@ -739,6 +801,7 @@ def verify_repo(
         "retired_sections": sorted(retired_ids),
         "anchor_refs": total_anchor_refs,
         "meta_version": meta_ver,
+        "warnings": warnings,
         "errors": errors,
     }
 
@@ -751,6 +814,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=str(default_repo), help="Repository root path")
     parser.add_argument("--max-prod-lines", type=int, default=DEFAULT_MAX_PROD_LINES)
     parser.add_argument("--max-spec-lines", type=int, default=DEFAULT_MAX_SPEC_LINES)
+    parser.add_argument("--single-invariants-max-bytes", type=int, default=DEFAULT_SINGLE_INVARIANTS_MAX_BYTES)
+    parser.add_argument("--master-invariants-max-bytes", type=int, default=DEFAULT_MASTER_INVARIANTS_MAX_BYTES)
+    parser.add_argument("--shard-max-bytes", type=int, default=DEFAULT_SHARD_MAX_BYTES)
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     args = parser.parse_args(argv)
 
@@ -758,22 +824,29 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.repo),
         max_prod_lines=args.max_prod_lines,
         max_spec_lines=args.max_spec_lines,
+        single_invariants_max_bytes=args.single_invariants_max_bytes,
+        master_invariants_max_bytes=args.master_invariants_max_bytes,
+        shard_max_bytes=args.shard_max_bytes,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
-    elif res["ok"]:
-        print(
-            f"verify-invariants: OK (prod={res['prod_files']} <= {args.max_prod_lines}L, "
-            f"spec={res['spec_files']} <= {args.max_spec_lines}L, "
-            f"sections={len(res['active_sections'])}, refs={res['anchor_refs']})"
-        )
     else:
-        for err in res["errors"]:
-            print(f"ERROR: {err}", file=sys.stderr)
-        print(
-            f"verify-invariants: FAILED ({len(res['errors'])} violation(s))",
-            file=sys.stderr,
-        )
+        for warn in res["warnings"]:
+            print(f"WARN: {warn}", file=sys.stderr)
+        if res["ok"]:
+            print(
+                f"verify-invariants: OK (prod={res['prod_files']} <= {args.max_prod_lines}L, "
+                f"spec={res['spec_files']} <= {args.max_spec_lines}L, "
+                f"sections={len(res['active_sections'])}, refs={res['anchor_refs']}, "
+                f"warnings={len(res['warnings'])})"
+            )
+        else:
+            for err in res["errors"]:
+                print(f"ERROR: {err}", file=sys.stderr)
+            print(
+                f"verify-invariants: FAILED ({len(res['errors'])} violation(s))",
+                file=sys.stderr,
+            )
     return 0 if res["ok"] else 1
 
 

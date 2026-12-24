@@ -7,8 +7,10 @@
 | 模块 | 职责与边界 |
 | :--- | :--- |
 | `stream_reader.lua` | `StreamReader` 门面（保留 `AT-04`/`AT-05` 常量字面量并重导出纯函数）、`MangaReader` 生命周期、翻页/手势分发、双页零合成 `paintTo` 与销毁清理 |
+| `reader_remote_and_zoom.lua` | `MangaReader` 外部遥控绑定分发（`_bindRemoteControl`）与四象限放大 / `/raw` 原图升级渲染混入 |
 | `render_slots.lua` | 纯函数 `detectRamTier`、`isRtl`、`buildRenderSlots`（单页/切半/双页/85% 长图）与 5 套点击区方案 + RTL 镜像 + 4 向翻转计算 |
-| `reader_session_io.lua` | `MangaReader` 双层缓存（`raw_cache` + `decoded_stash`）、预取、Wi-Fi 保活/重连、锁屏封面、清单与宽图探测、10s 进度防抖、423 解锁与设封面混入 |
+| `reader_session_io.lua` | `MangaReader` 双层缓存（`raw_cache` + `decoded_stash`）、预取、Wi-Fi 保活/重连、清单与宽图探测混入 |
+| `reader_progress_and_covers.lua` | `MangaReader` 10s 进度防抖与原子发件箱回写、锁屏封面同步、423 解锁、管理员设封面与错误脱敏混入 |
 | `image_pipeline.lua` | `ImagePipeline` 门面（保留 `AT-03` 常量）、FFI 库探测、魔数与头尺寸探测、解码路由、`decodeAndTransform` 与 `decodeRegionCrop` |
 | `image_transforms.lua` | 字节预算与 Step 6 显示视口放大规划（`computeDisplayTarget`）、256B 色阶/反色 LUT、保守贴边裁白边、`Blitbuffer` 变换与 `safeFree` |
 | `image_decoders.lua` | 四大原生解码器（`libturbojpeg`、`libpng16` 校验 + MuPDF、`libwebp`、`32 MiB` 独立 MuPDF `fz_context` 兜底） |
