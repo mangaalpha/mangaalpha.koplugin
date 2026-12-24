@@ -103,10 +103,10 @@ def build_cover_png(width: int, height: int, accent: tuple[int, int, int]) -> by
     return build_png_rgb(width, height, row_fn)
 
 
-def build_png_gray(width: int, height: int, row_builder) -> bytes:
+def build_png_gray(width: int, height: int, row_builder, *, compress_level: int = 4) -> bytes:
     """Build a valid 8-bit non-interlaced grayscale PNG using pure stdlib zlib."""
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
-    comp = zlib.compressobj(level=4)
+    comp = zlib.compressobj(level=compress_level)
     idat_parts: list[bytes] = []
     for y in range(height):
         row = row_builder(y, width, height)
@@ -182,6 +182,290 @@ def build_bw_manga_page_gray_png(width: int, height: int, page_idx: int) -> byte
         return row_box
 
     return build_png_gray(width, height, row_fn)
+
+
+def _build_ramp_band_rows(rw: int, rh: int, *, dither: str = "none") -> list[bytes]:
+    """Build linear 0..255 horizontal ramp rows; applies real 16-level Floyd-Steinberg when dither != 'none'."""
+    if rw <= 0 or rh <= 0:
+        return []
+    denom = float(max(1, rw - 1))
+    base_vals = [int(round((dx * 255.0) / denom)) for dx in range(rw)]
+    if dither == "none":
+        row = bytes(base_vals)
+        return [row] * rh
+
+    cur_err = [0.0] * rw
+    rows: list[bytes] = []
+    for _y in range(rh):
+        nxt_err = [0.0] * rw
+        out_row = bytearray(rw)
+        for x in range(rw):
+            v = base_vals[x] + cur_err[x]
+            clamped = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+            q = int(round(clamped / 17.0)) * 17
+            out_row[x] = q
+            err = v - q
+            if x + 1 < rw:
+                cur_err[x + 1] += err * (7.0 / 16.0)
+            if x > 0:
+                nxt_err[x - 1] += err * (3.0 / 16.0)
+            nxt_err[x] += err * (5.0 / 16.0)
+            if x + 1 < rw:
+                nxt_err[x + 1] += err * (1.0 / 16.0)
+        rows.append(bytes(out_row))
+        cur_err = nxt_err
+    return rows
+
+
+def _build_roi_text_rows(qw: int, qh: int, s_unit: int) -> list[bytes]:
+    """Build top-left ROI-Text quadrant with 3 crisp horizontal stroke-weight sub-bands (1x/2x/3x s_unit)."""
+    s = max(1, s_unit)
+    white_row = b"\xff" * qw
+    rows: list[bytes] = [white_row] * qh
+
+    bands = (
+        (0.10, 0.36, 1 * s, 14 * s, 14 * s, 4 * s, 4 * s),
+        (0.40, 0.65, 2 * s, 18 * s, 18 * s, 5 * s, 5 * s),
+        (0.69, 0.92, 3 * s, 22 * s, 22 * s, 6 * s, 6 * s),
+    )
+    x_pad = min(qw // 8, max(6, 12 * s))
+    usable_w = max(0, qw - 2 * x_pad)
+
+    for rel_y0, rel_y1, stroke, cell_w, cell_h, gap_x, gap_y in bands:
+        by0 = int(round(qh * rel_y0))
+        by1 = min(qh, int(round(qh * rel_y1)))
+        if by1 - by0 < cell_h or usable_w < cell_w:
+            continue
+        step_x = cell_w + gap_x
+        n_cols = (usable_w + gap_x) // step_x
+        if n_cols <= 0:
+            continue
+        used_w = n_cols * cell_w + (n_cols - 1) * gap_x
+        start_x = (qw - used_w) // 2
+
+        hbar = bytearray(white_row)
+        vstem = bytearray(white_row)
+        mid_x = max(stroke, (cell_w - stroke) // 2)
+        for ci in range(n_cols):
+            cx0 = start_x + ci * step_x
+            cx1 = cx0 + cell_w
+            hbar[cx0:cx1] = b"\x00" * cell_w
+            vstem[cx0 : cx0 + stroke] = b"\x00" * stroke
+            vstem[cx0 + mid_x : cx0 + mid_x + stroke] = b"\x00" * stroke
+            vstem[cx1 - stroke : cx1] = b"\x00" * stroke
+        hbar_b = bytes(hbar)
+        vstem_b = bytes(vstem)
+
+        mid_y = max(stroke, (cell_h - stroke) // 2)
+        step_y = cell_h + gap_y
+        ry = by0
+        while ry + cell_h <= by1:
+            for gy in range(cell_h):
+                if gy < stroke or gy >= cell_h - stroke or (mid_y <= gy < mid_y + stroke):
+                    rows[ry + gy] = hbar_b
+                else:
+                    rows[ry + gy] = vstem_b
+            ry += step_y
+    return rows
+
+
+def _build_roi_halftone_rows(qw: int, qh: int, s_unit: int) -> list[bytes]:
+    """Build bottom-right ROI-Halftone: upper period 3*s_unit dot/checker, lower period 4*s_unit diagonal screen."""
+    s = max(1, s_unit)
+    white_row = b"\xff" * qw
+    rows: list[bytes] = [white_row] * qh
+
+    pad_x = min(qw // 8, max(4, 8 * s))
+    pad_y = min(qh // 8, max(4, 8 * s))
+    x0, x1 = pad_x, qw - pad_x
+    y0, y1 = pad_y, qh - pad_y
+    if x1 <= x0 or y1 <= y0:
+        return rows
+    span_w = x1 - x0
+    ymid = (y0 + y1) // 2
+    left_pad = b"\xff" * x0
+    right_pad = b"\xff" * (qw - x1)
+
+    p3 = 3 * s
+    upper_templates: list[bytes] = []
+    for phase_y in range(p3):
+        vy = (phase_y // s) % 3
+        line = bytearray(span_w)
+        for dx in range(span_w):
+            ux = (dx // s) % 3
+            line[dx] = 0 if ((ux == 0) != (vy == 0)) else 255
+        upper_templates.append(left_pad + bytes(line) + right_pad)
+    for y in range(y0, ymid):
+        rows[y] = upper_templates[(y - y0) % p3]
+
+    p4 = 4 * s
+    lower_templates: list[bytes] = []
+    for phase_y in range(p4):
+        vy = (phase_y // s) % 4
+        line = bytearray(span_w)
+        for dx in range(span_w):
+            line[dx] = 0 if (((dx // s) + vy) % 4 < 2) else 255
+        lower_templates.append(left_pad + bytes(line) + right_pad)
+    for y in range(ymid, y1):
+        rows[y] = lower_templates[(y - ymid) % p4]
+    return rows
+
+
+def build_typography_target_png(
+    width: int,
+    height: int,
+    *,
+    s_unit: int,
+    bw: int,
+    bh: int,
+    bx: int,
+    by: int,
+    by2: int,
+    dither: str = "none",
+    compress_level: int = 9,
+) -> bytes:
+    """Build deterministic 8-bit grayscale P5/P6 target PNG with 2px black outer frame,
+    4-quadrant center calibration block (ROI-Text, ROI-CleanWhite, ROI-Ramp, ROI-Halftone),
+    and standalone lower Ramp + CleanWhite wide band.
+    """
+    s = max(1, s_unit)
+    bw = max(32, min(width - 4, bw - (bw % 2)))
+    bh = max(32, min(height - 4, bh - (bh % 2)))
+    bx = max(2, min(width - 2 - bw, bx))
+    by = max(2, min(height - 2 - bh, by))
+    qw = bw // 2
+    qh = bh // 2
+
+    border_row = b"\x00" * width
+    blank_inner_row = b"\x00\x00" + (b"\xff" * max(0, width - 4)) + b"\x00\x00"
+    left_margin_b = b"\x00\x00" + (b"\xff" * max(0, bx - 2))
+    right_margin_b = (b"\xff" * max(0, width - 2 - (bx + bw))) + b"\x00\x00"
+    right_after_q1_b = (b"\xff" * max(0, width - 2 - (bx + qw))) + b"\x00\x00"
+
+    # Center block: Q1 (ROI-Text) + Q2 (ROI-CleanWhite)
+    q1_rows = _build_roi_text_rows(qw, qh, s)
+    center_top_rows = [left_margin_b + q1_rows[dy] + right_after_q1_b for dy in range(qh)]
+
+    # Center block: Q3 (ROI-Ramp) + Q4 (ROI-Halftone)
+    q3_pad_x = min(qw // 6, max(2, 10 * s))
+    q3_pad_y = min(qh // 6, max(2, 8 * s))
+    q3_rw = max(2, qw - 2 * q3_pad_x)
+    q3_rh = max(2, qh - 2 * q3_pad_y)
+    q3_ramp_rows = _build_ramp_band_rows(q3_rw, q3_rh, dither=dither)
+    q3_white = b"\xff" * qw
+    q3_lpad = b"\xff" * q3_pad_x
+    q3_rpad = b"\xff" * (qw - q3_pad_x - q3_rw)
+    q4_rows = _build_roi_halftone_rows(qw, qh, s)
+    center_bot_rows: list[bytes] = []
+    for dy in range(qh):
+        if q3_pad_y <= dy < q3_pad_y + q3_rh:
+            q3_row = q3_lpad + q3_ramp_rows[dy - q3_pad_y] + q3_rpad
+        else:
+            q3_row = q3_white
+        center_bot_rows.append(left_margin_b + q3_row + q4_rows[dy] + right_margin_b)
+
+    # Standalone lower Ramp + CleanWhite wide band at [bx..bx+bw) x [by2..by2+bh)
+    has_lower_band = (by2 >= by + bh) and (by2 + bh <= height - 2)
+    lower_ramp_rows: list[bytes] = []
+    lower_y0 = by2
+    lower_y1 = by2
+    if has_lower_band:
+        w_pad_x = min(bw // 8, max(2, 10 * s))
+        w_pad_y = min(qh // 6, max(2, 8 * s))
+        w_rw = max(2, bw - 2 * w_pad_x)
+        w_rh = max(2, qh - 2 * w_pad_y)
+        wide_ramp = _build_ramp_band_rows(w_rw, w_rh, dither=dither)
+        wl_pad = b"\xff" * w_pad_x
+        wr_pad = b"\xff" * (bw - w_pad_x - w_rw)
+        lower_y0 = by2 + w_pad_y
+        lower_y1 = lower_y0 + w_rh
+        lower_ramp_rows = [left_margin_b + wl_pad + r + wr_pad + right_margin_b for r in wide_ramp]
+
+    by_mid = by + qh
+    by_end = by + bh
+
+    def row_fn(y: int, _w: int, h: int) -> bytes:
+        if y < 2 or y >= h - 2:
+            return border_row
+        if by <= y < by_mid:
+            return center_top_rows[y - by]
+        if by_mid <= y < by_end:
+            return center_bot_rows[y - by_mid]
+        if has_lower_band and lower_y0 <= y < lower_y1:
+            return lower_ramp_rows[y - lower_y0]
+        return blank_inner_row
+
+    return build_png_gray(width, height, row_fn, compress_level=compress_level)
+
+
+def build_p5_1to1_target_png() -> bytes:
+    """Page 7 (P5): 1360x1814 near-1:1 typography/dither/clean-white target PNG (zlib level=9)."""
+    return build_typography_target_png(
+        1360,
+        1814,
+        s_unit=1,
+        bw=620,
+        bh=466,
+        bx=370,
+        by=674,
+        by2=1200,
+        dither="none",
+        compress_level=9,
+    )
+
+
+def build_p6_downscale_target_png() -> bytes:
+    """Page 8 (P6): 2880x3840 high-ratio downscale anti-moire target PNG (zlib level=9)."""
+    return build_typography_target_png(
+        2880,
+        3840,
+        s_unit=2,
+        bw=1312,
+        bh=984,
+        bx=784,
+        by=1428,
+        by2=2532,
+        dither="none",
+        compress_level=9,
+    )
+
+
+def build_offload_p5_p6_target_png(
+    out_w: int,
+    out_h: int,
+    orig_w: int,
+    orig_h: int,
+    *,
+    is_p6: bool,
+    dither: str,
+) -> bytes:
+    """Synthesize crisp proportional offloaded reference output for P5/P6 at (out_w, out_h)."""
+    if is_p6:
+        src_bw, src_bh, src_by2, src_s = 1312, 984, 2532, 2
+    else:
+        src_bw, src_bh, src_by2, src_s = 620, 466, 1200, 1
+    sx = out_w / float(max(1, orig_w))
+    sy = out_h / float(max(1, orig_h))
+    bw = max(64, int(round(src_bw * sx)))
+    bw -= bw % 2
+    bh = max(48, int(round(src_bh * sy)))
+    bh -= bh % 2
+    bx = (out_w - bw) // 2
+    by = (out_h - bh) // 2
+    by2 = int(round(src_by2 * sy))
+    s_out = max(1, int(round(src_s * sx)))
+    return build_typography_target_png(
+        out_w,
+        out_h,
+        s_unit=s_out,
+        bw=bw,
+        bh=bh,
+        bx=bx,
+        by=by,
+        by2=by2,
+        dither=dither,
+        compress_level=6,
+    )
 
 
 def build_bw_manga_page_png(width: int, height: int, page_idx: int) -> bytes:
@@ -787,6 +1071,8 @@ class SyntheticCatalog:
             4: (build_color_calibration_png(800, 1200), "image/png", 800, 1200, "004_color.png"),
             5: (build_webp_vp8l(800, 1200), "image/webp", 800, 1200, "005_magic_webp.webp"),
             6: (build_baseline_jpeg(800, 1200), "image/jpeg", 800, 1200, "006_baseline.jpg"),
+            7: (build_p5_1to1_target_png(), "image/png", 1360, 1814, "007_p5_1to1.png"),
+            8: (build_p6_downscale_target_png(), "image/png", 2880, 3840, "008_p6_downscale.png"),
         }
         self.vol2_pages: dict[int, tuple[bytes, str, int, int, str]] = {
             1: (build_bw_manga_page_png(800, 1200, 1), "image/png", 800, 1200, "v2_001.png"),
@@ -1113,10 +1399,14 @@ class SyntheticCatalog:
             cy, cw, ch = 0, max(1, orig_w - cx), orig_h
             did_crop = True
         elif crop_enabled:
-            mx = min(10, orig_w // 40)
-            my = min(10, orig_h // 40)
-            cx, cy = mx, my
-            cw, ch = max(1, orig_w - 2 * mx), max(1, orig_h - 2 * my)
+            if book_id in ("book-manga-01", "book-manga-hd-01") and pnum in (7, 8):
+                # P5/P6 include a 2px pure-black outer frame so auto-crop preserves full bounds (0px trim).
+                cx, cy, cw, ch = 0, 0, orig_w, orig_h
+            else:
+                mx = min(10, orig_w // 40)
+                my = min(10, orig_h // 40)
+                cx, cy = mx, my
+                cw, ch = max(1, orig_w - 2 * mx), max(1, orig_h - 2 * my)
             did_crop = True
 
         src_w, src_h = (ch, cw) if rot_deg in (90, 270) else (cw, ch)
@@ -1154,13 +1444,22 @@ class SyntheticCatalog:
         if dither != "none":
             ops.append("dithered")
 
-        cache_key = (book_id, pnum, out_w, out_h, want_gray, part, bool(subrect_parsed))
+        cache_key = (book_id, pnum, out_w, out_h, want_gray, part, bool(subrect_parsed), dither, preset)
         with self._lock:
             cached = self._offload_cache.get(cache_key)
         if cached is not None:
             img_bytes, img_mime = cached
         else:
-            if pnum == 4 and not want_gray:
+            if book_id in ("book-manga-01", "book-manga-hd-01") and pnum in (7, 8):
+                img_bytes = build_offload_p5_p6_target_png(
+                    out_w,
+                    out_h,
+                    orig_w,
+                    orig_h,
+                    is_p6=(pnum == 8),
+                    dither=dither,
+                )
+            elif pnum == 4 and not want_gray:
                 img_bytes = build_color_calibration_png(out_w, out_h)
             elif want_gray or out_w < 160 or out_h < 200:
                 img_bytes = build_bw_manga_page_gray_png(out_w, out_h, pnum)

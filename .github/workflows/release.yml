@@ -17,7 +17,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify strict SemVer tag, _meta.lua version & release notes
         env:
@@ -107,13 +107,7 @@ jobs:
           PY
 
       - name: Install LuaJIT, luacheck, and busted
-        run: |
-          sudo bash scripts/ci/sanitize-ubuntu-apt.sh
-          source scripts/ci/sanitize-ubuntu-apt.sh
-          apt_retry sudo apt-get update
-          apt_retry sudo apt-get install -y --no-install-recommends luajit luarocks lua-socket liblua5.1-0-dev build-essential
-          sudo luarocks --lua-version=5.1 install luacheck 1.2.0
-          sudo luarocks --lua-version=5.1 install busted 2.3.0
+        run: bash scripts/ci/install-ci-deps.sh
 
       - name: Run full fast gates and ASan C shim verification
         run: |
@@ -139,7 +133,7 @@ jobs:
           )
 
       - name: Upload verified release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: koplugin-release-assets
           path: |
@@ -157,10 +151,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download verified release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: koplugin-release-assets
           path: release-assets

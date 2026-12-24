@@ -9,7 +9,9 @@
 #   5. Full-repo LuaJIT bytecode loadfile (60-upvalue & syntax guard).
 #   6. busted --lua=luajit
 #
-# Layer 2 (triggered when pushing any release tag refs/tags/v*):
+# Layer 2 (triggered when pushing or deleting any release tag refs/tags/v*):
+#   Lock 0: Remote release tag immutability (forbid deleting or force-moving existing refs/tags/v*
+#           unless explicitly approved via KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + non-empty REASON).
 #   Lock 1: No mixed push (forbid pushing refs/heads/* alongside refs/tags/v*).
 #   Lock 2: Exact main alignment (tag commit SHA == remote origin/main SHA).
 #   Lock 3: Strict SemVer vX.Y.Z == _meta.lua version + non-empty docs/release-notes/vX.Y.Z.md + verify-dist-package.py.
@@ -26,11 +28,17 @@ ZERO_SHA="0000000000000000000000000000000000000000"
 HAS_BRANCH_PUSH=0
 RELEASE_TAGS=()
 RELEASE_TAG_SHAS=()
+RELEASE_TAG_LOCAL_SHAS=()
+RELEASE_TAG_REMOTE_SHAS=()
+DELETED_RELEASE_TAGS=()
 
 # Consume all stdin ref lines cleanly before invoking child processes.
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [[ -n "${local_ref:-}" ]]; do
   [[ -z "${local_ref:-}" && -z "${local_sha:-}" ]] && continue
   if [[ "${local_sha:-}" == "${ZERO_SHA}" ]]; then
+    if [[ "${remote_ref:-}" == refs/tags/v* ]]; then
+      DELETED_RELEASE_TAGS+=("${remote_ref#refs/tags/}")
+    fi
     continue
   fi
   if [[ "${local_ref:-}" == refs/heads/* || "${remote_ref:-}" == refs/heads/* ]]; then
@@ -47,6 +55,8 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [[ -n "${loca
     commit_sha="$(git -C "${REPO_ROOT}" rev-parse --verify "${local_sha}^{commit}")"
     RELEASE_TAGS+=("${tag_name}")
     RELEASE_TAG_SHAS+=("${commit_sha}")
+    RELEASE_TAG_LOCAL_SHAS+=("${local_sha}")
+    RELEASE_TAG_REMOTE_SHAS+=("${remote_sha:-}")
   fi
 done
 
@@ -86,12 +96,96 @@ echo "[pre-push] [Layer 1] Running busted (--lua=luajit)..."
 # ---------------------------------------------------------------------------
 # Layer 2: Release tag enforcement (refs/tags/v*)
 # ---------------------------------------------------------------------------
-if [[ "${#RELEASE_TAGS[@]}" -eq 0 ]]; then
+if [[ "${#RELEASE_TAGS[@]}" -eq 0 && "${#DELETED_RELEASE_TAGS[@]}" -eq 0 ]]; then
   echo "[pre-push] All Layer 1 guards passed."
   exit 0
 fi
 
-echo "[pre-push] [Layer 2] Release tag push detected (${RELEASE_TAGS[*]}); enforcing 4 locks + 5-gate Schema v2 receipts..."
+_lock0_break_glass_allowed() {
+  local reason="${KO_ALLOW_TAG_REWRITE_REASON:-}"
+  local trimmed="${reason//[[:space:]]/}"
+  [[ "${KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER:-0}" == "1" && -n "${trimmed}" ]]
+}
+
+# Lock 0: Remote release tag immutability (forbid deleting or force-moving refs/tags/v*)
+if [[ "${#DELETED_RELEASE_TAGS[@]}" -gt 0 ]]; then
+  for del_tag in "${DELETED_RELEASE_TAGS[@]}"; do
+    if _lock0_break_glass_allowed; then
+      echo "[pre-push AUDIT] [Lock 0] Break-glass approved by user for deleting remote release tag '${del_tag}' on ${REMOTE_NAME} (reason: ${KO_ALLOW_TAG_REWRITE_REASON})." >&2
+    else
+      echo "[pre-push BLOCKED] [Lock 0] Remote release tag '${del_tag}' already exists on ${REMOTE_NAME}; deleting or force-moving release tags is forbidden." >&2
+      echo "  If explicitly approved by the maintainer in this session, set KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 and a non-empty KO_ALLOW_TAG_REWRITE_REASON." >&2
+      exit 1
+    fi
+  done
+fi
+
+if [[ "${#RELEASE_TAGS[@]}" -eq 0 ]]; then
+  echo "[pre-push] All Layer 1 & Lock 0 guards passed (release tag deletion break-glass approved)."
+  exit 0
+fi
+
+_remote_supports_ls_remote() {
+  if [[ "${KO_PREPUSH_SKIP_LS_REMOTE_TAGS:-0}" == "1" ]]; then
+    return 1
+  fi
+  if git -C "${REPO_ROOT}" remote get-url "${REMOTE_NAME}" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -e "${REMOTE_NAME}" || "${REMOTE_NAME}" == *://* ]]; then
+    return 0
+  fi
+  if [[ -n "${KO_PREPUSH_REMOTE_MAIN_SHA:-}" ]]; then
+    # Offline unit-test fixture with synthetic remote name and no configured remote URL.
+    return 1
+  fi
+  return 0
+}
+
+for idx in "${!RELEASE_TAGS[@]}"; do
+  TAG_NAME="${RELEASE_TAGS[$idx]}"
+  TAG_COMMIT_SHA="${RELEASE_TAG_SHAS[$idx]}"
+  TAG_LOCAL_SHA="${RELEASE_TAG_LOCAL_SHAS[$idx]}"
+  TAG_REMOTE_SHA="${RELEASE_TAG_REMOTE_SHAS[$idx]}"
+
+  conflict_remote_sha=""
+  if [[ -n "${TAG_REMOTE_SHA}" && "${TAG_REMOTE_SHA}" != "${ZERO_SHA}" && "${TAG_REMOTE_SHA}" != "${TAG_LOCAL_SHA}" ]]; then
+    conflict_remote_sha="${TAG_REMOTE_SHA}"
+  fi
+
+  safe_tag="${TAG_NAME//[^A-Za-z0-9_]/_}"
+  override_var="KO_PREPUSH_REMOTE_TAG_SHA_${safe_tag}"
+  if [[ -z "${conflict_remote_sha}" ]]; then
+    if [[ -n "${!override_var:-}" ]]; then
+      cand_sha="${!override_var}"
+      if [[ "${cand_sha}" != "${ZERO_SHA}" && "${cand_sha}" != "${TAG_LOCAL_SHA}" ]]; then
+        conflict_remote_sha="${cand_sha}"
+      fi
+    elif _remote_supports_ls_remote; then
+      if ! ls_remote_out="$(git -C "${REPO_ROOT}" ls-remote --tags "${REMOTE_NAME}" "refs/tags/${TAG_NAME}")"; then
+        echo "[pre-push BLOCKED] [Lock 0] Failed to query remote tags on '${REMOTE_NAME}' for '${TAG_NAME}'." >&2
+        exit 1
+      fi
+      ls_remote_sha="$(printf '%s\n' "${ls_remote_out}" | awk -v ref="refs/tags/${TAG_NAME}" '$2 == ref {print $1; exit}')"
+      if [[ -n "${ls_remote_sha}" && "${ls_remote_sha}" != "${ZERO_SHA}" && "${ls_remote_sha}" != "${TAG_LOCAL_SHA}" ]]; then
+        conflict_remote_sha="${ls_remote_sha}"
+      fi
+    fi
+  fi
+
+  if [[ -n "${conflict_remote_sha}" ]]; then
+    if _lock0_break_glass_allowed; then
+      echo "[pre-push AUDIT] [Lock 0] Break-glass approved by user for overwriting remote release tag '${TAG_NAME}' on ${REMOTE_NAME} (${conflict_remote_sha} -> ${TAG_LOCAL_SHA}; reason: ${KO_ALLOW_TAG_REWRITE_REASON})." >&2
+    else
+      echo "[pre-push BLOCKED] [Lock 0] Remote release tag '${TAG_NAME}' already exists on ${REMOTE_NAME}; deleting or force-moving release tags is forbidden." >&2
+      echo "  Remote SHA: ${conflict_remote_sha}; local SHA: ${TAG_LOCAL_SHA} (commit: ${TAG_COMMIT_SHA})." >&2
+      echo "  If explicitly approved by the maintainer in this session, set KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 and a non-empty KO_ALLOW_TAG_REWRITE_REASON." >&2
+      exit 1
+    fi
+  fi
+done
+
+echo "[pre-push] [Layer 2] Release tag push detected (${RELEASE_TAGS[*]}); enforcing Lock 0..Lock 4 + 5-gate Schema v2 receipts..."
 
 # Lock 1: Forbid mixing branch push with release tag push
 if [[ "${HAS_BRANCH_PUSH}" -ne 0 ]]; then
@@ -154,7 +248,7 @@ print(m.group(1).strip() if m else "")
     echo "[pre-push BLOCKED] [Lock 3] Missing required release notes file '${RELEASE_NOTES_PATH}' in tagged commit ${TAG_COMMIT_SHA}." >&2
     exit 1
   fi
-  if ! git -C "${REPO_ROOT}" show "${TAG_COMMIT_SHA}:${RELEASE_NOTES_PATH}" | grep -q '[^[:space:]]'; then
+  if ! grep -q '[^[:space:]]' < <(git -C "${REPO_ROOT}" show "${TAG_COMMIT_SHA}:${RELEASE_NOTES_PATH}"); then
     echo "[pre-push BLOCKED] [Lock 3] Release notes file '${RELEASE_NOTES_PATH}' in tagged commit ${TAG_COMMIT_SHA} is empty." >&2
     exit 1
   fi

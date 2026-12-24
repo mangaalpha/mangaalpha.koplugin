@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Deterministic contract unit tests for WP-K6:
+"""Deterministic contract unit tests for CI, supply-chain pinning, contract parity & pre-push locks:
   1. scripts/ci/sanitize-ubuntu-apt.sh (third-party cleanup, Ubuntu/Canonical keep,
      Ubuntu 24.04 mirror+file: expansion, MA_APT_KEEP_REGEX, --dry-run, apt_retry backoff)
-  2. .github/workflows/ci.yml & release.yml determinism (zero schedule/cron, tag coverage,
-     APT sanitizer wiring, unified verify-fast-ci.sh + ASan shim gate)
-  3. scripts/git-hooks/pre-push Lock 4 hardening (main-branch only, all-runs Attempt-1 green)
+  2. scripts/ci/install-ci-deps.sh, .github/workflows/ci.yml & release.yml
+     (single-source installer, zero inline apt-get/luarocks, 40-hex Action SHA pinning,
+      read-only top-level permissions, zero schedule/cron, Lua external require coverage)
+  3. scripts/verify-contract-parity.py & scripts/verify-fast-ci.sh wiring
+     (local non-exemptible SHA-256 integrity, cross-repo parity, --allow-peer-skew)
+  4. scripts/git-hooks/pre-push Lock 0 (remote v* tag immutability + break-glass)
+     and Lock 4 hardening (main-branch only, all-runs Attempt-1 green)
 """
 
 from __future__ import annotations
@@ -29,8 +33,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 from lib import gate_attestation as ga  # noqa: E402
 
 SANITIZE_SCRIPT = REPO_ROOT / "scripts" / "ci" / "sanitize-ubuntu-apt.sh"
+INSTALL_CI_DEPS_SCRIPT = REPO_ROOT / "scripts" / "ci" / "install-ci-deps.sh"
+CONTRACT_PARITY_SCRIPT = REPO_ROOT / "scripts" / "verify-contract-parity.py"
+VERIFY_FAST_CI_SCRIPT = REPO_ROOT / "scripts" / "verify-fast-ci.sh"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+ZERO_SHA = "0" * 40
 
 
 def _run(
@@ -374,13 +382,74 @@ class TestSanitizeUbuntuApt(unittest.TestCase):
         self.assertEqual(sleep_log.read_text(encoding="utf-8").splitlines(), ["2", "4", "5"])
 
 
+def _extract_top_level_permissions_block(yaml_text: str) -> str:
+    """Return the top-level (column-0) `permissions:` YAML block."""
+    lines = yaml_text.splitlines()
+    block: list[str] = []
+    in_block = False
+    for line in lines:
+        if not in_block:
+            if re.match(r"^permissions\s*:", line):
+                in_block = True
+                block.append(line)
+            continue
+        if line.strip() == "" or line.startswith((" ", "\t", "#")):
+            block.append(line)
+        else:
+            break
+    return "\n".join(block)
+
+
 class TestWorkflowContracts(unittest.TestCase):
-    def test_ci_and_release_workflows_are_deterministic_and_cron_free(self) -> None:
+    def test_install_ci_deps_script_is_single_source_and_covers_lua_requires(self) -> None:
+        self.assertTrue(INSTALL_CI_DEPS_SCRIPT.is_file())
+        mode = INSTALL_CI_DEPS_SCRIPT.stat().st_mode
+        self.assertTrue(bool(mode & stat.S_IXUSR), "install-ci-deps.sh must be executable")
+        res = _run(["bash", "-n", str(INSTALL_CI_DEPS_SCRIPT)], cwd=REPO_ROOT)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        script_text = INSTALL_CI_DEPS_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("sanitize-ubuntu-apt.sh", script_text)
+        self.assertIn("apt_retry sudo apt-get update", script_text)
+        self.assertIn("apt_retry sudo apt-get install", script_text)
+        self.assertRegex(script_text, r"luarocks\s+--lua-version=5\.1\s+install\s+luacheck\s+1\.2\.0\b")
+        self.assertRegex(script_text, r"luarocks\s+--lua-version=5\.1\s+install\s+busted\s+2\.3\.0\b")
+
+        # Scan all tracked/repo .lua files for external socket*/ssl*/ltn12 requires and verify APT mapping.
+        req_re = re.compile(r"""\brequire\s*(?:\(\s*)?["']([^"']+)["']""")
+        found_modules: set[str] = set()
+        for lua_path in REPO_ROOT.rglob("*.lua"):
+            if ".git" in lua_path.parts:
+                continue
+            raw = lua_path.read_text(encoding="utf-8", errors="replace")
+            for match in req_re.finditer(raw):
+                found_modules.add(match.group(1))
+
+        external_pkg_map: list[tuple[re.Pattern[str], str]] = [
+            (re.compile(r"^(?:socket(?:\..+)?|ltn12)$"), "lua-socket"),
+            (re.compile(r"^ssl(?:\..+)?$"), "lua-sec"),
+        ]
+        matched_external_pkgs: set[str] = set()
+        for mod in found_modules:
+            for pattern, apt_pkg in external_pkg_map:
+                if pattern.fullmatch(mod):
+                    matched_external_pkgs.add(apt_pkg)
+
+        # Ensure the scan actually observed LuaSocket usage in the repository.
+        self.assertIn("lua-socket", matched_external_pkgs)
+        for apt_pkg in sorted(matched_external_pkgs):
+            self.assertRegex(
+                script_text,
+                rf"(?<![A-Za-z0-9_-]){re.escape(apt_pkg)}(?![A-Za-z0-9_-])",
+                f"scripts/ci/install-ci-deps.sh missing explicit package mapping for {apt_pkg}",
+            )
+
+    def test_ci_and_release_workflows_are_deterministic_pinned_and_unified(self) -> None:
         ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
         rel_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
 
-        # Strictly zero schedule/cron in either workflow
         for name, text in (("ci.yml", ci_text), ("release.yml", rel_text)):
+            # Strictly zero schedule/cron in either workflow
             self.assertIsNone(
                 re.search(r"(?m)^\s*schedule\s*:", text),
                 f"{name} must not define a schedule trigger",
@@ -390,23 +459,386 @@ class TestWorkflowContracts(unittest.TestCase):
                 f"{name} must not define a cron trigger",
             )
 
-        # ci.yml covers both main branch and v*.*.* tags, wires APT sanitizer, runs new unittest & bash -n
+            # Both workflows share the single installer and authoritative fast gate + dist + ASan shim
+            self.assertIn("bash scripts/ci/install-ci-deps.sh", text, f"{name} must call install-ci-deps.sh")
+            self.assertIn(
+                "bash scripts/verify-fast-ci.sh --no-receipt",
+                text,
+                f"{name} must call verify-fast-ci.sh --no-receipt",
+            )
+            self.assertIn(
+                "python3 scripts/verify-dist-package.py --no-receipt",
+                text,
+                f"{name} must verify dist package integrity",
+            )
+            self.assertIn(
+                "bash scripts/kobo-shim/build-shim.sh --asan",
+                text,
+                f"{name} must verify Kobo C shim with ASan",
+            )
+
+            # No inline apt-get or luarocks commands may remain in workflow YAML
+            self.assertIsNone(
+                re.search(r"\b(?:apt-get|luarocks)\b", text),
+                f"{name} must not inline apt-get or luarocks commands (use scripts/ci/install-ci-deps.sh)",
+            )
+
+            # Top-level permissions must exist and strictly forbid any `: write`
+            top_perms = _extract_top_level_permissions_block(text)
+            self.assertTrue(top_perms, f"{name} must declare top-level permissions:")
+            self.assertIn("contents: read", top_perms, f"{name} top-level permissions must be read-only")
+            self.assertIsNone(
+                re.search(r":\s*write\b", top_perms),
+                f"{name} top-level permissions must not contain ': write':\n{top_perms}",
+            )
+
+            # Every external GitHub Action `uses:` must be pinned to a 40-char commit SHA
+            uses_refs = re.findall(r"(?m)^\s*(?:-\s*)?uses\s*:\s*([^\s#]+)", text)
+            external_refs = [ref for ref in uses_refs if not ref.startswith("./")]
+            self.assertTrue(external_refs, f"{name} expected at least one external uses: reference")
+            for ref in external_refs:
+                self.assertRegex(
+                    ref,
+                    r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$",
+                    f"{name} external action is not pinned to a 40-hex commit SHA: {ref}",
+                )
+
+        # ci.yml covers both main branch and v*.*.* tags and syntax-checks new scripts
         self.assertIn("- main", ci_text)
         self.assertRegex(ci_text, r'tags:\s*\n\s*-\s*"v\*\.\*\.\*"')
-        self.assertIn("scripts/ci/sanitize-ubuntu-apt.sh", ci_text)
-        self.assertIn("apt_retry sudo apt-get update", ci_text)
-        self.assertIn("apt_retry sudo apt-get install", ci_text)
         self.assertIn("scripts/test_ci_and_lock4.py", ci_text)
+        self.assertIn("scripts/verify-contract-parity.py", ci_text)
+        self.assertIn("scripts/ci/install-ci-deps.sh", ci_text)
 
-        # release.yml wires APT sanitizer + unified verify-fast-ci.sh --no-receipt + ASan shim
-        self.assertIn("scripts/ci/sanitize-ubuntu-apt.sh", rel_text)
-        self.assertIn("apt_retry sudo apt-get update", rel_text)
-        self.assertIn("apt_retry sudo apt-get install", rel_text)
-        self.assertIn("bash scripts/verify-fast-ci.sh --no-receipt", rel_text)
-        self.assertIn("bash scripts/kobo-shim/build-shim.sh --asan", rel_text)
+        # release.yml preserves Attempt-1 main-branch verification guards
         self.assertIn("head_branch", rel_text)
         self.assertIn("workflow_dispatch", rel_text)
         self.assertIn("head_repository", rel_text)
+
+    def test_verify_fast_ci_wires_contract_parity_and_records_receipt_check(self) -> None:
+        fast_text = VERIFY_FAST_CI_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("scripts/verify-contract-parity.py", fast_text)
+        self.assertIn("scripts/ci/install-ci-deps.sh", fast_text)
+        self.assertIn('"verify-contract-parity"', fast_text)
+
+        with tempfile.TemporaryDirectory(prefix="ko-test-fastci-parity-") as td:
+            root = Path(td)
+            repo = root / "repo"
+            receipts = root / "receipts"
+            repo.mkdir()
+            _populate_mini_repo_for_lock4(repo, version="0.1.0")
+            shutil.copy2(VERIFY_FAST_CI_SCRIPT, repo / "scripts" / "verify-fast-ci.sh")
+            shutil.copy2(CONTRACT_PARITY_SCRIPT, repo / "scripts" / "verify-contract-parity.py")
+            (repo / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(INSTALL_CI_DEPS_SCRIPT, repo / "scripts" / "ci" / "install-ci-deps.sh")
+            shutil.copytree(
+                REPO_ROOT / "spec" / "fixtures" / "contracts" / "eink_offload",
+                repo / "spec" / "fixtures" / "contracts" / "eink_offload",
+            )
+            _write(
+                repo / "scripts" / "test_gates_and_privacy.py",
+                "import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+            )
+            c2 = _commit_all(repo, "wire contract parity into mini repo")
+
+            env = dict(os.environ)
+            env["KO_PRIVACY_DENYLIST"] = str(root / "no-such-denylist.txt")
+            proc = _run(
+                [
+                    "bash",
+                    str(repo / "scripts" / "verify-fast-ci.sh"),
+                    "--repo",
+                    str(repo),
+                    "--receipts-dir",
+                    str(receipts),
+                ],
+                cwd=repo,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            receipt_data = json.loads((receipts / f"{c2}.json").read_text(encoding="utf-8"))
+            checks = receipt_data["gates"]["fast_ci"]["details"]["checks"]
+            self.assertIn("verify-contract-parity", checks)
+
+
+class TestPrePushLock0Immutability(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-lock0-")
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.bare = self.root / "origin.git"
+        self.receipts = self.root / "receipts"
+        self.artifacts = self.root / "artifacts"
+        self.repo.mkdir()
+        self.artifacts.mkdir()
+
+        self.c1 = _populate_mini_repo_for_lock4(self.repo, version="0.1.0")
+        _run(["git", "init", "--bare", str(self.bare)], cwd=self.root, check=True)
+        _git(self.repo, "remote", "add", "origin", str(self.bare))
+        _git(self.repo, "push", "origin", "refs/heads/main:refs/heads/main")
+        _record_all_five_gate_receipts(self.repo, self.receipts, self.artifacts)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_pre_push(
+        self,
+        stdin_text: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["KO_GATE_RECEIPTS_DIR"] = str(self.receipts)
+        env["KO_PRIVACY_DENYLIST"] = str(self.root / "no-such-denylist.txt")
+        env["KO_AUTO_BASE_SKIP_GH"] = "1"
+        env["KO_PREPUSH_SKIP_GH_CI"] = "1"
+        env.pop("KO_PREPUSH_REMOTE_MAIN_SHA", None)
+        env.pop("KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER", None)
+        env.pop("KO_ALLOW_TAG_REWRITE_REASON", None)
+        if extra_env:
+            env.update(extra_env)
+        return _run(
+            ["bash", str(self.repo / "scripts" / "git-hooks" / "pre-push"), "origin"],
+            cwd=self.repo,
+            env=env,
+            stdin_text=stdin_text,
+        )
+
+    def test_first_push_of_new_release_tag_allowed(self) -> None:
+        stdin = f"refs/tags/v0.1.0 {self.c1} refs/tags/v0.1.0 {ZERO_SHA}\n"
+        res = self._run_pre_push(stdin)
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("All Layer 1 & Layer 2 release guards passed", res.stdout)
+
+    def test_overwrite_existing_remote_release_tag_blocked_by_lock0(self) -> None:
+        # Publish v0.1.0 at c1 on the real bare remote, then advance main & move local tag to c2.
+        _git(self.repo, "push", "origin", "refs/tags/v0.1.0:refs/tags/v0.1.0")
+        _write(self.repo / "docs" / "NOTE.md", "second commit\n")
+        c2 = _commit_all(self.repo, "advance main after v0.1.0")
+        _git(self.repo, "push", "origin", "refs/heads/main:refs/heads/main")
+        _git(self.repo, "tag", "-f", "v0.1.0", c2)
+        _record_all_five_gate_receipts(self.repo, self.receipts, self.artifacts)
+
+        # 1. Stdin carries remote_sha == c1 (standard git push --force payload) -> BLOCKED by Lock 0
+        stdin_force = f"refs/tags/v0.1.0 {c2} refs/tags/v0.1.0 {self.c1}\n"
+        res_force = self._run_pre_push(stdin_force)
+        self.assertNotEqual(res_force.returncode, 0)
+        self.assertIn("Lock 0", res_force.stderr)
+        self.assertIn("deleting or force-moving release tags is forbidden", res_force.stderr)
+
+        # 2. Even if stdin passes ZERO_SHA, real `git ls-remote --tags` against bare origin blocks it
+        stdin_zero = f"refs/tags/v0.1.0 {c2} refs/tags/v0.1.0 {ZERO_SHA}\n"
+        res_ls = self._run_pre_push(stdin_zero)
+        self.assertNotEqual(res_ls.returncode, 0)
+        self.assertIn("Lock 0", res_ls.stderr)
+        self.assertIn("deleting or force-moving release tags is forbidden", res_ls.stderr)
+
+    def test_delete_existing_remote_release_tag_blocked_by_lock0(self) -> None:
+        _git(self.repo, "push", "origin", "refs/tags/v0.1.0:refs/tags/v0.1.0")
+        stdin_del = f"(delete) {ZERO_SHA} refs/tags/v0.1.0 {self.c1}\n"
+        res = self._run_pre_push(stdin_del)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Lock 0", res.stderr)
+        self.assertIn("deleting or force-moving release tags is forbidden", res.stderr)
+
+    def test_break_glass_requires_approval_and_non_empty_reason(self) -> None:
+        _git(self.repo, "push", "origin", "refs/tags/v0.1.0:refs/tags/v0.1.0")
+        _write(self.repo / "docs" / "NOTE.md", "retag commit\n")
+        c2 = _commit_all(self.repo, "retag candidate")
+        _git(self.repo, "push", "origin", "refs/heads/main:refs/heads/main")
+        _git(self.repo, "tag", "-f", "v0.1.0", c2)
+        _record_all_five_gate_receipts(self.repo, self.receipts, self.artifacts)
+
+        stdin_del = f"(delete) {ZERO_SHA} refs/tags/v0.1.0 {self.c1}\n"
+        stdin_force = f"refs/tags/v0.1.0 {c2} refs/tags/v0.1.0 {self.c1}\n"
+
+        # Empty or whitespace-only reason MUST still be blocked
+        for bad_env in (
+            {"KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER": "1", "KO_ALLOW_TAG_REWRITE_REASON": ""},
+            {"KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER": "1", "KO_ALLOW_TAG_REWRITE_REASON": "   \t  "},
+            {"KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER": "0", "KO_ALLOW_TAG_REWRITE_REASON": "valid reason"},
+        ):
+            r_del = self._run_pre_push(stdin_del, extra_env=bad_env)
+            self.assertNotEqual(r_del.returncode, 0, f"expected delete block for {bad_env}")
+            self.assertIn("Lock 0", r_del.stderr)
+            r_force = self._run_pre_push(stdin_force, extra_env=bad_env)
+            self.assertNotEqual(r_force.returncode, 0, f"expected overwrite block for {bad_env}")
+            self.assertIn("Lock 0", r_force.stderr)
+
+        # Explicit user approval + non-empty reason allows Lock 0 with audit trail
+        ok_env = {
+            "KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER": "1",
+            "KO_ALLOW_TAG_REWRITE_REASON": "Maintainer explicitly approved retag for release fix",
+        }
+        r_del_ok = self._run_pre_push(stdin_del, extra_env=ok_env)
+        self.assertEqual(r_del_ok.returncode, 0, f"STDOUT:\n{r_del_ok.stdout}\nSTDERR:\n{r_del_ok.stderr}")
+        self.assertIn("[pre-push AUDIT] [Lock 0]", r_del_ok.stderr)
+
+        r_force_ok = self._run_pre_push(stdin_force, extra_env=ok_env)
+        self.assertEqual(r_force_ok.returncode, 0, f"STDOUT:\n{r_force_ok.stdout}\nSTDERR:\n{r_force_ok.stderr}")
+        self.assertIn("[pre-push AUDIT] [Lock 0]", r_force_ok.stderr)
+        self.assertIn("All Layer 1 & Layer 2 release guards passed", r_force_ok.stdout)
+
+
+class TestVerifyContractParity(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ko-test-contract-parity-")
+        self.root = Path(self.tmp.name)
+        self.src_contracts = REPO_ROOT / "spec" / "fixtures" / "contracts" / "eink_offload"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_pair(self) -> tuple[Path, Path]:
+        local_repo = self.root / "local_repo"
+        peer_repo = self.root / "peer_repo"
+        shutil.copytree(self.src_contracts, local_repo / "spec" / "fixtures" / "contracts" / "eink_offload")
+        shutil.copytree(self.src_contracts, peer_repo / "tests" / "contracts" / "eink_offload")
+        return local_repo, peer_repo
+
+    def test_real_repo_contracts_pass_self_check(self) -> None:
+        self.assertTrue(CONTRACT_PARITY_SCRIPT.is_file())
+        mode = CONTRACT_PARITY_SCRIPT.stat().st_mode
+        self.assertTrue(bool(mode & stat.S_IXUSR), "verify-contract-parity.py must be executable")
+
+        proc = _run(
+            [sys.executable, str(CONTRACT_PARITY_SCRIPT), "--repo", str(REPO_ROOT), "--json"],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["local_files"]), 3)
+        self.assertEqual(data["errors"], [])
+        self.assertEqual(data["warnings"], [])
+
+    def test_local_golden_tamper_and_undeclared_file_always_fail(self) -> None:
+        local_repo, _peer_repo = self._make_pair()
+        contract_dir = local_repo / "spec" / "fixtures" / "contracts" / "eink_offload"
+        target = contract_dir / "auth_status_capabilities.golden.json"
+        orig_bytes = target.read_bytes()
+
+        # Tamper 1 byte -> fails with rc == 1, even if --allow-peer-skew is passed
+        target.write_bytes(orig_bytes + b"\n")
+        for extra in ([], ["--allow-peer-skew"]):
+            proc = _run(
+                [sys.executable, str(CONTRACT_PARITY_SCRIPT), "--repo", str(local_repo), *extra],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("SHA-256 drift", proc.stderr)
+
+        # Restore and drop an undeclared *.golden.json -> fails with rc == 1
+        target.write_bytes(orig_bytes)
+        _write(contract_dir / "undeclared_extra.golden.json", '{"extra": true}\n')
+        proc_extra = _run(
+            [sys.executable, str(CONTRACT_PARITY_SCRIPT), "--repo", str(local_repo)],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(proc_extra.returncode, 1)
+        self.assertIn("undeclared golden file", proc_extra.stderr)
+
+    def test_peer_repo_exact_parity_passes(self) -> None:
+        local_repo, peer_repo = self._make_pair()
+        proc = _run(
+            [
+                sys.executable,
+                str(CONTRACT_PARITY_SCRIPT),
+                "--repo",
+                str(local_repo),
+                "--peer-repo",
+                str(peer_repo),
+                "--json",
+            ],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["local_manifest_sha256"], data["peer_manifest_sha256"])
+        self.assertEqual(data["local_files"], data["peer_files"])
+        self.assertEqual(data["warnings"], [])
+
+    def test_peer_repo_skew_fails_by_default_and_warns_with_allow_peer_skew(self) -> None:
+        local_repo, peer_repo = self._make_pair()
+        peer_dir = peer_repo / "tests" / "contracts" / "eink_offload"
+        peer_golden = peer_dir / "offload_fallback_headers.golden.json"
+        peer_manifest_path = peer_dir / "schema_manifest.json"
+
+        # Simulate a valid peer contract bump (golden file + peer manifest SHA updated together)
+        mutated = peer_golden.read_bytes() + b"\n"
+        peer_golden.write_bytes(mutated)
+        manifest = json.loads(peer_manifest_path.read_text(encoding="utf-8"))
+        manifest["files"][peer_golden.name] = hashlib.sha256(mutated).hexdigest()
+        peer_manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        # Default strict mode -> rc == 1
+        res_strict = _run(
+            [
+                sys.executable,
+                str(CONTRACT_PARITY_SCRIPT),
+                "--repo",
+                str(local_repo),
+                "--peer-repo",
+                str(peer_repo),
+            ],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(res_strict.returncode, 1)
+        self.assertIn("[peer-skew]", res_strict.stderr)
+
+        # With --allow-peer-skew -> rc == 0 and emits WARN
+        res_warn = _run(
+            [
+                sys.executable,
+                str(CONTRACT_PARITY_SCRIPT),
+                "--repo",
+                str(local_repo),
+                "--peer-repo",
+                str(peer_repo),
+                "--allow-peer-skew",
+            ],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(res_warn.returncode, 0, f"STDOUT:\n{res_warn.stdout}\nSTDERR:\n{res_warn.stderr}")
+        self.assertIn("WARN:", res_warn.stderr)
+        self.assertIn("[peer-skew]", res_warn.stderr)
+
+        res_warn_json = _run(
+            [
+                sys.executable,
+                str(CONTRACT_PARITY_SCRIPT),
+                "--repo",
+                str(local_repo),
+                "--peer-repo",
+                str(peer_repo),
+                "--allow-peer-skew",
+                "--json",
+            ],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(res_warn_json.returncode, 0, res_warn_json.stderr)
+        data = json.loads(res_warn_json.stdout)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["allow_peer_skew"])
+        self.assertGreaterEqual(len(data["warnings"]), 2)
+
+        # Peer internal SHA corruption (without updating peer manifest) still fails closed even with --allow-peer-skew
+        peer_golden.write_bytes(mutated + b" ")
+        res_peer_corrupt = _run(
+            [
+                sys.executable,
+                str(CONTRACT_PARITY_SCRIPT),
+                "--repo",
+                str(local_repo),
+                "--peer-repo",
+                str(peer_repo),
+                "--allow-peer-skew",
+            ],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(res_peer_corrupt.returncode, 1)
+        self.assertIn("SHA-256 drift", res_peer_corrupt.stderr)
 
 
 class TestPrePushLock4Hardening(unittest.TestCase):

@@ -64,25 +64,35 @@ for tool in python3 git luacheck luajit busted; do
 done
 
 if [[ -n "$FREEZE_SHA" ]]; then
-  echo "[verify-fast-ci] [0/7] Freeze check against ${FREEZE_SHA}..."
+  echo "[verify-fast-ci] [0/8] Freeze check against ${FREEZE_SHA}..."
   git -C "$REPO_ROOT" diff --exit-code "$FREEZE_SHA" -- \
     _meta.lua main.lua storage.lua usb_auth.lua launcher.lua \
     http_worker.lua api_client.lua diag_logger.lua remote_control.lua net/ ui/ reader/
 fi
 
-echo "[verify-fast-ci] [1/7] Running privacy & secret scan..."
+echo "[verify-fast-ci] [1/8] Running privacy & secret scan..."
 python3 "${REPO_ROOT}/scripts/privacy-scan.py" --repo "${REPO_ROOT}"
 
-echo "[verify-fast-ci] [2/7] Verifying docs/DECISIONS.md AT-* constants..."
+echo "[verify-fast-ci] [2/8] Verifying docs/DECISIONS.md AT-* constants..."
 python3 "${REPO_ROOT}/scripts/verify-decisions.py"
 
-echo "[verify-fast-ci] [3/7] Verifying INVARIANTS ref-count GC, line caps & test discipline..."
+echo "[verify-fast-ci] [3/8] Verifying INVARIANTS ref-count GC, line caps & test discipline..."
 python3 "${REPO_ROOT}/scripts/verify-invariants.py" --repo "${REPO_ROOT}"
 
-echo "[verify-fast-ci] [4/7] Running luacheck..."
+echo "[verify-fast-ci] [4/8] Verifying eink_offload golden contract parity & CI deps syntax..."
+CONTRACT_PARITY_RAN=0
+if [[ -f "${REPO_ROOT}/scripts/verify-contract-parity.py" || -f "${REPO_ROOT}/spec/fixtures/contracts/eink_offload/schema_manifest.json" ]]; then
+  python3 "${REPO_ROOT}/scripts/verify-contract-parity.py" --repo "${REPO_ROOT}"
+  CONTRACT_PARITY_RAN=1
+fi
+if [[ -f "${REPO_ROOT}/scripts/ci/install-ci-deps.sh" || -d "${REPO_ROOT}/scripts/ci" ]]; then
+  bash -n "${REPO_ROOT}/scripts/ci/install-ci-deps.sh"
+fi
+
+echo "[verify-fast-ci] [5/8] Running luacheck..."
 (cd "${REPO_ROOT}" && luacheck .)
 
-echo "[verify-fast-ci] [5/7] Running LuaJIT loadfile check (60-upvalue & syntax guard)..."
+echo "[verify-fast-ci] [6/8] Running LuaJIT loadfile check (60-upvalue & syntax guard)..."
 (
   cd "${REPO_ROOT}"
   lua_count=0
@@ -93,10 +103,10 @@ echo "[verify-fast-ci] [5/7] Running LuaJIT loadfile check (60-upvalue & syntax 
   echo "luajit loadfile: OK (${lua_count} files)"
 )
 
-echo "[verify-fast-ci] [6/7] Running busted (LuaJIT 2.1)..."
+echo "[verify-fast-ci] [7/8] Running busted (LuaJIT 2.1)..."
 (cd "${REPO_ROOT}" && busted --lua=luajit -v)
 
-echo "[verify-fast-ci] [7/7] Running Python gate, CI & privacy contract unit tests..."
+echo "[verify-fast-ci] [8/8] Running Python gate, CI & privacy contract unit tests..."
 UNITTEST_TARGETS=("scripts/test_gates_and_privacy.py")
 if [[ -f "${REPO_ROOT}/scripts/test_ci_and_lock4.py" ]]; then
   UNITTEST_TARGETS+=("scripts/test_ci_and_lock4.py")
@@ -106,28 +116,32 @@ fi
 if [[ "$NO_RECEIPT" -eq 0 ]]; then
   if [[ -z "$(git -C "${REPO_ROOT}" status --porcelain)" ]]; then
     echo "[verify-fast-ci] Issuing Schema v2 HMAC receipt for fast_ci..."
-    python3 - "${REPO_ROOT}" "${RECEIPTS_DIR}" "${FREEZE_SHA}" <<'PY'
+    python3 - "${REPO_ROOT}" "${RECEIPTS_DIR}" "${FREEZE_SHA}" "${CONTRACT_PARITY_RAN}" <<'PY'
 import sys
 from pathlib import Path
 
 repo = Path(sys.argv[1]).resolve()
 receipts_dir = sys.argv[2].strip() or None
 freeze_sha = sys.argv[3].strip() or None
+contract_parity_ran = sys.argv[4].strip() == "1"
 
 sys.path.insert(0, str(repo / "scripts"))
 from lib import gate_attestation as ga
 
-details = {
-    "checks": [
-        "privacy-scan",
-        "verify-decisions",
-        "verify-invariants",
-        "luacheck",
-        "luajit-loadfile-60upvalue",
-        "busted-luajit",
-        "unittest-gates-and-privacy",
-    ],
-}
+checks = [
+    "privacy-scan",
+    "verify-decisions",
+    "verify-invariants",
+]
+if contract_parity_ran:
+    checks.append("verify-contract-parity")
+checks.extend([
+    "luacheck",
+    "luajit-loadfile-60upvalue",
+    "busted-luajit",
+    "unittest-gates-and-privacy",
+])
+details = {"checks": checks}
 if freeze_sha:
     details["freeze_check_sha"] = freeze_sha
 

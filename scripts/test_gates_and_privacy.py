@@ -1545,6 +1545,515 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, f"expected fail-closed for {label}")
                 self.assertIn(expect_err, res.stdout + res.stderr, f"missing error token for {label}")
 
+    def test_write_hd_sheet_png_exact_1to1_zero_lsb_copy_for_640x480(self) -> None:
+        import importlib.util
+        import struct
+        import zlib
+
+        verifier = REPO_ROOT / "scripts/e2e/verify-visual-groundtruth.py"
+        spec = importlib.util.spec_from_file_location("vvg_1to1_test", verifier)
+        assert spec is not None and spec.loader is not None
+        vvg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vvg)
+
+        def make_pattern_rgb_png(w: int, h: int) -> bytes:
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)
+                for x in range(w):
+                    r = (x * 7 + y * 13) & 0xFF
+                    g = 0 if ((x + y) & 1) == 0 else 255
+                    b = ((x * 3) ^ (y * 5)) & 0xFF
+                    raw.extend((r, g, b))
+
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), level=1))
+                + chunk(b"IEND", b"")
+            )
+
+        src_640 = vvg.decode_png_bytes(make_pattern_rgb_png(640, 480))
+        tall_tile = vvg.decode_png_bytes(make_pattern_rgb_png(360, 480))
+
+        with tempfile.TemporaryDirectory(prefix="ko-1to1-copy-") as td:
+            out_mixed = Path(td) / "sheet10_mixed.png"
+            _sw, _sh, png_bytes = vvg.write_hd_sheet_png(
+                [("T1 P5 1:1 LOCAL", src_640), ("T2 NIGHT SHELF", tall_tile)],
+                out_mixed,
+                max_cols=3,
+                tile_w=640,
+            )
+            decoded_sheet = vvg.decode_png_bytes(png_bytes)
+
+            # Tile 0 is placed at col=0, row=0; tall_tile scales to round(640 * 480 / 360) = 853.
+            cell_img_h = max(480, int(round(640 * (480 / 360.0))))
+            off_x = vvg.HD_TILE_PAD + vvg.HD_TILE_BORDER
+            off_y = vvg.HD_TILE_PAD + vvg.HD_TILE_BORDER + vvg.HD_HEADER_HEIGHT + (cell_img_h - 480) // 2
+
+            # Verify 100% pixel-exact (0 LSB) equality across every single row & pixel of the 640x480 tile!
+            for y in range(480):
+                expected_row = src_640.rows[y]
+                actual_row = decoded_sheet.rows[off_y + y][off_x * 3 : (off_x + 640) * 3]
+                self.assertEqual(actual_row, expected_row, f"non-zero LSB drift at row y={y}")
+
+    def test_visual_verifier_fixed_10_sheets_and_require_all_10_flag(self) -> None:
+        import importlib.util
+        import struct
+        import zlib
+
+        verifier = REPO_ROOT / "scripts/e2e/verify-visual-groundtruth.py"
+        spec = importlib.util.spec_from_file_location("vvg_10sheets", verifier)
+        assert spec is not None and spec.loader is not None
+        vvg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vvg)
+
+        self.assertEqual(
+            vvg.FIXED_10_SHEET_NAMES,
+            vvg.FIXED_9_SHEET_NAMES + ("sheets/10_1to1_typography_dither_and_night.png",),
+        )
+
+        srv_path = REPO_ROOT / "scripts/e2e/synthetic_ma_server.py"
+        srv_spec = importlib.util.spec_from_file_location("synth_srv_10", srv_path)
+        assert srv_spec is not None and srv_spec.loader is not None
+        srv = importlib.util.module_from_spec(srv_spec)
+        srv_spec.loader.exec_module(srv)
+
+        def make_png_rgb(w: int, h: int, *, rgbk: bool = False) -> bytes:
+            raw = bytearray()
+            for y in range(h):
+                raw.append(0)
+                if rgbk:
+                    hw = w // 2
+                    if y < h // 2:
+                        raw.extend(b"\xff\x00\x00" * hw + b"\x00\xff\x00" * (w - hw))
+                    else:
+                        raw.extend(b"\x00\x00\xff" * hw + b"\x00\x00\x00" * (w - hw))
+                else:
+                    if 20 <= y < 120:
+                        raw.extend(b"\xff\xff\xff" * 20 + b"\x10\x10\x10" * 100 + b"\xff\xff\xff" * (w - 120))
+                    else:
+                        raw.extend(b"\xff\xff\xff" * w)
+
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bytes(raw), level=1))
+                + chunk(b"IEND", b"")
+            )
+
+        def crop_gray(png_bytes: bytes, cx: int, cy: int) -> bytes:
+            img = vvg.decode_png_bytes(png_bytes)
+            sx = max(0, min(img.width - 640, cx))
+            sy = max(0, min(img.height - 480, cy))
+            return srv.build_png_gray(640, 480, lambda y, _w, _h: img.rows[sy + y][sx : sx + 640], compress_level=1)
+
+        cat = srv.SyntheticCatalog(api_key="test", offload_mode="enabled")
+        p5_loc_b, _, _ = cat.build_offload_page_response(
+            "book-manga-01", 7, 1360, 1814,
+            {"eink_preset": ["balanced"], "w": ["1404"], "h": ["1872"], "crop": ["1"], "gray": ["1"], "fit": ["contain"], "dither": ["none"]},
+        )
+        p5_off_b, _, _ = cat.build_offload_page_response(
+            "book-manga-01", 7, 1360, 1814,
+            {"eink_preset": ["crisp_bw"], "w": ["1404"], "h": ["1872"], "crop": ["1"], "gray": ["1"], "fit": ["contain"]},
+        )
+        p6_off_b, _, _ = cat.build_offload_page_response(
+            "book-manga-01", 8, 2880, 3840,
+            {"eink_preset": ["crisp_bw"], "w": ["1404"], "h": ["1872"], "crop": ["1"], "gray": ["1"], "fit": ["contain"]},
+        )
+        i5_loc = vvg.decode_png_bytes(p5_loc_b)
+        i5_off = vvg.decode_png_bytes(p5_off_b)
+        i6_off = vvg.decode_png_bytes(p6_off_b)
+        roi_09a = crop_gray(p5_loc_b, i5_loc.width // 2 - 320, i5_loc.height // 2 - 240)
+        roi_09b = crop_gray(p5_off_b, i5_off.width // 2 - 320, i5_off.height // 2 - 240)
+        roi_09c = crop_gray(p6_off_b, i6_off.width // 2 - 320, i6_off.height // 2 - 240)
+        y_center_d = int(round(i5_off.height * ((674 + 466 + 60 + 233) / 1814.0)))
+        roi_09d = crop_gray(p5_off_b, i5_off.width // 2 - 320, y_center_d - 240)
+
+        png_bw = make_png_rgb(360, 480)
+        png_land = make_png_rgb(480, 360)
+        png_rgbk = make_png_rgb(360, 360, rgbk=True)
+
+        with tempfile.TemporaryDirectory(prefix="ko-test-10sheets-") as td:
+            e2e_out = Path(td) / "e2e_out"
+            e2e_out.mkdir()
+
+            def add_group(
+                dirname: str,
+                platform: str,
+                profile: str,
+                shots: list[tuple[str, str, bytes, list[str], bool]],
+                *,
+                stack_id: str | None = None,
+                extra_gt: dict[str, object] | None = None,
+            ) -> None:
+                d = e2e_out / dirname
+                d.mkdir(parents=True, exist_ok=True)
+                gt_shots = []
+                for fname, step, blob, texts, color_cal in shots:
+                    (d / fname).write_bytes(blob)
+                    gt_shots.append({
+                        "filename": fname,
+                        "step": step,
+                        "platform": platform,
+                        "profile": profile,
+                        "stack_id": stack_id,
+                        "expected_texts": texts,
+                        "expect_color_calibration": color_cal,
+                    })
+                gt: dict[str, object] = {
+                    "schema_version": 2,
+                    "mode": "full",
+                    "platform": platform,
+                    "profile": profile,
+                    "stack_id": stack_id,
+                    "crash_count": 0,
+                    "screenshots": gt_shots,
+                }
+                if extra_gt:
+                    gt.update(extra_gt)
+                (d / "journey_groundtruth.json").write_text(json.dumps(gt, indent=2), encoding="utf-8")
+
+            add_group("desktop_kindle-entry-6", "desktop", "kindle-entry-6", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf A"], False),
+            ])
+            add_group(
+                "desktop_kobo-aura-one-78",
+                "desktop",
+                "kobo-aura-one-78",
+                [
+                    ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf B"], False),
+                    ("07_bookshelf_settings.png", "bookshelf_settings", png_bw, ["搜索漫画"], False),
+                    ("07b_bookshelf_night.png", "bookshelf_night", png_bw, [], False),
+                    ("07c_reader_night_drawer.png", "reader_night_drawer", png_bw, [], False),
+                    ("08_epub_reader.png", "epub_reader", png_bw, ["第一章 起点"], False),
+                    ("09_special_geom_p1_upscale.png", "special_geom_p1_upscale", png_bw, [], False),
+                    ("09a_roi_1to1_p5_local.png", "roi_1to1_p5_local", roi_09a, [], False),
+                    ("09b_roi_1to1_p5_offload.png", "roi_1to1_p5_offload", roi_09b, [], False),
+                    ("09c_roi_1to1_p6_offload_downscale.png", "roi_1to1_p6_offload_downscale", roi_09c, [], False),
+                    ("09d_roi_1to1_ramp_and_white.png", "roi_1to1_ramp_and_white", roi_09d, [], False),
+                ],
+                extra_gt={"roi_1to1_meta": {"dithered": True, "p5": {"applied_ops": {"dithered": True}}}},
+            )
+            add_group("desktop_kindle-scribe-10-portrait", "desktop", "kindle-scribe-10-portrait", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf C"], False),
+            ])
+            add_group("desktop_kindle-scribe-10-landscape", "desktop", "kindle-scribe-10-landscape", [
+                ("01_bookshelf.png", "bookshelf", png_land, ["Shelf D"], False),
+            ])
+            add_group("desktop_color-eink-7", "desktop", "color-eink-7", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf E"], False),
+                ("12_special_geom_p4_color_cal.png", "special_geom_p4_color_cal", png_rgbk, [], True),
+            ])
+            add_group("stack1_kobo_mxcfb", "kobo", "stack1_kobo_mxcfb", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["kobo"], False),
+            ], stack_id="stack1_kobo_mxcfb")
+            add_group("stack4_kindle_softfp_160m", "kindle", "stack4_kindle_softfp_160m", [
+                ("01_bookshelf.png", "bookshelf", png_bw, ["kindle"], False),
+            ], stack_id="stack4_kindle_softfp_160m")
+            add_group("android_slot-api30", "android", "android_slot-api30", [
+                ("01_android_bookshelf.png", "android_bookshelf", png_bw, ["android"], False),
+            ])
+
+            manifest_out = e2e_out / "visual_manifest.json"
+            res = subprocess.run(
+                [
+                    sys.executable, str(verifier),
+                    "--input-dir", str(e2e_out),
+                    "--manifest-out", str(manifest_out),
+                    "--strict",
+                    "--require-all-10-sheets",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["sheet_count"], 10)
+            self.assertEqual([s["path"] for s in manifest["screenshots"]], list(vvg.FIXED_10_SHEET_NAMES))
+            self.assertTrue(manifest["roi_1to1_metrics"]["ok"])
+
+            # Sheet 02 must skip 09a..09d and 07c_reader_night_drawer.png
+            sheet02 = next(s for s in manifest["screenshots"] if s["path"] == "sheets/02_desktop_kobo_aura_one_78.png")
+            sheet02_raws = [t["raw_path"] for t in sheet02["tiles"]]
+            for excluded in (
+                "09a_roi_1to1_p5_local.png",
+                "09b_roi_1to1_p5_offload.png",
+                "09c_roi_1to1_p6_offload_downscale.png",
+                "09d_roi_1to1_ramp_and_white.png",
+                "07c_reader_night_drawer.png",
+            ):
+                self.assertFalse(any(p.endswith(excluded) for p in sheet02_raws), f"{excluded} leaked into Sheet 02")
+
+            # Sheet 10 must contain all 6 expected tiles
+            sheet10 = manifest["screenshots"][9]
+            self.assertEqual(sheet10["tile_count"], 6)
+            self.assertEqual(
+                [t["label"] for t in sheet10["tiles"]],
+                [
+                    "T1 P5 1:1 LOCAL",
+                    "T2 P5 1:1 OFFLOAD",
+                    "T3 P6 0.49X OFFLOAD",
+                    "T4 RAMP DITHER+WHITE",
+                    "T5 NIGHT BOOKSHELF",
+                    "T6 NIGHT READER+DRAWER",
+                ],
+            )
+
+            # Removing all Sheet 10 source images causes --require-all-10-sheets to fail closed (while --require-all-9-sheets passes)
+            kobo_dir = e2e_out / "desktop_kobo-aura-one-78"
+            removed = {
+                "07b_bookshelf_night.png",
+                "07c_reader_night_drawer.png",
+                "09a_roi_1to1_p5_local.png",
+                "09b_roi_1to1_p5_offload.png",
+                "09c_roi_1to1_p6_offload_downscale.png",
+                "09d_roi_1to1_ramp_and_white.png",
+            }
+            for fname in removed:
+                (kobo_dir / fname).unlink()
+            gt_k = json.loads((kobo_dir / "journey_groundtruth.json").read_text(encoding="utf-8"))
+            gt_k["screenshots"] = [s for s in gt_k["screenshots"] if s["filename"] not in removed]
+            gt_k.pop("roi_1to1_meta", None)
+            (kobo_dir / "journey_groundtruth.json").write_text(json.dumps(gt_k), encoding="utf-8")
+            shutil.rmtree(e2e_out / "sheets")
+
+            res_miss10 = subprocess.run(
+                [sys.executable, str(verifier), "--input-dir", str(e2e_out), "--strict", "--require-all-10-sheets"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_miss10.returncode, 1)
+            self.assertIn("10_1to1_typography_dither_and_night.png", res_miss10.stderr)
+
+            shutil.rmtree(e2e_out / "sheets")
+            res_ok9 = subprocess.run(
+                [sys.executable, str(verifier), "--input-dir", str(e2e_out), "--strict", "--require-all-9-sheets"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ok9.returncode, 0, msg=res_ok9.stdout + res_ok9.stderr)
+
+    def test_visual_verifier_roi_1to1_four_hard_metrics_pass_and_individual_fail_closed(self) -> None:
+        import importlib.util
+
+        verifier = REPO_ROOT / "scripts/e2e/verify-visual-groundtruth.py"
+        srv_path = REPO_ROOT / "scripts/e2e/synthetic_ma_server.py"
+        srv_spec = importlib.util.spec_from_file_location("synth_srv_roi", srv_path)
+        assert srv_spec is not None and srv_spec.loader is not None
+        srv = importlib.util.module_from_spec(srv_spec)
+        srv_spec.loader.exec_module(srv)
+
+        def build_roi_quad_grid(
+            *,
+            thin_stroke_luma: int = 0,
+            blur_text: bool = False,
+            dirty_white_xy: tuple[int, int, int] | None = None,
+            dither: str = "floyd16",
+        ) -> list[bytearray]:
+            rows = [bytearray([255] * 640) for _ in range(480)]
+            q1 = srv._build_roi_text_rows(320, 240, 1)
+            for y in range(240):
+                for x in range(320):
+                    v = q1[y][x]
+                    if v == 0 and y < 92:
+                        v = thin_stroke_luma
+                    rows[y][x] = v
+            if blur_text:
+                # 5x5 average filter inside ROI-Text crushes edge gradient p99 (< 0.90 of sharp local)
+                # while preserving a dark 3px stroke core in the 1px band so ONLY Metric 2 fails!
+                src_copy = [bytes(r) for r in rows]
+                for y in range(20, 220):
+                    for x in range(20, 300):
+                        acc = 0
+                        for dy in range(-2, 3):
+                            ry = src_copy[y + dy]
+                            for dx in range(-2, 3):
+                                acc += ry[x + dx]
+                        rows[y][x] = acc // 25
+                # Paint a soft gradient spot down to luma=10 (30px wide) so min_stroke_luma <= 15 still passes
+                for dy in range(-12, 13):
+                    for dx in range(-12, 13):
+                        dist = max(abs(dx), abs(dy))
+                        v = min(255, 10 + dist * 20)
+                        if v < rows[56 + dy][160 + dx]:
+                            rows[56 + dy][160 + dx] = v
+            # Q3 ramp
+            q3_ramp = srv._build_ramp_band_rows(300, 224, dither=dither)
+            for dy, r in enumerate(q3_ramp):
+                rows[248 + dy][10:310] = r
+            # Q4 halftone
+            q4 = srv._build_roi_halftone_rows(320, 240, 1)
+            for y in range(240):
+                rows[240 + y][320:640] = q4[y]
+            if dirty_white_xy is not None:
+                dx, dy, val = dirty_white_xy
+                rows[dy][dx] = val
+            return rows
+
+        def build_ramp_white_grid(*, mode: str = "floyd16") -> list[bytearray]:
+            rows = [bytearray([255] * 640) for _ in range(480)]
+            if mode == "bare4bit":
+                denom = 619.0
+                base = bytes(int(round(int(round((dx * 255.0) / denom)) / 17.0)) * 17 for dx in range(620))
+                for dy in range(224):
+                    rows[8 + dy][10:630] = base
+            else:
+                ramp_rows = srv._build_ramp_band_rows(620, 224, dither=mode)
+                for dy, r in enumerate(ramp_rows):
+                    rows[8 + dy][10:630] = r
+            return rows
+
+        def encode_grid(grid: list[bytearray]) -> bytes:
+            return srv.build_png_gray(640, 480, lambda y, _w, _h: bytes(grid[y]), compress_level=1)
+
+        sharp_local = encode_grid(build_roi_quad_grid(dither="none"))
+        sharp_offload = encode_grid(build_roi_quad_grid(dither="floyd16"))
+        ramp_floyd = encode_grid(build_ramp_white_grid(mode="floyd16"))
+        dummy_night = srv.build_bw_manga_page_gray_png(360, 480, 1)
+
+        def run_case(
+            tag: str,
+            img_09a: bytes,
+            img_09b: bytes,
+            img_09c: bytes,
+            img_09d: bytes,
+            *,
+            dithered: bool = True,
+        ) -> tuple[subprocess.CompletedProcess[str], dict[str, object], bool]:
+            with tempfile.TemporaryDirectory(prefix=f"ko-roi-{tag}-") as td:
+                root = Path(td)
+                sub = root / "desktop_kobo-aura-one-78"
+                sub.mkdir()
+                (sub / "09a_roi_1to1_p5_local.png").write_bytes(img_09a)
+                (sub / "09b_roi_1to1_p5_offload.png").write_bytes(img_09b)
+                (sub / "09c_roi_1to1_p6_offload_downscale.png").write_bytes(img_09c)
+                (sub / "09d_roi_1to1_ramp_and_white.png").write_bytes(img_09d)
+                (sub / "07b_bookshelf_night.png").write_bytes(dummy_night)
+                (sub / "07c_reader_night_drawer.png").write_bytes(dummy_night)
+                gt = {
+                    "schema_version": 2,
+                    "mode": "full",
+                    "platform": "desktop",
+                    "profile": "kobo-aura-one-78",
+                    "crash_count": 0,
+                    "roi_1to1_meta": {
+                        "dithered": dithered,
+                        "p5": {"applied_ops": {"dithered": dithered}},
+                        "p6": {"applied_ops": {"dithered": dithered}},
+                    },
+                    "screenshots": [
+                        {"filename": "09a_roi_1to1_p5_local.png", "step": "roi_1to1_p5_local"},
+                        {"filename": "09b_roi_1to1_p5_offload.png", "step": "roi_1to1_p5_offload"},
+                        {"filename": "09c_roi_1to1_p6_offload_downscale.png", "step": "roi_1to1_p6_offload_downscale"},
+                        {"filename": "09d_roi_1to1_ramp_and_white.png", "step": "roi_1to1_ramp_and_white"},
+                        {"filename": "07b_bookshelf_night.png", "step": "bookshelf_night"},
+                        {"filename": "07c_reader_night_drawer.png", "step": "reader_night_drawer"},
+                    ],
+                }
+                (sub / "journey_groundtruth.json").write_text(json.dumps(gt), encoding="utf-8")
+                manifest_path = root / "visual_manifest.json"
+                proc = subprocess.run(
+                    [sys.executable, str(verifier), "--input-dir", str(root), "--manifest-out", str(manifest_path), "--strict"],
+                    capture_output=True,
+                    text=True,
+                )
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                sheet10_exists = (root / "sheets/10_1to1_typography_dither_and_night.png").is_file()
+                return proc, manifest, sheet10_exists
+
+        # Positive full-green case: crisp 1px black text, p99_grad_ratio >= 0.90, 0 dirty white, >= 24 Floyd buckets
+        proc_ok, man_ok, s10_ok = run_case("pass", sharp_local, sharp_offload, sharp_offload, ramp_floyd)
+        self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stdout + proc_ok.stderr)
+        self.assertTrue(s10_ok)
+        rm_ok = man_ok["roi_1to1_metrics"]
+        self.assertTrue(rm_ok["ok"])
+        self.assertLessEqual(rm_ok["p5_offload_min_stroke_luma"], 15)
+        self.assertLessEqual(rm_ok["p6_offload_min_stroke_luma"], 15)
+        self.assertGreaterEqual(rm_ok["p99_grad_ratio"], 0.90)
+        self.assertEqual(rm_ok["max_dirty_white_ratio"], 0.0)
+        self.assertGreaterEqual(rm_ok["ramp_effective_buckets"], 24)
+
+        # Negative Case 1: 1px thin strokes washed out to luma=60 (while 2px/3px remain luma=0)
+        washed_09b = encode_grid(build_roi_quad_grid(thin_stroke_luma=60, dither="floyd16"))
+        p1, m1, s10_1 = run_case("fail-m1", sharp_local, washed_09b, sharp_offload, ramp_floyd)
+        self.assertEqual(p1.returncode, 1)
+        self.assertTrue(s10_1, "Decision 2A: Sheet 10 must still be generated when Metric 1 fails")
+        self.assertFalse(m1["ok"])
+        self.assertFalse(m1["roi_1to1_metrics"]["ok"])
+        self.assertEqual(m1["roi_1to1_metrics"]["p5_offload_min_stroke_luma"], 60)
+        self.assertEqual(m1["roi_1to1_metrics"]["p5_offload_full_roi_text_min_luma"], 0)
+        self.assertIn("min_stroke_luma", p1.stderr)
+
+        # Negative Case 2: blurred 09b drops p99_grad_ratio < 0.90 (while keeping min_stroke_luma <= 15)
+        blurred_09b = encode_grid(build_roi_quad_grid(blur_text=True, dither="floyd16"))
+        p2, m2, s10_2 = run_case("fail-m2", sharp_local, blurred_09b, sharp_offload, ramp_floyd)
+        self.assertEqual(p2.returncode, 1)
+        self.assertTrue(s10_2, "Decision 2A: Sheet 10 must still be generated when Metric 2 fails")
+        self.assertFalse(m2["ok"])
+        self.assertLessEqual(m2["roi_1to1_metrics"]["p5_offload_min_stroke_luma"], 15)
+        self.assertLess(m2["roi_1to1_metrics"]["p99_grad_ratio"], 0.90)
+        self.assertIn("p99_grad_ratio", p2.stderr)
+
+        # Negative Case 3: single luma=128 dirty pixel injected into ROI-CleanWhite
+        dirty_09b = encode_grid(build_roi_quad_grid(dirty_white_xy=(450, 100, 128), dither="floyd16"))
+        p3, m3, s10_3 = run_case("fail-m3", sharp_local, dirty_09b, sharp_offload, ramp_floyd)
+        self.assertEqual(p3.returncode, 1)
+        self.assertTrue(s10_3, "Decision 2A: Sheet 10 must still be generated when Metric 3 fails")
+        self.assertFalse(m3["ok"])
+        self.assertEqual(m3["roi_1to1_metrics"]["clean_white"]["p5_offload_clean_white"]["dirty_pixels"], 1)
+        self.assertGreater(m3["roi_1to1_metrics"]["max_dirty_white_ratio"], 0.0)
+        self.assertIn("dirty_white_ratio", p3.stderr)
+
+        # Negative Case 4: dithered=true but bare 4-bit truncated ramp has <= 16 buckets (< 24)
+        bare4_09d = encode_grid(build_ramp_white_grid(mode="bare4bit"))
+        p4, m4, s10_4 = run_case("fail-m4", sharp_local, sharp_offload, sharp_offload, bare4_09d, dithered=True)
+        self.assertEqual(p4.returncode, 1)
+        self.assertTrue(s10_4, "Decision 2A: Sheet 10 must still be generated when Metric 4 fails")
+        self.assertFalse(m4["ok"])
+        self.assertLessEqual(m4["roi_1to1_metrics"]["ramp_effective_buckets"], 16)
+        self.assertGreaterEqual(m4["roi_1to1_metrics"]["ramp_effective_buckets"], 12)
+        self.assertIn("ramp_effective_buckets", p4.stderr)
+
+    def test_synthetic_server_p5_p6_targets_and_offload_cache_key_isolation(self) -> None:
+        import importlib.util
+
+        srv_path = REPO_ROOT / "scripts/e2e/synthetic_ma_server.py"
+        srv_spec = importlib.util.spec_from_file_location("synth_srv_cache", srv_path)
+        assert srv_spec is not None and srv_spec.loader is not None
+        srv = importlib.util.module_from_spec(srv_spec)
+        srv_spec.loader.exec_module(srv)
+
+        cat = srv.SyntheticCatalog(api_key="test", offload_mode="enabled")
+        self.assertEqual(len(cat.manga_pages), 8)
+        self.assertEqual(cat.manga_pages[1][4], "001_bw.png")
+        self.assertEqual(cat.manga_pages[6][4], "006_baseline.jpg")
+        self.assertEqual((cat.manga_pages[7][2], cat.manga_pages[7][3], cat.manga_pages[7][4]), (1360, 1814, "007_p5_1to1.png"))
+        self.assertEqual((cat.manga_pages[8][2], cat.manga_pages[8][3], cat.manga_pages[8][4]), (2880, 3840, "008_p6_downscale.png"))
+
+        b_none, _, h_none = cat.build_offload_page_response(
+            "book-manga-01", 7, 1360, 1814,
+            {"eink_preset": ["balanced"], "w": ["1404"], "h": ["1872"], "crop": ["1"], "gray": ["1"], "dither": ["none"]},
+        )
+        b_floyd, _, h_floyd = cat.build_offload_page_response(
+            "book-manga-01", 7, 1360, 1814,
+            {"eink_preset": ["crisp_bw"], "w": ["1404"], "h": ["1872"], "crop": ["1"], "gray": ["1"], "dither": ["floyd16"]},
+        )
+        self.assertNotEqual(b_none, b_floyd, "offload cache_key must isolate dither/preset combinations")
+        self.assertNotIn("dithered", h_none["X-MA-Applied-Ops"])
+        self.assertIn("dithered", h_floyd["X-MA-Applied-Ops"])
+        self.assertEqual(h_floyd["X-MA-Offload-Preset"], "crisp_bw")
+
 
 class TestVerifyInvariantsAndReleaseNotesLock(unittest.TestCase):
     def setUp(self) -> None:

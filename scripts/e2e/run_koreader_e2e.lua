@@ -76,36 +76,25 @@ local CFG = {
 local H = {}
 
 function H.dirname(path)
-    if type(path) ~= "string" then
-        return "."
-    end
-    local clean = path:gsub("/+$", "")
-    return clean:match("^(.*)/[^/]+$") or "."
+    if type(path) ~= "string" then return "." end
+    return path:gsub("/+$", ""):match("^(.*)/[^/]+$") or "."
 end
 
 function H.mkdirRecursive(dir)
-    if type(dir) ~= "string" or dir == "" or dir == "." or dir == "/" then
-        return true
-    end
+    if type(dir) ~= "string" or dir == "" or dir == "." or dir == "/" then return true end
     local clean = dir:gsub("/+$", "")
     local attr = lfs.attributes(clean)
-    if attr then
-        return attr.mode == "directory"
-    end
+    if attr then return attr.mode == "directory" end
     H.mkdirRecursive(H.dirname(clean))
     return lfs.mkdir(clean) ~= nil or lfs.attributes(clean, "mode") == "directory"
 end
 
 function H.removeRecursive(path)
     local attr = lfs.symlinkattributes(path)
-    if not attr then
-        return
-    end
+    if not attr then return end
     if attr.mode == "directory" then
         for entry in lfs.dir(path) do
-            if entry ~= "." and entry ~= ".." then
-                H.removeRecursive(path .. "/" .. entry)
-            end
+            if entry ~= "." and entry ~= ".." then H.removeRecursive(path .. "/" .. entry) end
         end
         lfs.rmdir(path)
     else
@@ -127,14 +116,10 @@ function H.copyDirRecursive(src_dir, dst_dir)
     assert(H.mkdirRecursive(dst_dir), "failed to create dir: " .. tostring(dst_dir))
     for entry in lfs.dir(src_dir) do
         if entry ~= "." and entry ~= ".." then
-            local s = src_dir .. "/" .. entry
-            local d = dst_dir .. "/" .. entry
+            local s, d = src_dir .. "/" .. entry, dst_dir .. "/" .. entry
             local mode = lfs.attributes(s, "mode")
-            if mode == "directory" then
-                H.copyDirRecursive(s, d)
-            elseif mode == "file" then
-                H.copyFile(s, d)
-            end
+            if mode == "directory" then H.copyDirRecursive(s, d)
+            elseif mode == "file" then H.copyFile(s, d) end
         end
     end
 end
@@ -162,56 +147,34 @@ function H.unzipPackage(zip_path, dest_dir)
 end
 
 function H.jsonEscape(str)
+    local map = { ["\\"] = "\\\\", ['"'] = '\\"', ["\b"] = "\\b", ["\f"] = "\\f", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
     return (tostring(str):gsub('[\\"\b\f\n\r\t%z\001-\031]', function(ch)
-        local map = {
-            ["\\"] = "\\\\",
-            ['"'] = '\\"',
-            ["\b"] = "\\b",
-            ["\f"] = "\\f",
-            ["\n"] = "\\n",
-            ["\r"] = "\\r",
-            ["\t"] = "\\t",
-        }
         return map[ch] or string.format("\\u%04x", ch:byte(1))
     end))
 end
 
 function H.encodeJson(val)
     local t = type(val)
-    if val == nil then
-        return "null"
-    elseif t == "boolean" then
-        return val and "true" or "false"
+    if val == nil then return "null"
+    elseif t == "boolean" then return val and "true" or "false"
     elseif t == "number" then
-        if val ~= val or val == math.huge or val == -math.huge then
-            return "null"
-        end
+        if val ~= val or val == math.huge or val == -math.huge then return "null" end
         return tostring(val)
-    elseif t == "string" then
-        return '"' .. H.jsonEscape(val) .. '"'
+    elseif t == "string" then return '"' .. H.jsonEscape(val) .. '"'
     elseif t == "table" then
-        local count = 0
-        local max_idx = 0
-        local is_array = true
+        local count, max_idx, is_array = 0, 0, true
         for k in pairs(val) do
             count = count + 1
-            if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
-                is_array = false
-            elseif k > max_idx then
-                max_idx = k
-            end
+            if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then is_array = false
+            elseif k > max_idx then max_idx = k end
         end
         if is_array and max_idx == count then
             local parts = {}
-            for i = 1, max_idx do
-                parts[i] = H.encodeJson(val[i])
-            end
+            for i = 1, max_idx do parts[i] = H.encodeJson(val[i]) end
             return "[" .. table.concat(parts, ",") .. "]"
         end
         local keys = {}
-        for k in pairs(val) do
-            keys[#keys + 1] = tostring(k)
-        end
+        for k in pairs(val) do keys[#keys + 1] = tostring(k) end
         table.sort(keys)
         local parts = {}
         for i = 1, #keys do
@@ -233,34 +196,22 @@ function H.writeJsonFile(path, tbl)
 end
 
 function H.decodeJsonSafe(raw)
-    local ok_r, rj = pcall(require, "rapidjson")
-    if ok_r and type(rj) == "table" and type(rj.decode) == "function" then
-        local ok_d, parsed = pcall(rj.decode, raw)
-        if ok_d then
-            return parsed
+    for _, mod_name in ipairs({ "rapidjson", "json" }) do
+        local ok_m, mod = pcall(require, mod_name)
+        if ok_m and type(mod) == "table" and type(mod.decode) == "function" then
+            local ok_d, parsed = pcall(mod.decode, raw)
+            if ok_d then return parsed end
         end
-    end
-    local ok_j, json_mod = pcall(require, "json")
-    if not ok_j or type(json_mod) ~= "table" or type(json_mod.decode) ~= "function" then
-        return nil
-    end
-    local ok_d, parsed = pcall(json_mod.decode, raw)
-    if ok_d then
-        return parsed
     end
     return nil
 end
 
 function H.appendNonEmptyText(dst, val)
-    if type(val) ~= "string" then
-        return
-    end
+    if type(val) ~= "string" then return end
     local trimmed = val:match("^%s*(.-)%s*$")
     if trimmed and trimmed ~= "" then
         for i = 1, #dst do
-            if dst[i] == trimmed then
-                return
-            end
+            if dst[i] == trimmed then return end
         end
         dst[#dst + 1] = trimmed
     end
@@ -268,46 +219,31 @@ end
 
 function H.extractDynamicTextsFromSeries(series_obj)
     local out = {}
-    if type(series_obj) ~= "table" then
-        return out
+    if type(series_obj) ~= "table" then return out end
+    local function addLines(s)
+        if type(s) == "string" and s ~= "" then
+            H.appendNonEmptyText(out, s)
+            for line in (s .. "\n"):gmatch("([^\n]*)\n") do H.appendNonEmptyText(out, line) end
+        end
     end
     H.appendNonEmptyText(out, series_obj.title)
     H.appendNonEmptyText(out, series_obj.name)
     local meta = series_obj.metadata
     if type(meta) == "table" then
         H.appendNonEmptyText(out, meta.title)
-        if type(meta.summary) == "string" and meta.summary ~= "" then
-            H.appendNonEmptyText(out, meta.summary)
-            for line in (meta.summary .. "\n"):gmatch("([^\n]*)\n") do
-                H.appendNonEmptyText(out, line)
-            end
-        end
+        addLines(meta.summary)
     end
-    if type(series_obj.summary) == "string" and series_obj.summary ~= "" then
-        H.appendNonEmptyText(out, series_obj.summary)
-        for line in (series_obj.summary .. "\n"):gmatch("([^\n]*)\n") do
-            H.appendNonEmptyText(out, line)
-        end
-    end
+    addLines(series_obj.summary)
     return out
 end
 
 function H.isEpubBookItem(book)
-    if type(book) ~= "table" then
-        return false
-    end
+    if type(book) ~= "table" then return false end
     local media = book.media
-    local mt = ""
-    if type(media) == "table" and type(media.mediaType) == "string" then
-        mt = media.mediaType:lower()
-    elseif type(book.mediaType) == "string" then
-        mt = book.mediaType:lower()
-    end
-    if mt:find("epub", 1, true) then
-        return true
-    end
-    local url = tostring(book.url or book.name or ""):lower()
-    return url:match("%.epub$") ~= nil
+    local mt = (type(media) == "table" and type(media.mediaType) == "string" and media.mediaType:lower())
+        or (type(book.mediaType) == "string" and book.mediaType:lower()) or ""
+    if mt:find("epub", 1, true) then return true end
+    return tostring(book.url or book.name or ""):lower():match("%.epub$") ~= nil
 end
 
 function H.resolveCanaryDir()
@@ -463,6 +399,45 @@ function H.captureScreen(filename, step_meta)
     return full_path
 end
 
+function H.captureScreenCrop(filename, cx, cy, cw, ch, meta)
+    CTX.UIManager:forceRePaint()
+    if type(CTX.Screen.refreshFull) == "function" then
+        CTX.Screen:refreshFull(0, 0, CTX.sw, CTX.sh)
+    end
+    local Blitbuffer = require("ffi/blitbuffer")
+    local src_bb = CTX.Screen.bb
+    local bb_w, bb_h = src_bb:getWidth(), src_bb:getHeight()
+    local w = math.max(1, math.min(bb_w, math.floor(cw or 640)))
+    local h = math.max(1, math.min(bb_h, math.floor(ch or 480)))
+    local sx = math.max(0, math.min(bb_w - w, math.floor(cx or 0)))
+    local sy = math.max(0, math.min(bb_h - h, math.floor(cy or 0)))
+    local full_path = CFG.out_dir .. "/" .. filename
+    local crop_bb = Blitbuffer.new(w, h, src_bb:getType())
+    assert(type(crop_bb) ~= "nil", "Blitbuffer.new failed for crop: " .. tostring(filename))
+    -- INVARIANT(§1.1): Explicit crop_bb:free() on both normal and pcall error paths.
+    local ok_crop, crop_err = pcall(function()
+        crop_bb:blitFrom(src_bb, 0, 0, sx, sy, w, h)
+        crop_bb:writePNG(full_path, CTX.has_bgr)
+    end)
+    crop_bb:free()
+    assert(ok_crop, "captureScreenCrop failed for " .. tostring(filename) .. ": " .. tostring(crop_err))
+    assert(lfs.attributes(full_path, "mode") == "file", "crop screenshot write failed: " .. full_path)
+    local step_meta = type(meta) == "table" and meta or {}
+    groundtruth.screenshots[#groundtruth.screenshots + 1] = {
+        filename = filename,
+        step = step_meta.step or filename,
+        platform = CFG.platform,
+        profile = CFG.profile,
+        stack_id = CFG.stack_id,
+        crop_rect = { x = sx, y = sy, w = w, h = h },
+        expected_texts = step_meta.expected_texts or {},
+        expect_color_calibration = step_meta.expect_color_calibration == true,
+        calibration_blocks = step_meta.calibration_blocks,
+        rendered_text_mismatch = step_meta.rendered_text_mismatch == true,
+    }
+    return full_path
+end
+
 function H.findLoadedPlugin(plugins, plugin_name, expected_root_prefix)
     for i = 1, #plugins do
         local p = plugins[i]
@@ -525,40 +500,25 @@ function H.fetchSeriesBooks(series_id)
 end
 
 function H.findSpecialBooks()
-    local geom_book = nil
-    local epub_book = nil
-
+    local geom_book, epub_book = nil, nil
     if CFG.special_geom_book_id then
         local b = H.fetchJsonApi("/api/v1/books/" .. CFG.special_geom_book_id)
-        if type(b) == "table" and b.id then
-            geom_book = b
-        end
+        if type(b) == "table" and b.id then geom_book = b end
     end
     if CFG.special_epub_book_id then
         local b = H.fetchJsonApi("/api/v1/books/" .. CFG.special_epub_book_id)
-        if type(b) == "table" and b.id then
-            epub_book = b
-        end
+        if type(b) == "table" and b.id then epub_book = b end
     end
-
     if (not geom_book or not epub_book) and CFG.special_series_id then
         local sbooks = H.fetchSeriesBooks(CFG.special_series_id)
         for i = 1, #sbooks do
             local b = sbooks[i]
             if type(b) == "table" then
-                if H.isEpubBookItem(b) then
-                    if not epub_book then
-                        epub_book = b
-                    end
-                else
-                    if not geom_book then
-                        geom_book = b
-                    end
-                end
+                if H.isEpubBookItem(b) then epub_book = epub_book or b
+                else geom_book = geom_book or b end
             end
         end
     end
-
     if not geom_book or not epub_book then
         local parsed = H.fetchJsonApi("/api/v1/books?size=100")
         local list = (type(parsed) == "table" and type(parsed.content) == "table") and parsed.content or parsed
@@ -571,24 +531,19 @@ function H.findSpecialBooks()
                         and (nm:find("geometry_cal", 1, true) or nm:find("koplugin_geometry", 1, true)) then
                         geom_book = b
                     end
-                    if not epub_book and H.isEpubBookItem(b) then
-                        if nm:find("multilang", 1, true) or nm:find("koplugin", 1, true) then
-                            epub_book = b
-                        end
+                    if not epub_book and H.isEpubBookItem(b)
+                        and (nm:find("multilang", 1, true) or nm:find("koplugin", 1, true)) then
+                        epub_book = b
                     end
                 end
             end
             if not epub_book then
                 for i = 1, #list do
-                    if H.isEpubBookItem(list[i]) then
-                        epub_book = list[i]
-                        break
-                    end
+                    if H.isEpubBookItem(list[i]) then epub_book = list[i]; break end
                 end
             end
         end
     end
-
     return geom_book, epub_book
 end
 
@@ -596,22 +551,15 @@ function H.measurePluginTelemetry(reader_widget)
     local rs = package.loaded["reader.render_slots"] or package.loaded["reader/render_slots"]
     local sr = package.loaded["reader.stream_reader"] or package.loaded["reader/stream_reader"]
     local gov_mod = package.loaded["reader.eink_swipe_governor"] or package.loaded["reader/eink_swipe_governor"]
-
-    local tier_info = nil
-    if type(reader_widget) == "table" and type(reader_widget.ram_tier) == "table" then
-        tier_info = reader_widget.ram_tier
-    end
+    local tier_info = (type(reader_widget) == "table" and type(reader_widget.ram_tier) == "table")
+        and reader_widget.ram_tier or nil
     if tier_info == nil and type(sr) == "table" and type(sr.detectRamTier) == "function" then
         local ok_t, res = pcall(sr.detectRamTier)
-        if ok_t and type(res) == "table" then
-            tier_info = res
-        end
+        if ok_t and type(res) == "table" then tier_info = res end
     end
     if tier_info == nil and type(rs) == "table" and type(rs.detectRamTier) == "function" then
         local ok_t, res = pcall(rs.detectRamTier)
-        if ok_t and type(res) == "table" then
-            tier_info = res
-        end
+        if ok_t and type(res) == "table" then tier_info = res end
     end
     if type(tier_info) == "table" then
         groundtruth.ram_tier = tier_info.tier
@@ -619,70 +567,44 @@ function H.measurePluginTelemetry(reader_widget)
     elseif type(tier_info) == "string" then
         groundtruth.ram_tier = tier_info
     end
-
     local swipe_path = nil
     if type(reader_widget) == "table" and type(reader_widget.swipe_governor) == "table" then
         local g = reader_widget.swipe_governor
         if type(g.getSwipePath) == "function" then
             local ok_s, sp = pcall(g.getSwipePath, g)
-            if ok_s and type(sp) == "string" then
-                swipe_path = sp
-            end
+            if ok_s and type(sp) == "string" then swipe_path = sp end
         end
-        if not swipe_path and type(g.swipe_path) == "string" then
-            swipe_path = g.swipe_path
-        end
+        if not swipe_path and type(g.swipe_path) == "string" then swipe_path = g.swipe_path end
     end
     if not swipe_path and type(gov_mod) == "table" and type(gov_mod.detectSwipePath) == "function" then
         local ok_s, sp = pcall(gov_mod.detectSwipePath, CTX.Device, CTX.Screen)
-        if ok_s and type(sp) == "string" then
-            swipe_path = sp
-        end
+        if ok_s and type(sp) == "string" then swipe_path = sp end
     end
     groundtruth.swipe_path = swipe_path
-
     if CFG.expect_swipe_path then
-        assert(
-            swipe_path == CFG.expect_swipe_path,
-            string.format("expected swipe_path=%s, measured=%s", tostring(CFG.expect_swipe_path), tostring(swipe_path))
-        )
+        assert(swipe_path == CFG.expect_swipe_path,
+            string.format("expected swipe_path=%s, measured=%s", tostring(CFG.expect_swipe_path), tostring(swipe_path)))
     end
     if CFG.expected_ram_tier then
-        assert(
-            groundtruth.ram_tier == CFG.expected_ram_tier,
+        assert(groundtruth.ram_tier == CFG.expected_ram_tier,
             string.format("expected ram_tier=%s, measured=%s (effective_ram_mb=%s)",
-                tostring(CFG.expected_ram_tier), tostring(groundtruth.ram_tier), tostring(groundtruth.effective_ram_mb))
-        )
+                tostring(CFG.expected_ram_tier), tostring(groundtruth.ram_tier), tostring(groundtruth.effective_ram_mb)))
     end
 end
 
 function H.isReaderReady(rw)
-    if type(rw) ~= "table" then
-        return false
-    end
-    if type(rw.isCurrentSlotReady) == "function" then
-        return rw:isCurrentSlotReady()
-    end
-    if type(rw.getDecodedStashCount) == "function" then
-        return rw:getDecodedStashCount() >= 1
-    end
+    if type(rw) ~= "table" then return false end
+    if type(rw.isCurrentSlotReady) == "function" then return rw:isCurrentSlotReady() end
+    if type(rw.getDecodedStashCount) == "function" then return rw:getDecodedStashCount() >= 1 end
     return rw._current_bb ~= nil
 end
 
 function H.closeWidget(w)
-    if not w then
-        return
-    end
-    if type(w.close) == "function" then
-        pcall(w.close, w)
-    elseif type(w.onClose) == "function" then
-        pcall(w.onClose, w)
-    else
-        CTX.UIManager:close(w)
-    end
-    H.pumpUiLoop(function()
-        return CTX.UIManager:getTopmostVisibleWidget() ~= w
-    end, 2.5)
+    if not w then return end
+    if type(w.close) == "function" then pcall(w.close, w)
+    elseif type(w.onClose) == "function" then pcall(w.onClose, w)
+    else CTX.UIManager:close(w) end
+    H.pumpUiLoop(function() return CTX.UIManager:getTopmostVisibleWidget() ~= w end, 2.5)
 end
 
 function H.navigateReaderToPage(rw, target_page)
@@ -786,8 +708,149 @@ function H.runSpecialGeometryJourney(shell, geom_book)
         expect_color_calibration = check_cal,
     })
 
+    -- Pages P5/P6: 1:1 native framebuffer 640x480 ROI crops (local vs offload + downscale + ramp/white)
+    local p5_page, p6_page = H.findP5AndP6Pages(rw)
+    local want_roi_1to1 = (CFG.platform == "desktop") and (CTX.sw >= 1000) and (CTX.sh > CTX.sw)
+        and (not CTX.has_color) and (CFG.profile == "kobo-aura-one-78" or (CTX.sw >= 1360 and CTX.sw <= 1480))
+    if p5_page and p6_page and want_roi_1to1 then
+        H.runP5P6Roi1to1Captures(shell, rw, p5_page, p6_page)
+    end
+
     H.closeWidget(rw)
     groundtruth.special_geometry_checked = true
+end
+
+function H.findP5AndP6Pages(rw)
+    local pages = (type(rw.manifest) == "table" and type(rw.manifest.pages) == "table") and rw.manifest.pages or {}
+    local p5, p6 = nil, nil
+    for i = 1, #pages do
+        local p = pages[i]
+        if type(p) == "table" then
+            local num = tonumber(p.number or p.page) or i
+            local fn = string.lower(tostring(p.file_name or p.fileName or ""))
+            local pw, ph = tonumber(p.width) or 0, tonumber(p.height) or 0
+            if not p5 and (fn:find("p5_1to1", 1, true) or (pw == 1360 and ph == 1814)) then p5 = num end
+            if not p6 and (fn:find("p6_downscale", 1, true) or (pw == 2880 and ph == 3840)) then p6 = num end
+        end
+    end
+    if #pages == 6 then
+        local f5 = string.lower(tostring(pages[5] and (pages[5].file_name or pages[5].fileName) or ""))
+        local f6 = string.lower(tostring(pages[6] and (pages[6].file_name or pages[6].fileName) or ""))
+        if not p5 and not f5:find("webp", 1, true) then p5 = tonumber(pages[5] and pages[5].number) or 5 end
+        if not p6 and not f6:find("baseline", 1, true) then p6 = tonumber(pages[6] and pages[6].number) or 6 end
+    end
+    return p5, p6
+end
+
+function H.findRawCacheOffloadMeta(rw, pnum)
+    local bid = rw:getBookId()
+    local slot = rw:getCurrentSlot()
+    local item = slot and slot.items and slot.items[1] or { page = pnum }
+    if type(rw._buildRenderProfile) == "function" and type(rw._getRawCache) == "function" then
+        local prof = rw:_buildRenderProfile(slot, "interactive", pnum, item)
+        local ent = prof and rw:_getRawCache(bid, pnum, prof.raw_cache_key)
+        if type(ent) == "table" and type(ent.meta) == "table" then return ent.meta end
+    end
+    if type(rw.raw_cache) == "table" then
+        for k, ent in pairs(rw.raw_cache) do
+            if type(k) == "string" and k:find(":eink:", 1, true)
+                and type(ent) == "table" and ent.page == pnum and type(ent.meta) == "table" then
+                return ent.meta
+            end
+        end
+    end
+    return nil
+end
+
+function H.packRoiOffloadMeta(meta, pnum)
+    local m = type(meta) == "table" and meta or {}
+    local aops = type(m.applied_ops) == "table" and m.applied_ops or {}
+    return {
+        page = pnum,
+        offload_preset = m.offload_preset,
+        offload_fallback = m.offload_fallback == true,
+        applied_ops = {
+            cropped = aops.cropped == true, rotated = aops.rotated == true,
+            filtered = aops.filtered == true, fitted = aops.fitted == true,
+            dithered = aops.dithered == true,
+        },
+    }
+end
+
+function H.runP5P6Roi1to1Captures(shell, rw, p5_page, p6_page)
+    local orig_eff = (type(rw.getEffectiveSettings) == "function" and rw:getEffectiveSettings()) or {}
+    local orig_off = type(orig_eff.server_offload) == "table" and orig_eff.server_offload or { mode = "auto" }
+    local saved_offload = {
+        mode = orig_off.mode or "auto",
+        anti_rainbow = orig_off.anti_rainbow == true,
+        custom = orig_off.custom or {},
+    }
+    local api_client = rw.api_client or (type(rw.page_source) == "table" and rw.page_source.api_client)
+        or (type(shell) == "table" and shell.api_client) or nil
+    local caps = type(api_client) == "table" and api_client.parsed_capabilities or nil
+    local offload_enabled = (type(caps) == "table" and caps.offload_enabled == true)
+        or (type(groundtruth.server_capabilities) == "table" and groundtruth.server_capabilities.offload_enabled == true)
+
+    local function applyOffloadMode(mode_str, rebuild)
+        if type(rw.reader_settings) == "table" and type(rw.reader_settings.setSetting) == "function" then
+            rw.reader_settings:setSetting("device", nil, "server_offload", {
+                mode = mode_str, anti_rainbow = saved_offload.anti_rainbow, custom = saved_offload.custom,
+            })
+        end
+        if type(rw._clearDecodedStash) == "function" then rw:_clearDecodedStash() end
+        if type(rw._clearRawCache) == "function" then rw:_clearRawCache() end
+        if rebuild and type(rw.onSettingsChanged) == "function" then
+            rw:onSettingsChanged({ rebuild_slots = true })
+        end
+    end
+
+    local ok_roi, err_roi = pcall(function()
+        applyOffloadMode("off", true)
+        H.navigateReaderToPage(rw, p5_page)
+        CTX.UIManager:forceRePaint()
+        local r_loc = rw._last_paint_layout and rw._last_paint_layout.rect
+        assert(type(r_loc) == "table", "P5 local render missing _last_paint_layout.rect")
+        local cx_l = math.floor(r_loc.x + r_loc.w * 0.5 - 320 + 0.5)
+        local cy_l = math.floor(r_loc.y + r_loc.h * 0.5 - 240 + 0.5)
+        H.captureScreenCrop("09a_roi_1to1_p5_local.png", cx_l, cy_l, 640, 480, { step = "roi_1to1_p5_local" })
+
+        if offload_enabled then
+            applyOffloadMode("crisp_bw", true)
+            H.navigateReaderToPage(rw, p5_page)
+            CTX.UIManager:forceRePaint()
+            local r5 = rw._last_paint_layout and rw._last_paint_layout.rect
+            assert(type(r5) == "table", "P5 offload render missing _last_paint_layout.rect")
+            local cx5 = math.floor(r5.x + r5.w * 0.5 - 320 + 0.5)
+            local cy5 = math.floor(r5.y + r5.h * 0.5 - 240 + 0.5)
+            H.captureScreenCrop("09b_roi_1to1_p5_offload.png", cx5, cy5, 640, 480, { step = "roi_1to1_p5_offload" })
+            local y_center_d = r5.y + r5.h * ((674 + 466 + 60 + 233) / 1814)
+            local cy5_d = math.floor(y_center_d - 240 + 0.5)
+            H.captureScreenCrop("09d_roi_1to1_ramp_and_white.png", cx5, cy5_d, 640, 480,
+                { step = "roi_1to1_ramp_and_white" })
+            local m5 = H.packRoiOffloadMeta(H.findRawCacheOffloadMeta(rw, p5_page), p5_page)
+
+            H.navigateReaderToPage(rw, p6_page)
+            CTX.UIManager:forceRePaint()
+            local r6 = rw._last_paint_layout and rw._last_paint_layout.rect
+            assert(type(r6) == "table", "P6 offload render missing _last_paint_layout.rect")
+            local cx6 = math.floor(r6.x + r6.w * 0.5 - 320 + 0.5)
+            local cy6 = math.floor(r6.y + r6.h * 0.5 - 240 + 0.5)
+            H.captureScreenCrop("09c_roi_1to1_p6_offload_downscale.png", cx6, cy6, 640, 480,
+                { step = "roi_1to1_p6_offload_downscale" })
+            local m6 = H.packRoiOffloadMeta(H.findRawCacheOffloadMeta(rw, p6_page), p6_page)
+
+            groundtruth.roi_1to1_meta = {
+                p5_page = p5_page, p6_page = p6_page,
+                dithered = m5.applied_ops.dithered == true,
+                offload_preset = m5.offload_preset,
+                offload_fallback = (m5.offload_fallback == true) or (m6.offload_fallback == true),
+                applied_ops = m5.applied_ops,
+                p5 = m5, p6 = m6,
+            }
+        end
+    end)
+    pcall(applyOffloadMode, saved_offload.mode, false)
+    assert(ok_roi, "P5/P6 1:1 ROI capture failed: " .. tostring(err_roi))
 end
 
 function H.runEpubHandoff(shell, epub_book)
@@ -1156,10 +1219,21 @@ function H.verifyProxyTunnelLive(plugin)
     groundtruth.proxy_tunnel_e2e_ok = true
 end
 
+local function waitGridCoversLoaded(owner)
+    H.pumpUiLoop(function()
+        local cards = owner.grid and owner.grid.cards
+        if type(cards) ~= "table" or #cards < 1 then return false end
+        for i = 1, #cards do
+            if cards[i].cover_bb == nil then return false end
+        end
+        return true
+    end, 6.0)
+    H.pumpUiLoop(function() return false end, 0.35)
+end
+
 local function bootstrapUnpackedPlugin()
     assert(CFG.plugin_zip ~= "", "MA_E2E_PLUGIN_ZIP is required in MA_E2E_MODE=full")
     H.unzipPackage(CFG.plugin_zip, CTX.isolated_plugins_dir)
-
     local unpacked_root = CTX.isolated_plugins_dir .. "/mangaalpha.koplugin"
     assert(lfs.attributes(unpacked_root .. "/main.lua", "mode") == "file",
         "unpacked zip missing mangaalpha.koplugin/main.lua")
@@ -1175,12 +1249,7 @@ local function bootstrapUnpackedPlugin()
     assert(ma_mod ~= nil, "PluginLoader failed to discover unpacked mangaalpha.koplugin")
 
     H.runRealApiProbe()
-
-    local fm_stub = {
-        menu = {
-            registerToMainMenu = function() end,
-        },
-    }
+    local fm_stub = { menu = { registerToMainMenu = function() end } }
     local ok_inst, plugin = CTX.PluginLoader:createPluginInstance(ma_mod, { ui = fm_stub })
     assert(ok_inst and type(plugin) == "table", "PluginLoader failed to instantiate mangaalpha: " .. tostring(plugin))
 
@@ -1190,32 +1259,16 @@ local function bootstrapUnpackedPlugin()
 
     local shell = plugin:openBookshelf()
     assert(type(shell) == "table", "plugin:openBookshelf() returned nil")
-
-    local shelf_ready = H.pumpUiLoop(function()
+    assert(H.pumpUiLoop(function()
         return shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1
-    end, 15.0)
-    assert(shelf_ready, "bookshelf grid failed to load items over real HTTP")
-    H.pumpUiLoop(function()
-        if not (shell.grid and type(shell.grid.cards) == "table" and #shell.grid.cards >= 1) then
-            return false
-        end
-        local loaded = 0
-        for i = 1, #shell.grid.cards do
-            if shell.grid.cards[i].cover_bb ~= nil then
-                loaded = loaded + 1
-            end
-        end
-        return loaded == #shell.grid.cards
-    end, 6.0)
-    H.pumpUiLoop(function() return false end, 0.35)
+    end, 15.0), "bookshelf grid failed to load items over real HTTP")
+    waitGridCoversLoaded(shell)
 
     local shelf_expected = {}
     local shelf_items = (type(shell.items) == "table" and shell.items) or {}
     for i = 1, math.min(6, #shelf_items) do
         local it = shelf_items[i]
-        if type(it) == "table" then
-            H.appendNonEmptyText(shelf_expected, it.title or it.name)
-        end
+        if type(it) == "table" then H.appendNonEmptyText(shelf_expected, it.title or it.name) end
     end
     for i = 1, math.min(6, #shell.grid.cards) do
         local card = shell.grid.cards[i]
@@ -1223,140 +1276,84 @@ local function bootstrapUnpackedPlugin()
             H.appendNonEmptyText(shelf_expected, card.item.title or card.item.name)
         end
     end
-
     return plugin, shell, shelf_expected
 end
 
 local function openFirstSeriesDetail(shell)
     local card1 = shell.grid.cards[1]
     assert(card1 and card1.dimen and card1.dimen.w > 0, "first bookshelf card lacks painted dimen")
-    CTX.UIManager:sendEvent(H.makeTapEvent(
-        card1.dimen.x + card1.dimen.w / 2,
-        card1.dimen.y + card1.dimen.h / 2
-    ))
-
-    local detail_ready = H.pumpUiLoop(function()
+    CTX.UIManager:sendEvent(H.makeTapEvent(card1.dimen.x + card1.dimen.w / 2, card1.dimen.y + card1.dimen.h / 2))
+    assert(H.pumpUiLoop(function()
         local top = CTX.UIManager:getTopmostVisibleWidget()
         return top ~= nil and top ~= shell and type(top.books) == "table" and #top.books >= 1
-    end, 15.0)
-    assert(detail_ready, "series detail view failed to open and load books over real HTTP")
+    end, 15.0), "series detail view failed to open and load books over real HTTP")
 
     local detail_widget = CTX.UIManager:getTopmostVisibleWidget()
-    H.pumpUiLoop(function()
-        if not (detail_widget.grid and type(detail_widget.grid.cards) == "table" and #detail_widget.grid.cards >= 1) then
-            return false
-        end
-        local loaded = 0
-        for i = 1, #detail_widget.grid.cards do
-            if detail_widget.grid.cards[i].cover_bb ~= nil then
-                loaded = loaded + 1
-            end
-        end
-        return loaded == #detail_widget.grid.cards
-    end, 6.0)
-    H.pumpUiLoop(function() return false end, 0.35)
+    waitGridCoversLoaded(detail_widget)
 
     local detail_expected = H.extractDynamicTextsFromSeries(detail_widget.series or detail_widget.item)
     local sid = (type(detail_widget.series) == "table" and detail_widget.series.id)
         or (type(detail_widget.item) == "table" and detail_widget.item.id)
         or detail_widget.series_id
     if type(sid) == "string" and sid ~= "" then
-        local parsed_sd = H.fetchJsonApi("/api/v1/series/" .. sid)
-        local api_texts = H.extractDynamicTextsFromSeries(parsed_sd)
-        for i = 1, #api_texts do
-            H.appendNonEmptyText(detail_expected, api_texts[i])
-        end
+        local api_texts = H.extractDynamicTextsFromSeries(H.fetchJsonApi("/api/v1/series/" .. sid))
+        for i = 1, #api_texts do H.appendNonEmptyText(detail_expected, api_texts[i]) end
     end
     return detail_widget, detail_expected
 end
 
 local function runSelfTestMode()
-    local canary_src = H.resolveCanaryDir()
-    local canary_dst = CTX.isolated_plugins_dir .. "/selftest_canary.koplugin"
-    H.copyDirRecursive(canary_src, canary_dst)
-
+    H.copyDirRecursive(H.resolveCanaryDir(), CTX.isolated_plugins_dir .. "/selftest_canary.koplugin")
     _G.G_reader_settings:saveSetting("extra_plugin_paths", { CTX.isolated_plugins_dir })
-    local enabled = CTX.PluginLoader:loadPlugins()
-    local canary_mod = H.findLoadedPlugin(enabled, "selftest_canary", CTX.isolated_plugins_dir)
+    local canary_mod = H.findLoadedPlugin(CTX.PluginLoader:loadPlugins(), "selftest_canary", CTX.isolated_plugins_dir)
     assert(canary_mod ~= nil, "PluginLoader failed to discover selftest_canary.koplugin")
 
-    local fm_stub = {
-        menu = {
-            registerToMainMenu = function() end,
-        },
-    }
+    local fm_stub = { menu = { registerToMainMenu = function() end } }
     local ok_inst, canary = CTX.PluginLoader:createPluginInstance(canary_mod, { ui = fm_stub })
     assert(ok_inst and type(canary) == "table", "PluginLoader failed to instantiate selftest_canary: " .. tostring(canary))
 
     H.runRealApiProbe()
-
     local widget = canary:showCanary()
     assert(type(widget) == "table", "canary:showCanary() returned nil")
 
     local check_cal = CTX.has_color or (CFG.platform == "kobo")
-
-    H.captureScreen("01_canary_boot.png", {
-        step = "canary_boot",
-        expected_texts = widget.expected_texts,
-        expect_color_calibration = check_cal,
-        calibration_blocks = widget.calibration_blocks,
-        rendered_text_mismatch = widget.rendered_text_mismatch == true,
-    })
-
+    local function capCanary(fname, step)
+        H.captureScreen(fname, {
+            step = step, expected_texts = widget.expected_texts,
+            expect_color_calibration = check_cal, calibration_blocks = widget.calibration_blocks,
+            rendered_text_mismatch = widget.rendered_text_mismatch == true,
+        })
+    end
+    capCanary("01_canary_boot.png", "canary_boot")
     CTX.UIManager:sendEvent(H.makeTapEvent(CTX.sw / 2, CTX.sh / 2))
     assert(widget.tap_count == 1, "expected canary tap_count == 1 after real Gesture tap, got: " .. tostring(widget.tap_count))
     assert(widget.health_ok == true, "expected real HTTP /health probe to succeed on canary tap")
-
-    H.captureScreen("02_canary_after_tap.png", {
-        step = "canary_after_tap",
-        expected_texts = widget.expected_texts,
-        expect_color_calibration = check_cal,
-        calibration_blocks = widget.calibration_blocks,
-        rendered_text_mismatch = widget.rendered_text_mismatch == true,
-    })
+    capCanary("02_canary_after_tap.png", "canary_after_tap")
 
     groundtruth.expect_color_calibration = check_cal
     groundtruth.calibration_blocks = widget.calibration_blocks
     groundtruth.expected_texts = widget.expected_texts
     groundtruth.rendered_text_mismatch = widget.rendered_text_mismatch == true
     groundtruth.tap_count = widget.tap_count
-
     CTX.UIManager:close(widget)
     CTX.PluginLoader:finalize()
 end
 
 local function runCageMode()
     local plugin, shell, shelf_expected = bootstrapUnpackedPlugin()
-
-    H.captureScreen("01_bookshelf.png", {
-        step = "bookshelf",
-        expected_texts = shelf_expected,
-    })
-
+    H.captureScreen("01_bookshelf.png", { step = "bookshelf", expected_texts = shelf_expected })
     local detail_widget, detail_expected = openFirstSeriesDetail(shell)
-    H.captureScreen("02_detail.png", {
-        step = "series_detail",
-        expected_texts = detail_expected,
-    })
+    H.captureScreen("02_detail.png", { step = "series_detail", expected_texts = detail_expected })
 
-    local geom_book = nil
-    if CFG.special_geom_book_id then
-        geom_book = H.fetchJsonApi("/api/v1/books/" .. CFG.special_geom_book_id)
-    end
-    local target_book = geom_book
-    local target_books = detail_widget.books
-    local target_idx = 1
+    local geom_book = CFG.special_geom_book_id and H.fetchJsonApi("/api/v1/books/" .. CFG.special_geom_book_id) or nil
+    local target_book, target_books, target_idx = geom_book, detail_widget.books, 1
     if not target_book then
         for i = 1, #detail_widget.books do
-            if not H.isEpubBookItem(detail_widget.books[i]) then
-                target_idx = i
-                break
-            end
+            if not H.isEpubBookItem(detail_widget.books[i]) then target_idx = i; break end
         end
         target_book = detail_widget.books[target_idx]
     else
-        target_books = { target_book }
-        target_idx = 1
+        target_books, target_idx = { target_book }, 1
     end
     assert(target_book ~= nil, "cage mode has no readable comic book")
 
@@ -1615,6 +1612,24 @@ local function runFullMode()
         if type(ch_now.dismissTopLayer) == "function" then
             pcall(ch_now.dismissTopLayer, ch_now)
         end
+        if CFG.platform == "desktop" then
+            local ok_nd, err_nd = pcall(function()
+                CTX.Screen.night_mode = false
+                H.setThemeModeSynced(shell, "dark")
+                if type(ch_now.syncFromReader) == "function" then pcall(ch_now.syncFromReader, ch_now) end
+                pcall(ch_now.openSettingsDrawer, ch_now)
+                CTX.UIManager:setDirty("all", "full")
+                H.pumpUiLoop(function() return false end, 0.3)
+                H.captureScreen("07c_reader_night_drawer.png", { step = "reader_night_drawer", expected_texts = {} })
+            end)
+            if type(ch_now.dismissTopLayer) == "function" then pcall(ch_now.dismissTopLayer, ch_now) end
+            CTX.Screen.night_mode = false
+            H.setThemeModeSynced(shell, "follow_host")
+            if type(ch_now.syncFromReader) == "function" then pcall(ch_now.syncFromReader, ch_now) end
+            CTX.UIManager:setDirty("all", "full")
+            H.pumpUiLoop(function() return false end, 0.15)
+            assert(ok_nd, "reader night drawer capture failed: " .. tostring(err_nd))
+        end
     end
 
     if type(reader_widget.enterQuadrantZoom) == "function" then
@@ -1644,28 +1659,22 @@ local function runFullMode()
         H.verifyNightModeAndMediaInvert(shell)
     end
 
-    -- Special geometry calibration book (4 pages) and special multilingual EPUB book
+    -- Special geometry calibration book (4~8 pages) and special multilingual EPUB book
     local special_geom_book, special_epub_book = H.findSpecialBooks()
-    if special_geom_book ~= nil then
-        H.runSpecialGeometryJourney(shell, special_geom_book)
+    if special_geom_book ~= nil then H.runSpecialGeometryJourney(shell, special_geom_book)
     elseif CFG.special_geom_book_id then
         error("MA_E2E_SPECIAL_GEOM_BOOK_ID specified (" .. CFG.special_geom_book_id .. ") but book not found")
     end
-
-    if special_epub_book ~= nil then
-        H.runEpubHandoff(shell, special_epub_book)
+    if special_epub_book ~= nil then H.runEpubHandoff(shell, special_epub_book)
     elseif CFG.special_epub_book_id then
         error("MA_E2E_SPECIAL_EPUB_BOOK_ID specified (" .. CFG.special_epub_book_id .. ") but book not found")
     end
 
-    local diag = plugin:_getDiag()
-    local api_client = plugin:_getApiClient()
+    local diag, api_client = plugin:_getDiag(), plugin:_getApiClient()
     if diag and api_client and type(diag.uploadNow) == "function" then
-        local probe_done = false
-        local probe_ok = false
+        local probe_done, probe_ok = false, false
         diag:uploadNow(api_client, "e2e-full-" .. CFG.profile, nil, function(ok)
-            probe_ok = ok == true
-            probe_done = true
+            probe_ok, probe_done = (ok == true), true
         end)
         H.pumpUiLoop(function() return probe_done end, 10.0)
         groundtruth.diag_probe_uploaded = probe_ok
@@ -1682,33 +1691,21 @@ local function runFullMode()
             "INVARIANT §1.3 violation: server observed forbidden Origin/Referer/Sec-Fetch-Site header!")
     end
 
-    if type(plugin.onExit) == "function" then
-        plugin:onExit()
-    end
+    if type(plugin.onExit) == "function" then plugin:onExit() end
     CTX.PluginLoader:finalize()
 end
 
 local ok_all, err_all = xpcall(function()
-    if CFG.mode == "selftest" then
-        runSelfTestMode()
+    if CFG.mode == "selftest" then runSelfTestMode()
     elseif CFG.mode == "full" then
-        if CFG.journey_profile == "cage" then
-            runCageMode()
-        else
-            runFullMode()
-        end
-    else
-        error("unsupported MA_E2E_MODE: " .. tostring(CFG.mode))
-    end
+        if CFG.journey_profile == "cage" then runCageMode() else runFullMode() end
+    else error("unsupported MA_E2E_MODE: " .. tostring(CFG.mode)) end
 end, debug.traceback)
 
 if not ok_all then
-    groundtruth.crash_count = 1
-    groundtruth.crash_error = tostring(err_all)
+    groundtruth.crash_count, groundtruth.crash_error = 1, tostring(err_all)
     pcall(H.writeJsonFile, CFG.out_dir .. "/journey_groundtruth.json", groundtruth)
-    if type(CTX.Device.exit) == "function" then
-        pcall(CTX.Device.exit, CTX.Device)
-    end
+    if type(CTX.Device.exit) == "function" then pcall(CTX.Device.exit, CTX.Device) end
     io.stderr:write("KOREADER E2E FAILED (" .. CFG.mode .. "/" .. CFG.journey_profile .. "):\n" .. tostring(err_all) .. "\n")
     os.exit(1)
 end
@@ -1717,20 +1714,11 @@ end
 H.writeJsonFile(CFG.out_dir .. "/journey_groundtruth.json", groundtruth)
 print(string.format(
     "KOREADER_E2E_OK mode=%s journey=%s platform=%s profile=%s stack=%s ram_tier=%s swipe=%s screen=%dx%d screenshots=%d",
-    CFG.mode,
-    CFG.journey_profile,
-    CFG.platform,
-    CFG.profile,
-    tostring(CFG.stack_id or "none"),
-    tostring(groundtruth.ram_tier or "unknown"),
-    tostring(groundtruth.swipe_path or "unknown"),
-    CTX.sw,
-    CTX.sh,
-    #groundtruth.screenshots
+    CFG.mode, CFG.journey_profile, CFG.platform, CFG.profile,
+    tostring(CFG.stack_id or "none"), tostring(groundtruth.ram_tier or "unknown"),
+    tostring(groundtruth.swipe_path or "unknown"), CTX.sw, CTX.sh, #groundtruth.screenshots
 ))
-if type(CTX.Device.exit) == "function" then
-    pcall(CTX.Device.exit, CTX.Device)
-end
+if type(CTX.Device.exit) == "function" then pcall(CTX.Device.exit, CTX.Device) end
 io.stdout:flush()
 io.stderr:flush()
 -- Explicit clean exit avoids glibc 2.36 dlclose() ordering crash on older Kobo ARMv7 .so libs during lua_close().

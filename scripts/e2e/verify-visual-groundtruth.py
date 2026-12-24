@@ -58,6 +58,17 @@ FIXED_9_SHEET_NAMES: tuple[str, ...] = (
     "sheets/09_android_kvm_api28_api30.png",
 )
 
+FIXED_10_SHEET_NAMES: tuple[str, ...] = FIXED_9_SHEET_NAMES + (
+    "sheets/10_1to1_typography_dither_and_night.png",
+)
+
+ROI_1TO1_WIDTH = 640
+ROI_1TO1_HEIGHT = 480
+ROI_MIN_STROKE_LUMA_MAX = 15
+ROI_P99_GRAD_RATIO_MIN = 0.90
+ROI_DIRTY_WHITE_LUMA_THRESHOLD = 250
+ROI_RAMP_MIN_BUCKETS = 24
+
 # Fast C-speed 256-byte lookup tables for 8-bit luminance thresholds.
 _NON_WHITE_LUT = bytes(1 if v < 245 else 0 for v in range(256))
 _NON_BLACK_LUT = bytes(1 if v > 10 else 0 for v in range(256))
@@ -279,6 +290,83 @@ class DecodedPng:
             out[p + 1] = g
             out[p + 2] = b
         return bytes(out)
+
+    def row_to_rgb24(self, sy: int) -> bytes:
+        """Convert row sy verbatim at 1:1 (width == self.width) to RGB24 bytes with zero resampling."""
+        row = self.rows[sy]
+        ct = self.color_type
+        bd = self.bit_depth
+        w = self.width
+        if bd == 8:
+            if ct == 2:
+                return row
+            if ct == 6:
+                out = bytearray(w * 3)
+                out[0::3] = row[0::4]
+                out[1::3] = row[1::4]
+                out[2::3] = row[2::4]
+                return bytes(out)
+            if ct == 0:
+                out = bytearray(w * 3)
+                out[0::3] = row
+                out[1::3] = row
+                out[2::3] = row
+                return bytes(out)
+            if ct == 4:
+                gray = row[0::2]
+                out = bytearray(w * 3)
+                out[0::3] = gray
+                out[1::3] = gray
+                out[2::3] = gray
+                return bytes(out)
+        out = bytearray(w * 3)
+        for x in range(w):
+            r, g, b = self.get_rgb(x, sy)
+            p = x * 3
+            out[p] = r
+            out[p + 1] = g
+            out[p + 2] = b
+        return bytes(out)
+
+    def extract_luma_box(self, x0: int, y0: int, x1: int, y1: int) -> list[bytes]:
+        """Extract exact 8-bit luminance rows inside [x0, x1) x [y0, y1)."""
+        x0 = max(0, min(self.width, x0))
+        x1 = max(x0, min(self.width, x1))
+        y0 = max(0, min(self.height, y0))
+        y1 = max(y0, min(self.height, y1))
+        if x1 <= x0 or y1 <= y0:
+            return []
+        ct = self.color_type
+        bd = self.bit_depth
+        if bd == 8 and ct == 0:
+            return [self.rows[y][x0:x1] for y in range(y0, y1)]
+        if bd == 8 and ct == 4:
+            s0, s1 = x0 * 2, x1 * 2
+            return [self.rows[y][s0:s1:2] for y in range(y0, y1)]
+        if bd == 8 and ct in (2, 6):
+            step = 3 if ct == 2 else 4
+            s0, s1 = x0 * step, x1 * step
+            out_rows: list[bytes] = []
+            for y in range(y0, y1):
+                sl = self.rows[y][s0:s1]
+                r_ch = sl[0::step]
+                g_ch = sl[1::step]
+                b_ch = sl[2::step]
+                if r_ch == g_ch and g_ch == b_ch:
+                    out_rows.append(r_ch)
+                else:
+                    out_rows.append(
+                        bytes(((77 * r + 150 * g + 29 * b) >> 8) for r, g, b in zip(r_ch, g_ch, b_ch))
+                    )
+            return out_rows
+        out_rows = []
+        for y in range(y0, y1):
+            buf = bytearray(x1 - x0)
+            for idx_x, x in enumerate(range(x0, x1)):
+                r, g, b = self.get_rgb(x, y)
+                buf[idx_x] = (77 * r + 150 * g + 29 * b) >> 8
+            out_rows.append(bytes(buf))
+        return out_rows
 
     def compute_luma_stats(self) -> tuple[float, float]:
         """Compute exact (non_white_ratio, non_black_ratio) across all pixels."""
@@ -796,20 +884,32 @@ def write_hd_sheet_png(
             tile_w - 20,
         )
 
-        # Compute aspect-preserving target dimensions inside tile_w x cell_img_h
-        scale = min(tile_w / float(img.width), cell_img_h / float(img.height))
-        dw = max(1, min(tile_w, int(round(img.width * scale))))
-        dh = max(1, min(cell_img_h, int(round(img.height * scale))))
-        off_x = ix + (tile_w - dw) // 2
-        off_y = iy + HD_HEADER_HEIGHT + (cell_img_h - dh) // 2
+        if img.width == tile_w and img.height <= cell_img_h:
+            # True 1:1 zero-resampling pixel-exact copy (0 LSB distortion for native 640x480 ROI tiles).
+            dw = img.width
+            dh = img.height
+            off_x = ix
+            off_y = iy + HD_HEADER_HEIGHT + (cell_img_h - dh) // 2
+            row_bytes_len = dw * 3
+            for sy in range(dh):
+                row_rgb = img.row_to_rgb24(sy)
+                p = (off_y + sy) * stride + off_x * 3
+                canvas[p : p + row_bytes_len] = row_rgb
+        else:
+            # Compute aspect-preserving target dimensions inside tile_w x cell_img_h
+            scale = min(tile_w / float(img.width), cell_img_h / float(img.height))
+            dw = max(1, min(tile_w, int(round(img.width * scale))))
+            dh = max(1, min(cell_img_h, int(round(img.height * scale))))
+            off_x = ix + (tile_w - dw) // 2
+            off_y = iy + HD_HEADER_HEIGHT + (cell_img_h - dh) // 2
 
-        sx_list = [min(img.width - 1, (dx * img.width) // dw) for dx in range(dw)]
-        getter = itemgetter(*sx_list) if dw > 1 else None
-        for dy in range(dh):
-            sy = min(img.height - 1, (dy * img.height) // dh)
-            row_rgb = img.sample_row_rgb24(sy, sx_list, getter)
-            p = (off_y + dy) * stride + off_x * 3
-            canvas[p : p + dw * 3] = row_rgb
+            sx_list = [min(img.width - 1, (dx * img.width) // dw) for dx in range(dw)]
+            getter = itemgetter(*sx_list) if dw > 1 else None
+            for dy in range(dh):
+                sy = min(img.height - 1, (dy * img.height) // dh)
+                row_rgb = img.sample_row_rgb24(sy, sx_list, getter)
+                p = (off_y + dy) * stride + off_x * 3
+                canvas[p : p + dw * 3] = row_rgb
 
     png_bytes = _write_rgb24_canvas_png(canvas, sheet_w, sheet_h, out_path)
     return sheet_w, sheet_h, png_bytes
@@ -1094,18 +1194,340 @@ def _short_step_label(entry: dict[str, Any]) -> str:
         "special_geom_p2_spread": "p2_spread",
         "special_geom_p3_tall_strip": "p3_strip85",
         "special_geom_p4_color_cal": "p4_rgbk",
+        "roi_1to1_p5_local": "p5_local",
+        "roi_1to1_p5_offload": "p5_offload",
+        "roi_1to1_p6_offload_downscale": "p6_offload",
+        "roi_1to1_ramp_and_white": "ramp_white",
+        "bookshelf_night": "night_shelf",
+        "reader_night_drawer": "night_drawer",
     }
     return short_map.get(step, step[:14])
 
 
-def _build_9_hd_sheets(
+def _roi_box_min_luma(img: DecodedPng, x0: int, y0: int, x1: int, y1: int) -> int:
+    rows = img.extract_luma_box(x0, y0, x1, y1)
+    if not rows:
+        return 255
+    return min(min(r) for r in rows if r)
+
+
+def _roi_box_p99_gradient(img: DecodedPng, x0: int, y0: int, x1: int, y1: int) -> int:
+    rows = img.extract_luma_box(x0, y0, x1, y1)
+    h = len(rows)
+    if h < 2 or len(rows[0]) < 2:
+        return 0
+    w = len(rows[0])
+    hist = [0] * 256
+    total = (h - 1) * (w - 1)
+    for y in range(h - 1):
+        r0 = rows[y]
+        r1 = rows[y + 1]
+        for x in range(w - 1):
+            v = r0[x]
+            dx = r0[x + 1] - v
+            if dx < 0:
+                dx = -dx
+            dy = r1[x] - v
+            if dy < 0:
+                dy = -dy
+            hist[dx if dx >= dy else dy] += 1
+    target_rank = int(0.99 * (total - 1))
+    cum = 0
+    for val in range(256):
+        cum += hist[val]
+        if cum > target_rank:
+            return val
+    return 255
+
+
+def _roi_box_dirty_white(
+    img: DecodedPng,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    threshold: int = ROI_DIRTY_WHITE_LUMA_THRESHOLD,
+) -> tuple[int, int, float]:
+    rows = img.extract_luma_box(x0, y0, x1, y1)
+    if not rows:
+        return 0, 0, 0.0
+    lut = bytes(1 if v < threshold else 0 for v in range(256))
+    dirty = 0
+    total = 0
+    for r in rows:
+        total += len(r)
+        dirty += r.translate(lut).count(1)
+    ratio = (dirty / float(total)) if total > 0 else 0.0
+    return dirty, total, ratio
+
+
+def _roi_box_ramp_effective_buckets(img: DecodedPng, x0: int, y0: int, x1: int, y1: int) -> int:
+    """Count effective monotonic grayscale buckets across 8px horizontal column blocks.
+
+    Computes vertical mean over complete 8px bands and excludes pure 1D bare-quantization
+    step-edge straddle blocks (horizontal jump >= 12 with vertical span <= 2) so undithered
+    4-bit staircase ramps report <= 16 buckets while real Floyd/Bayer/Atkinson 16-level
+    dithered ramps report >= 30..73 buckets.
+    """
+    rows = img.extract_luma_box(x0, y0, x1, y1)
+    if not rows:
+        return 0
+    h = len(rows)
+    w = len(rows[0])
+    nb = w // 8
+    vh = (h // 8) * 8
+    if nb <= 0 or vh <= 0:
+        return 0
+
+    col_means: list[float] = []
+    col_vspans: list[int] = []
+    usable_w = nb * 8
+    for x in range(usable_w):
+        s = 0
+        lo = 255
+        hi = 0
+        for y in range(vh):
+            v = rows[y][x]
+            s += v
+            if v < lo:
+                lo = v
+            if v > hi:
+                hi = v
+        col_means.append(s / float(vh))
+        col_vspans.append(hi - lo)
+
+    block_vals: list[int] = []
+    for bi in range(nb):
+        bx0 = bi * 8
+        seg = col_means[bx0 : bx0 + 8]
+        hspan = max(seg) - min(seg)
+        max_vspan = max(col_vspans[bx0 : bx0 + 8])
+        if hspan >= 12.0 and max_vspan <= 2:
+            continue
+        block_vals.append(int(round(sum(seg) / 8.0)))
+
+    if not block_vals:
+        return 0
+    cur_max = block_vals[0]
+    levels = [cur_max]
+    for v in block_vals[1:]:
+        if v < cur_max - 1:
+            continue
+        if v > cur_max:
+            cur_max = v
+            levels.append(v)
+    return len(levels)
+
+
+def _extract_roi_dithered_flag(gt_doc: dict[str, Any] | None) -> bool:
+    if not isinstance(gt_doc, dict):
+        return False
+    meta = gt_doc.get("roi_1to1_meta")
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("dithered") is True:
+        return True
+    applied = meta.get("applied_ops")
+    if isinstance(applied, dict) and applied.get("dithered") is True:
+        return True
+    for sub_key in ("p5", "p6"):
+        sub = meta.get(sub_key)
+        if isinstance(sub, dict):
+            if sub.get("dithered") is True:
+                return True
+            sub_ops = sub.get("applied_ops")
+            if isinstance(sub_ops, dict) and sub_ops.get("dithered") is True:
+                return True
+    return False
+
+
+def _classify_roi_1to1_entry(entry: dict[str, Any]) -> str | None:
+    st = str(entry.get("step") or "").lower()
+    nm = str(entry.get("name") or "").lower()
+    if nm == "09a_roi_1to1_p5_local.png" or st == "roi_1to1_p5_local":
+        return "09a"
+    if nm == "09b_roi_1to1_p5_offload.png" or st == "roi_1to1_p5_offload":
+        return "09b"
+    if nm == "09c_roi_1to1_p6_offload_downscale.png" or st == "roi_1to1_p6_offload_downscale":
+        return "09c"
+    if nm == "09d_roi_1to1_ramp_and_white.png" or st == "roi_1to1_ramp_and_white":
+        return "09d"
+    return None
+
+
+def _evaluate_roi_1to1_metrics(
+    input_dir: Path,
+    raw_entries: list[dict[str, Any]],
+    decoded_by_rel: dict[str, DecodedPng],
+    dir_gt_map: dict[Path, dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Enforce the 4 hard 1:1 native-pixel ROI metrics (Decision 2A: zero exemptions)."""
+    by_dir: dict[Path, dict[str, dict[str, Any]]] = {}
+    for entry in raw_entries:
+        slot = _classify_roi_1to1_entry(entry)
+        if slot is None:
+            continue
+        pdir = (input_dir / entry["path"]).parent.resolve()
+        by_dir.setdefault(pdir, {})[slot] = entry
+
+    if not by_dir:
+        return None, []
+
+    all_errors: list[str] = []
+    group_reports: list[dict[str, Any]] = []
+
+    def _dir_rank(pdir: Path) -> tuple[int, str]:
+        rel = pdir.relative_to(input_dir).as_posix() if pdir != input_dir else "."
+        return (0 if "kobo-aura-one-78" in rel else 1, rel)
+
+    for pdir in sorted(by_dir.keys(), key=_dir_rank):
+        rel_dir = pdir.relative_to(input_dir).as_posix() if pdir != input_dir else "."
+        slots = by_dir[pdir]
+        gt_doc = dir_gt_map.get(pdir, {})
+        g_errs: list[str] = []
+        imgs: dict[str, DecodedPng] = {}
+
+        for tag in ("09a", "09b", "09c", "09d"):
+            ent = slots.get(tag)
+            if ent is None:
+                continue
+            img = decoded_by_rel.get(ent["path"])
+            if img is None:
+                g_errs.append(f"{ent['path']}: ROI 1:1 PNG failed to decode")
+                continue
+            if img.width != ROI_1TO1_WIDTH or img.height != ROI_1TO1_HEIGHT:
+                g_errs.append(
+                    f"{ent['path']}: ROI 1:1 dimensions must be exact {ROI_1TO1_WIDTH}x{ROI_1TO1_HEIGHT} "
+                    f"(got {img.width}x{img.height})"
+                )
+                continue
+            imgs[tag] = img
+
+        g_rec: dict[str, Any] = {
+            "dir": rel_dir,
+            "files": {tag: slots[tag]["path"] for tag in ("09a", "09b", "09c", "09d") if tag in slots},
+            "thresholds": {
+                "min_stroke_luma_max": ROI_MIN_STROKE_LUMA_MAX,
+                "p99_grad_ratio_min": ROI_P99_GRAD_RATIO_MIN,
+                "dirty_white_ratio_max": 0.0,
+                "ramp_effective_buckets_min": ROI_RAMP_MIN_BUCKETS,
+            },
+        }
+
+        # Metric 1: Thin 1px stroke minimum luma <= 15 on 09b (P5 offload) & 09c (P6 offload)
+        for tag, key_prefix in (("09b", "p5_offload"), ("09c", "p6_offload")):
+            img = imgs.get(tag)
+            if img is None:
+                continue
+            thin_min = _roi_box_min_luma(img, 24, 24, 296, 92)
+            full_min = _roi_box_min_luma(img, 20, 20, 300, 220)
+            g_rec[f"{key_prefix}_min_stroke_luma"] = thin_min
+            g_rec[f"{key_prefix}_full_roi_text_min_luma"] = full_min
+            if thin_min > ROI_MIN_STROKE_LUMA_MAX:
+                g_errs.append(
+                    f"{slots[tag]['path']}: metric1 min_stroke_luma={thin_min} > {ROI_MIN_STROKE_LUMA_MAX} "
+                    f"(1px ROI-Text washed out; full_roi_text_min_luma={full_min})"
+                )
+
+        # Metric 2: Near-1:1 edge sharpness retention (p99_grad_ratio >= 0.90)
+        if "09a" in imgs and "09b" in imgs:
+            p99_local = _roi_box_p99_gradient(imgs["09a"], 20, 20, 300, 220)
+            p99_offload = _roi_box_p99_gradient(imgs["09b"], 20, 20, 300, 220)
+            ratio = p99_offload / float(max(1, p99_local))
+            g_rec["p99_grad_local"] = p99_local
+            g_rec["p99_grad_offload"] = p99_offload
+            g_rec["p99_grad_ratio"] = round(ratio, 6)
+            if ratio < ROI_P99_GRAD_RATIO_MIN:
+                g_errs.append(
+                    f"{slots['09b']['path']}: metric2 p99_grad_ratio={ratio:.4f} < {ROI_P99_GRAD_RATIO_MIN:.2f} "
+                    f"(p99_offload={p99_offload}, p99_local={p99_local})"
+                )
+
+        # Metric 3: Clean-white zero dirty pixels (dirty_white_ratio == 0.0, luma < 250)
+        white_checks = (
+            ("09b", "p5_offload_clean_white", (340, 20, 620, 220)),
+            ("09c", "p6_offload_clean_white", (340, 20, 620, 220)),
+            ("09d", "ramp_sheet_clean_white", (20, 260, 620, 460)),
+        )
+        dirty_summary: dict[str, Any] = {}
+        for tag, label_key, (wx0, wy0, wx1, wy1) in white_checks:
+            img = imgs.get(tag)
+            if img is None:
+                continue
+            dirty_px, total_px, dirty_ratio = _roi_box_dirty_white(img, wx0, wy0, wx1, wy1)
+            dirty_summary[label_key] = {
+                "dirty_pixels": dirty_px,
+                "total_pixels": total_px,
+                "dirty_white_ratio": round(dirty_ratio, 8),
+            }
+            if dirty_px > 0:
+                g_errs.append(
+                    f"{slots[tag]['path']}: metric3 dirty_white_ratio={dirty_ratio:.6f} > 0.0 "
+                    f"({dirty_px}/{total_px} pixels < {ROI_DIRTY_WHITE_LUMA_THRESHOLD} in {label_key})"
+                )
+        if dirty_summary:
+            g_rec["clean_white"] = dirty_summary
+            g_rec["max_dirty_white_ratio"] = max(v["dirty_white_ratio"] for v in dirty_summary.values())
+
+        # Metric 4: Continuous ramp effective monotonic buckets >= 24 when dithered == true
+        dithered = _extract_roi_dithered_flag(gt_doc)
+        g_rec["dithered"] = dithered
+        ramp_img = imgs.get("09d")
+        ramp_tag = "09d"
+        ramp_box = (28, 28, 612, 212)
+        if ramp_img is None and "09b" in imgs:
+            ramp_img = imgs["09b"]
+            ramp_tag = "09b"
+            ramp_box = (24, 260, 296, 460)
+        if ramp_img is not None:
+            buckets = _roi_box_ramp_effective_buckets(ramp_img, *ramp_box)
+            g_rec["ramp_source"] = ramp_tag
+            g_rec["ramp_effective_buckets"] = buckets
+            if dithered and buckets < ROI_RAMP_MIN_BUCKETS:
+                g_errs.append(
+                    f"{slots[ramp_tag]['path']}: metric4 ramp_effective_buckets={buckets} < {ROI_RAMP_MIN_BUCKETS} "
+                    f"(dithered=true ramp banding detected)"
+                )
+
+        g_rec["ok"] = len(g_errs) == 0
+        g_rec["errors"] = g_errs
+        group_reports.append(g_rec)
+        all_errors.extend(g_errs)
+
+    primary = group_reports[0]
+    summary: dict[str, Any] = {
+        "ok": len(all_errors) == 0,
+        "errors": all_errors,
+        "primary_dir": primary["dir"],
+        "groups": group_reports,
+    }
+    for k in (
+        "p5_offload_min_stroke_luma",
+        "p5_offload_full_roi_text_min_luma",
+        "p6_offload_min_stroke_luma",
+        "p6_offload_full_roi_text_min_luma",
+        "p99_grad_local",
+        "p99_grad_offload",
+        "p99_grad_ratio",
+        "clean_white",
+        "max_dirty_white_ratio",
+        "dithered",
+        "ramp_source",
+        "ramp_effective_buckets",
+    ):
+        if k in primary:
+            summary[k] = primary[k]
+    return summary, all_errors
+
+
+def _build_10_hd_sheets(
     input_dir: Path,
     raw_entries: list[dict[str, Any]],
     decoded_by_rel: dict[str, DecodedPng],
     dir_gt_map: dict[Path, dict[str, Any]],
     dir_cg_map: dict[Path, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Build the fixed 9 HD visual sign-off sheets (sheets/01_*.png .. sheets/09_*.png)."""
+    """Build the fixed 10 HD visual sign-off sheets (sheets/01_*.png .. sheets/10_*.png)."""
     desktop_specs: tuple[tuple[str, str, str], ...] = (
         ("sheets/01_desktop_kindle_entry_6.png", "desktop_kindle-entry-6", "kindle-entry-6"),
         ("sheets/02_desktop_kobo_aura_one_78.png", "desktop_kobo-aura-one-78", "kobo-aura-one-78"),
@@ -1125,6 +1547,13 @@ def _build_9_hd_sheets(
         st = str(e.get("step") or "").lower()
         nm = str(e.get("name") or "").lower()
         return "special_geom" in st or "special_geom" in nm
+
+    def _is_sheet10_only_entry(e: dict[str, Any]) -> bool:
+        if _classify_roi_1to1_entry(e) is not None:
+            return True
+        st = str(e.get("step") or "").lower()
+        nm = str(e.get("name") or "").lower()
+        return st == "reader_night_drawer" or nm == "07c_reader_night_drawer.png"
 
     def _stack_badge(e: dict[str, Any]) -> str:
         p = _entry_parent(e)
@@ -1207,6 +1636,7 @@ def _build_9_hd_sheets(
         group = [
             e for e in raw_entries
             if not _is_special_geom_entry(e)
+            and not _is_sheet10_only_entry(e)
             and (
                 _entry_dir_name(e) == dir_prefix
                 or (e.get("platform") == "desktop" and e.get("profile") == prof_name)
@@ -1327,7 +1757,44 @@ def _build_9_hd_sheets(
         if android_tiles:
             emit_sheet("sheets/09_android_kvm_api28_api30.png", android_tiles[:8], max_cols=4)
 
+    # Sheet 10: 1:1 native-pixel typography, dither ramp, clean white & dark mode (2x3 = 6 tiles, 640px 1:1 copy)
+    sheet10_slots: tuple[tuple[str, tuple[str, ...], str], ...] = (
+        ("p5_local", ("09a_roi_1to1_p5_local", "roi_1to1_p5_local"), "P5 1:1 LOCAL"),
+        ("p5_offload", ("09b_roi_1to1_p5_offload", "roi_1to1_p5_offload"), "P5 1:1 OFFLOAD"),
+        ("p6_offload", ("09c_roi_1to1_p6_offload_downscale", "roi_1to1_p6_offload_downscale"), "P6 0.49X OFFLOAD"),
+        ("ramp_white", ("09d_roi_1to1_ramp_and_white", "roi_1to1_ramp_and_white"), "RAMP DITHER+WHITE"),
+        ("night_shelf", ("07b_bookshelf_night", "bookshelf_night"), "NIGHT BOOKSHELF"),
+        ("night_drawer", ("07c_reader_night_drawer", "reader_night_drawer"), "NIGHT READER+DRAWER"),
+    )
+    sheet10_tiles: list[tuple[str, dict[str, Any]]] = []
+    sheet10_used: set[str] = set()
+    for _slot_key, tokens, label_txt in sheet10_slots:
+        cands = [
+            e for e in raw_entries
+            if e["path"] not in sheet10_used
+            and any(
+                tok in str(e.get("step") or "").lower() or tok in str(e.get("name") or "").lower()
+                for tok in tokens
+            )
+        ]
+        if not cands:
+            continue
+
+        def _rank10(item: dict[str, Any]) -> tuple[int, str]:
+            prof = str(item.get("profile") or "")
+            return (0 if "kobo-aura-one-78" in prof else (1 if item.get("platform") == "desktop" else 2), item["path"])
+
+        cands.sort(key=_rank10)
+        chosen = cands[0]
+        sheet10_used.add(chosen["path"])
+        sheet10_tiles.append((label_txt, chosen))
+    if sheet10_tiles:
+        emit_sheet("sheets/10_1to1_typography_dither_and_night.png", sheet10_tiles[:6], max_cols=3)
+
     return sheet_entries
+
+
+_build_9_hd_sheets = _build_10_hd_sheets
 
 
 def verify_directory(
@@ -1338,6 +1805,7 @@ def verify_directory(
     check_selftest_text: bool = False,
     strict: bool = False,
     require_all_9_sheets: bool = False,
+    require_all_10_sheets: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     input_dir = input_dir.resolve()
     contact_resolved = contact_sheet_out.resolve() if contact_sheet_out is not None else None
@@ -1356,6 +1824,8 @@ def verify_directory(
             "input_dir": str(input_dir),
             "ok": False,
             "strict": strict,
+            "require_all_9_sheets": require_all_9_sheets,
+            "require_all_10_sheets": require_all_10_sheets,
             "check_selftest_text": check_selftest_text,
             "screenshot_count": 0,
             "raw_screenshot_count": 0,
@@ -1364,6 +1834,7 @@ def verify_directory(
             "raw_screenshots": [],
             "groundtruth_files": [],
             "cgroup_metrics": [],
+            "roi_1to1_metrics": None,
             "errors": [err_msg],
         }
         return False, report
@@ -1630,6 +2101,16 @@ def verify_directory(
     if check_selftest_text and strict and selftest_text_checked_count == 0:
         global_errors.append("--check-selftest-text requested in --strict mode but 0 selftest screenshots found")
 
+    # Evaluate 4 hard 1:1 native-pixel ROI metrics (Decision 2A: fail closed, but NEVER block 10-sheet output).
+    roi_1to1_metrics, roi_errors = _evaluate_roi_1to1_metrics(
+        input_dir,
+        raw_screenshot_entries,
+        decoded_by_rel,
+        dir_gt_map,
+    )
+    if roi_errors:
+        global_errors.extend(roi_errors)
+
     gt_modes = {r.get("mode") for r in gt_records if r.get("mode")}
     is_selftest_mode = check_selftest_text or (len(gt_modes) > 0 and gt_modes == {"selftest"})
 
@@ -1645,14 +2126,22 @@ def verify_directory(
             emitted_contact_sheet = target_sheet
     else:
         if decoded_by_rel:
-            generated_sheets = _build_9_hd_sheets(
+            generated_sheets = _build_10_hd_sheets(
                 input_dir,
                 raw_screenshot_entries,
                 decoded_by_rel,
                 dir_gt_map,
                 dir_cg_map,
             )
-        if require_all_9_sheets:
+        if require_all_10_sheets:
+            present_names = {s["path"] for s in generated_sheets}
+            missing_sheets = [name for name in FIXED_10_SHEET_NAMES if name not in present_names]
+            if missing_sheets:
+                global_errors.append(
+                    f"--require-all-10-sheets failed: missing {len(missing_sheets)} sheet(s): "
+                    + ", ".join(missing_sheets)
+                )
+        elif require_all_9_sheets:
             present_names = {s["path"] for s in generated_sheets}
             missing_sheets = [name for name in FIXED_9_SHEET_NAMES if name not in present_names]
             if missing_sheets:
@@ -1677,12 +2166,14 @@ def verify_directory(
         "ok": overall_ok,
         "strict": strict,
         "require_all_9_sheets": require_all_9_sheets,
+        "require_all_10_sheets": require_all_10_sheets,
         "check_selftest_text": check_selftest_text,
         "screenshot_count": len(top_screenshots),
         "raw_screenshot_count": len(raw_screenshot_entries),
         "sheet_count": len(generated_sheets),
         "groundtruth_count": len(gt_records),
         "cgroup_metrics_count": len(cgroup_records),
+        "roi_1to1_metrics": roi_1to1_metrics,
         "screenshots": top_screenshots,
         "raw_screenshots": raw_screenshot_entries,
         "groundtruth_files": gt_records,
@@ -1706,7 +2197,7 @@ def verify_directory(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Pure-stdlib visual groundtruth verifier and 9-sheet HD visual_manifest.json generator"
+        description="Pure-stdlib visual groundtruth verifier and 10-sheet HD visual_manifest.json generator"
     )
     parser.add_argument("--input-dir", required=True, help="Directory containing PNG screenshots & groundtruth JSON")
     parser.add_argument(
@@ -1732,7 +2223,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-all-9-sheets",
         action="store_true",
-        help="Fail closed unless all 9 fixed HD sheets (sheets/01..09_*.png) are generated",
+        help="Fail closed unless all 9 fixed HD sheets (sheets/01..09_*.png) are generated (legacy alias)",
+    )
+    parser.add_argument(
+        "--require-all-10-sheets",
+        action="store_true",
+        help="Fail closed unless all 10 fixed HD sheets (sheets/01..10_*.png) are generated",
     )
     args = parser.parse_args(argv)
 
@@ -1747,6 +2243,7 @@ def main(argv: list[str] | None = None) -> int:
         check_selftest_text=args.check_selftest_text,
         strict=args.strict,
         require_all_9_sheets=args.require_all_9_sheets,
+        require_all_10_sheets=args.require_all_10_sheets,
     )
 
     if not ok:

@@ -17,40 +17,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install LuaJIT, luacheck, and busted
-        run: |
-          sudo bash scripts/ci/sanitize-ubuntu-apt.sh
-          source scripts/ci/sanitize-ubuntu-apt.sh
-          apt_retry sudo apt-get update
-          apt_retry sudo apt-get install -y --no-install-recommends luajit luarocks lua-socket liblua5.1-0-dev build-essential
-          sudo luarocks --lua-version=5.1 install luacheck 1.2.0
-          sudo luarocks --lua-version=5.1 install busted 2.3.0
+        run: bash scripts/ci/install-ci-deps.sh
 
-      - name: Run luacheck
-        run: luacheck .
-
-      - name: Verify LuaJIT bytecode loading (60-upvalue & syntax guard)
-        run: |
-          while IFS= read -r -d '' f; do
-            LUA_CHECK_FILE="$f" luajit -e 'assert(loadfile(assert(os.getenv("LUA_CHECK_FILE"))))'
-          done < <(find . -name '*.lua' -not -path './.git/*' -print0)
-
-      - name: Run busted unit tests (LuaJIT 2.1 matching KOReader runtime)
-        run: busted --lua=luajit -v
-
-      - name: Verify docs/DECISIONS.md AT-* constants
-        run: python3 scripts/verify-decisions.py
-
-      - name: Verify INVARIANTS ref-count GC, line caps & test discipline
-        run: python3 scripts/verify-invariants.py
-
-      - name: Run repository privacy scan
-        run: python3 scripts/privacy-scan.py --tree-only
-
-      - name: Run Schema v2 gates, CI & pre-push contract tests
-        run: python3 -m unittest -v scripts/test_gates_and_privacy.py scripts/test_ci_and_lock4.py
+      - name: Run full fast CI gates
+        run: bash scripts/verify-fast-ci.sh --no-receipt
 
       - name: Verify dist package integrity & whitelist purity
         run: python3 scripts/verify-dist-package.py --no-receipt
@@ -62,11 +35,13 @@ jobs:
         run: |
           python3 -m py_compile \
             scripts/verify-invariants.py \
+            scripts/verify-contract-parity.py \
             scripts/test_ci_and_lock4.py \
             scripts/e2e/synthetic_ma_server.py \
             scripts/e2e/android_koreader_driver.py \
             scripts/e2e/verify-visual-groundtruth.py
           bash -n \
+            scripts/ci/install-ci-deps.sh \
             scripts/ci/sanitize-ubuntu-apt.sh \
             scripts/kobo-shim/build-shim.sh \
             scripts/heavy-verify/run-all.sh \
