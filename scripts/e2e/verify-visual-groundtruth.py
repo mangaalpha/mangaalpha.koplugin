@@ -68,6 +68,10 @@ ROI_MIN_STROKE_LUMA_MAX = 15
 ROI_P99_GRAD_RATIO_MIN = 0.90
 ROI_DIRTY_WHITE_LUMA_THRESHOLD = 250
 ROI_RAMP_MIN_BUCKETS = 24
+# Linux cgroup v2 per-CPU MEMCG_CHARGE_BATCH (64 x 4 KiB = 256 KiB) permits
+# transient memory.peak watermark overshoot before synchronous reclaim when
+# oom_kill == 0 and oom == 0.
+CGROUP_PEAK_KERNEL_BATCH_TOLERANCE_BYTES = 256 * 1024
 
 # Fast C-speed 256-byte lookup tables for 8-bit luminance thresholds.
 _NON_WHITE_LUT = bytes(1 if v < 245 else 0 for v in range(256))
@@ -1082,6 +1086,12 @@ def _validate_cgroup_metrics_doc(
     if not isinstance(oom_kill, int) or isinstance(oom_kill, bool) or oom_kill != 0:
         errs.append(f"{rel_path}: oom_kill must be 0 (got {oom_kill!r})")
 
+    oom_events = doc.get("oom")
+    if oom_events is not None and (
+        not isinstance(oom_events, int) or isinstance(oom_events, bool) or oom_events != 0
+    ):
+        errs.append(f"{rel_path}: oom must be 0 (got {oom_events!r})")
+
     mem_peak = doc.get("memory_peak_bytes")
     mem_max = doc.get("memory_max_bytes")
     if not isinstance(mem_peak, int) or isinstance(mem_peak, bool) or mem_peak <= 0:
@@ -1095,9 +1105,16 @@ def _validate_cgroup_metrics_doc(
         and not isinstance(mem_max, bool)
         and mem_peak > mem_max
     ):
-        errs.append(
-            f"{rel_path}: memory_peak_bytes ({mem_peak}) > memory_max_bytes ({mem_max})"
+        within_kernel_batch = (
+            oom_kill == 0
+            and oom_events in (None, 0)
+            and (mem_peak - mem_max) <= CGROUP_PEAK_KERNEL_BATCH_TOLERANCE_BYTES
         )
+        if not within_kernel_batch:
+            errs.append(
+                f"{rel_path}: memory_peak_bytes ({mem_peak}) > memory_max_bytes ({mem_max})"
+                f" + kernel_batch_tolerance ({CGROUP_PEAK_KERNEL_BATCH_TOLERANCE_BYTES})"
+            )
 
     drv_updates = doc.get("driver_update_count")
     if not isinstance(drv_updates, int) or isinstance(drv_updates, bool) or drv_updates < 1:
@@ -1341,6 +1358,38 @@ def _extract_roi_dithered_flag(gt_doc: dict[str, Any] | None) -> bool:
     return False
 
 
+def _extract_roi_offload_fallback_flag(gt_doc: dict[str, Any] | None) -> bool:
+    if not isinstance(gt_doc, dict):
+        return False
+    meta = gt_doc.get("roi_1to1_meta")
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("offload_fallback") is True:
+        return True
+    for sub_key in ("p5", "p6"):
+        sub = meta.get(sub_key)
+        if isinstance(sub, dict) and sub.get("offload_fallback") is True:
+            return True
+    return False
+
+
+def _extract_roi_offload_presets(gt_doc: dict[str, Any] | None) -> dict[str, str | None]:
+    out: dict[str, str | None] = {"top": None, "p5": None, "p6": None}
+    if not isinstance(gt_doc, dict):
+        return out
+    meta = gt_doc.get("roi_1to1_meta")
+    if not isinstance(meta, dict):
+        return out
+    top = meta.get("offload_preset")
+    out["top"] = top.strip() if isinstance(top, str) and top.strip() else None
+    for sub_key in ("p5", "p6"):
+        sub = meta.get(sub_key)
+        if isinstance(sub, dict):
+            sv = sub.get("offload_preset")
+            out[sub_key] = sv.strip() if isinstance(sv, str) and sv.strip() else None
+    return out
+
+
 def _classify_roi_1to1_entry(entry: dict[str, Any]) -> str | None:
     st = str(entry.get("step") or "").lower()
     nm = str(entry.get("name") or "").lower()
@@ -1360,6 +1409,9 @@ def _evaluate_roi_1to1_metrics(
     raw_entries: list[dict[str, Any]],
     decoded_by_rel: dict[str, DecodedPng],
     dir_gt_map: dict[Path, dict[str, Any]],
+    *,
+    strict: bool = False,
+    require_all_10_sheets: bool = False,
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """Enforce the 4 hard 1:1 native-pixel ROI metrics (Decision 2A: zero exemptions)."""
     by_dir: dict[Path, dict[str, dict[str, Any]]] = {}
@@ -1369,10 +1421,14 @@ def _evaluate_roi_1to1_metrics(
             continue
         pdir = (input_dir / entry["path"]).parent.resolve()
         by_dir.setdefault(pdir, {})[slot] = entry
+    for pdir, gdoc in dir_gt_map.items():
+        if isinstance(gdoc, dict) and isinstance(gdoc.get("roi_1to1_meta"), dict):
+            by_dir.setdefault(pdir, {})
 
     if not by_dir:
         return None, []
 
+    enforce_complete = strict or require_all_10_sheets
     all_errors: list[str] = []
     group_reports: list[dict[str, Any]] = []
 
@@ -1386,6 +1442,13 @@ def _evaluate_roi_1to1_metrics(
         gt_doc = dir_gt_map.get(pdir, {})
         g_errs: list[str] = []
         imgs: dict[str, DecodedPng] = {}
+
+        if enforce_complete:
+            missing_tags = [tag for tag in ("09a", "09b", "09c", "09d") if tag not in slots]
+            if missing_tags:
+                g_errs.append(
+                    f"{rel_dir}: [1:1 ROI] missing required 640x480 slice(s): {', '.join(missing_tags)}"
+                )
 
         for tag in ("09a", "09b", "09c", "09d"):
             ent = slots.get(tag)
@@ -1403,9 +1466,17 @@ def _evaluate_roi_1to1_metrics(
                 continue
             imgs[tag] = img
 
+        meta_obj = gt_doc.get("roi_1to1_meta") if isinstance(gt_doc, dict) else None
+        offload_fallback = _extract_roi_offload_fallback_flag(gt_doc)
+        presets = _extract_roi_offload_presets(gt_doc)
+        p5_preset = presets["p5"] or presets["top"]
+        p6_preset = presets["p6"] or presets["top"]
+
         g_rec: dict[str, Any] = {
             "dir": rel_dir,
             "files": {tag: slots[tag]["path"] for tag in ("09a", "09b", "09c", "09d") if tag in slots},
+            "offload_fallback": offload_fallback,
+            "offload_preset": presets["top"] or p5_preset or p6_preset,
             "thresholds": {
                 "min_stroke_luma_max": ROI_MIN_STROKE_LUMA_MAX,
                 "p99_grad_ratio_min": ROI_P99_GRAD_RATIO_MIN,
@@ -1413,6 +1484,22 @@ def _evaluate_roi_1to1_metrics(
                 "ramp_effective_buckets_min": ROI_RAMP_MIN_BUCKETS,
             },
         }
+
+        if offload_fallback:
+            g_errs.append(
+                f"{rel_dir}: [1:1 ROI] unexpected offload_fallback=true "
+                f"(server offload degraded to local render; refusing fail-open)"
+            )
+        if enforce_complete:
+            if not isinstance(meta_obj, dict) or not meta_obj:
+                g_errs.append(
+                    f"{rel_dir}: [1:1 ROI] missing roi_1to1_meta in journey_groundtruth.json"
+                )
+            elif p5_preset != "crisp_bw" or p6_preset != "crisp_bw":
+                g_errs.append(
+                    f"{rel_dir}: [1:1 ROI] unexpected or missing offload_preset "
+                    f"(p5={p5_preset!r}, p6={p6_preset!r}, expected='crisp_bw')"
+                )
 
         # Metric 1: Thin 1px stroke minimum luma <= 15 on 09b (P5 offload) & 09c (P6 offload)
         for tag, key_prefix in (("09b", "p5_offload"), ("09c", "p6_offload")):
@@ -1472,6 +1559,11 @@ def _evaluate_roi_1to1_metrics(
         # Metric 4: Continuous ramp effective monotonic buckets >= 24 when dithered == true
         dithered = _extract_roi_dithered_flag(gt_doc)
         g_rec["dithered"] = dithered
+        if enforce_complete and not dithered:
+            g_errs.append(
+                f"{rel_dir}: [1:1 ROI] metric4 expected dithered=true in roi_1to1_meta "
+                f"(got dithered=false; refusing silent skip)"
+            )
         ramp_img = imgs.get("09d")
         ramp_tag = "09d"
         ramp_box = (28, 28, 612, 212)
@@ -1502,6 +1594,8 @@ def _evaluate_roi_1to1_metrics(
         "groups": group_reports,
     }
     for k in (
+        "offload_fallback",
+        "offload_preset",
         "p5_offload_min_stroke_luma",
         "p5_offload_full_roi_text_min_luma",
         "p6_offload_min_stroke_luma",
@@ -1931,6 +2025,7 @@ def verify_directory(
             "path": rel_cg,
             "ok": len(cg_errs) == 0,
             "oom_kill": cg_doc.get("oom_kill") if isinstance(cg_doc, dict) else None,
+            "oom": cg_doc.get("oom") if isinstance(cg_doc, dict) else None,
             "memory_peak_bytes": cg_doc.get("memory_peak_bytes") if isinstance(cg_doc, dict) else None,
             "memory_max_bytes": cg_doc.get("memory_max_bytes") if isinstance(cg_doc, dict) else None,
             "driver_update_count": cg_doc.get("driver_update_count") if isinstance(cg_doc, dict) else None,
@@ -2107,6 +2202,8 @@ def verify_directory(
         raw_screenshot_entries,
         decoded_by_rel,
         dir_gt_map,
+        strict=strict,
+        require_all_10_sheets=require_all_10_sheets,
     )
     if roi_errors:
         global_errors.extend(roi_errors)
@@ -2134,12 +2231,24 @@ def verify_directory(
                 dir_cg_map,
             )
         if require_all_10_sheets:
-            present_names = {s["path"] for s in generated_sheets}
-            missing_sheets = [name for name in FIXED_10_SHEET_NAMES if name not in present_names]
+            present_by_name = {s["path"]: s for s in generated_sheets}
+            missing_sheets = [name for name in FIXED_10_SHEET_NAMES if name not in present_by_name]
             if missing_sheets:
                 global_errors.append(
                     f"--require-all-10-sheets failed: missing {len(missing_sheets)} sheet(s): "
                     + ", ".join(missing_sheets)
+                )
+            sheet10_entry = present_by_name.get("sheets/10_1to1_typography_dither_and_night.png")
+            if sheet10_entry is not None:
+                tile_count = int(sheet10_entry.get("tile_count") or 0)
+                if tile_count < 6:
+                    global_errors.append(
+                        f"--require-all-10-sheets failed: sheets/10_1to1_typography_dither_and_night.png "
+                        f"has only {tile_count}/6 tiles (must include 09a, 09b, 09c, 09d, 07b, 07c)"
+                    )
+            if roi_1to1_metrics is None or not (roi_1to1_metrics.get("groups") or []):
+                global_errors.append(
+                    "--require-all-10-sheets failed: roi_1to1_metrics is missing (0 1:1 ROI groups evaluated)"
                 )
         elif require_all_9_sheets:
             present_names = {s["path"] for s in generated_sheets}

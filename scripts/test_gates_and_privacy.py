@@ -1506,7 +1506,9 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
         }
         bad_cases = [
             ("oom_kill", {"oom_kill": 1}, "oom_kill"),
+            ("oom_event", {"oom": 1}, "oom must be 0"),
             ("peak_exceeds_max", {"memory_peak_bytes": 170 * 1024 * 1024}, "memory_peak_bytes"),
+            ("peak_exceeds_batch_tolerance", {"memory_peak_bytes": 160 * 1024 * 1024 + 512 * 1024}, "memory_peak_bytes"),
             ("zero_updates", {"driver_update_count": 0}, "driver_update_count"),
             ("base_us_violation", {"base_us_violations": 2}, "base_us_violations"),
             ("ram_tier_mismatch", {"ram_tier": "high", "expected_ram_tier": "ultra_low"}, "ram_tier mismatch"),
@@ -1544,6 +1546,38 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, f"expected fail-closed for {label}")
                 self.assertIn(expect_err, res.stdout + res.stderr, f"missing error token for {label}")
+
+        # Linux cgroup v2 per-CPU MEMCG_CHARGE_BATCH transient peak overshoot (+40 KiB <= 256 KiB)
+        # with oom_kill=0 & oom=0 MUST PASS cleanly.
+        with tempfile.TemporaryDirectory(prefix="ko-cg-batch-ok-") as td:
+            root = Path(td)
+            sub = root / "stack4_kindle_softfp_160m"
+            sub.mkdir()
+            (sub / "01_bookshelf.png").write_bytes(png_blob)
+            cg_ok = dict(base_cg)
+            cg_ok["oom"] = 0
+            cg_ok["memory_peak_bytes"] = 160 * 1024 * 1024 + 40 * 1024
+            gt_ok = {
+                "schema_version": 2,
+                "mode": "full",
+                "platform": "kindle",
+                "profile": "stack4_kindle_softfp_160m",
+                "stack_id": "stack4_kindle_softfp_160m",
+                "crash_count": 0,
+                "ram_tier": cg_ok["ram_tier"],
+                "expected_ram_tier": cg_ok["expected_ram_tier"],
+                "swipe_path": cg_ok["swipe_path"],
+                "expected_swipe_path": cg_ok["expected_swipe_path"],
+                "screenshots": [{"filename": "01_bookshelf.png", "step": "bookshelf"}],
+            }
+            (sub / "journey_groundtruth.json").write_text(json.dumps(gt_ok), encoding="utf-8")
+            (sub / "cgroup_metrics.json").write_text(json.dumps(cg_ok), encoding="utf-8")
+            res_batch = subprocess.run(
+                [sys.executable, str(verifier), "--input-dir", str(root), "--strict"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_batch.returncode, 0, msg=res_batch.stdout + res_batch.stderr)
 
     def test_write_hd_sheet_png_exact_1to1_zero_lsb_copy_for_640x480(self) -> None:
         import importlib.util
@@ -1743,7 +1777,15 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
                     ("09c_roi_1to1_p6_offload_downscale.png", "roi_1to1_p6_offload_downscale", roi_09c, [], False),
                     ("09d_roi_1to1_ramp_and_white.png", "roi_1to1_ramp_and_white", roi_09d, [], False),
                 ],
-                extra_gt={"roi_1to1_meta": {"dithered": True, "p5": {"applied_ops": {"dithered": True}}}},
+                extra_gt={
+                    "roi_1to1_meta": {
+                        "dithered": True,
+                        "offload_fallback": False,
+                        "offload_preset": "crisp_bw",
+                        "p5": {"applied_ops": {"dithered": True}, "offload_fallback": False, "offload_preset": "crisp_bw"},
+                        "p6": {"applied_ops": {"dithered": True}, "offload_fallback": False, "offload_preset": "crisp_bw"},
+                    }
+                },
             )
             add_group("desktop_kindle-scribe-10-portrait", "desktop", "kindle-scribe-10-portrait", [
                 ("01_bookshelf.png", "bookshelf", png_bw, ["Shelf C"], False),
@@ -1810,21 +1852,38 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
                 ],
             )
 
-            # Removing all Sheet 10 source images causes --require-all-10-sheets to fail closed (while --require-all-9-sheets passes)
+            # Crippled Sheet 10 (only 07b + 07c, missing 09a..09d) MUST fail closed under --require-all-10-sheets
+            # while STILL writing Sheet 10 + visual_manifest.json (Decision 2A)!
             kobo_dir = e2e_out / "desktop_kobo-aura-one-78"
-            removed = {
-                "07b_bookshelf_night.png",
-                "07c_reader_night_drawer.png",
+            roi_only = {
                 "09a_roi_1to1_p5_local.png",
                 "09b_roi_1to1_p5_offload.png",
                 "09c_roi_1to1_p6_offload_downscale.png",
                 "09d_roi_1to1_ramp_and_white.png",
             }
-            for fname in removed:
+            for fname in roi_only:
                 (kobo_dir / fname).unlink()
             gt_k = json.loads((kobo_dir / "journey_groundtruth.json").read_text(encoding="utf-8"))
-            gt_k["screenshots"] = [s for s in gt_k["screenshots"] if s["filename"] not in removed]
+            gt_k["screenshots"] = [s for s in gt_k["screenshots"] if s["filename"] not in roi_only]
             gt_k.pop("roi_1to1_meta", None)
+            (kobo_dir / "journey_groundtruth.json").write_text(json.dumps(gt_k), encoding="utf-8")
+            shutil.rmtree(e2e_out / "sheets")
+
+            res_crippled10 = subprocess.run(
+                [sys.executable, str(verifier), "--input-dir", str(e2e_out), "--strict", "--require-all-10-sheets"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_crippled10.returncode, 1)
+            self.assertTrue((e2e_out / "sheets/10_1to1_typography_dither_and_night.png").is_file())
+            self.assertIn("2/6 tiles", res_crippled10.stderr)
+            self.assertIn("roi_1to1_metrics is missing", res_crippled10.stderr)
+
+            # Removing remaining Sheet 10 night images also fails closed under --require-all-10-sheets (while --require-all-9-sheets passes)
+            night_only = {"07b_bookshelf_night.png", "07c_reader_night_drawer.png"}
+            for fname in night_only:
+                (kobo_dir / fname).unlink()
+            gt_k["screenshots"] = [s for s in gt_k["screenshots"] if s["filename"] not in night_only]
             (kobo_dir / "journey_groundtruth.json").write_text(json.dumps(gt_k), encoding="utf-8")
             shutil.rmtree(e2e_out / "sheets")
 
@@ -1924,23 +1983,31 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
 
         def run_case(
             tag: str,
-            img_09a: bytes,
-            img_09b: bytes,
-            img_09c: bytes,
-            img_09d: bytes,
+            img_09a: bytes | None,
+            img_09b: bytes | None,
+            img_09c: bytes | None,
+            img_09d: bytes | None,
             *,
             dithered: bool = True,
+            offload_fallback: bool = False,
+            offload_preset: str | None = "crisp_bw",
         ) -> tuple[subprocess.CompletedProcess[str], dict[str, object], bool]:
             with tempfile.TemporaryDirectory(prefix=f"ko-roi-{tag}-") as td:
                 root = Path(td)
                 sub = root / "desktop_kobo-aura-one-78"
                 sub.mkdir()
-                (sub / "09a_roi_1to1_p5_local.png").write_bytes(img_09a)
-                (sub / "09b_roi_1to1_p5_offload.png").write_bytes(img_09b)
-                (sub / "09c_roi_1to1_p6_offload_downscale.png").write_bytes(img_09c)
-                (sub / "09d_roi_1to1_ramp_and_white.png").write_bytes(img_09d)
-                (sub / "07b_bookshelf_night.png").write_bytes(dummy_night)
-                (sub / "07c_reader_night_drawer.png").write_bytes(dummy_night)
+                shots: list[dict[str, str]] = []
+                for fname, step, blob in (
+                    ("09a_roi_1to1_p5_local.png", "roi_1to1_p5_local", img_09a),
+                    ("09b_roi_1to1_p5_offload.png", "roi_1to1_p5_offload", img_09b),
+                    ("09c_roi_1to1_p6_offload_downscale.png", "roi_1to1_p6_offload_downscale", img_09c),
+                    ("09d_roi_1to1_ramp_and_white.png", "roi_1to1_ramp_and_white", img_09d),
+                    ("07b_bookshelf_night.png", "bookshelf_night", dummy_night),
+                    ("07c_reader_night_drawer.png", "reader_night_drawer", dummy_night),
+                ):
+                    if blob is not None:
+                        (sub / fname).write_bytes(blob)
+                        shots.append({"filename": fname, "step": step})
                 gt = {
                     "schema_version": 2,
                     "mode": "full",
@@ -1949,17 +2016,20 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
                     "crash_count": 0,
                     "roi_1to1_meta": {
                         "dithered": dithered,
-                        "p5": {"applied_ops": {"dithered": dithered}},
-                        "p6": {"applied_ops": {"dithered": dithered}},
+                        "offload_fallback": offload_fallback,
+                        "offload_preset": offload_preset,
+                        "p5": {
+                            "applied_ops": {"dithered": dithered},
+                            "offload_fallback": offload_fallback,
+                            "offload_preset": offload_preset,
+                        },
+                        "p6": {
+                            "applied_ops": {"dithered": dithered},
+                            "offload_fallback": offload_fallback,
+                            "offload_preset": offload_preset,
+                        },
                     },
-                    "screenshots": [
-                        {"filename": "09a_roi_1to1_p5_local.png", "step": "roi_1to1_p5_local"},
-                        {"filename": "09b_roi_1to1_p5_offload.png", "step": "roi_1to1_p5_offload"},
-                        {"filename": "09c_roi_1to1_p6_offload_downscale.png", "step": "roi_1to1_p6_offload_downscale"},
-                        {"filename": "09d_roi_1to1_ramp_and_white.png", "step": "roi_1to1_ramp_and_white"},
-                        {"filename": "07b_bookshelf_night.png", "step": "bookshelf_night"},
-                        {"filename": "07c_reader_night_drawer.png", "step": "reader_night_drawer"},
-                    ],
+                    "screenshots": shots,
                 }
                 (sub / "journey_groundtruth.json").write_text(json.dumps(gt), encoding="utf-8")
                 manifest_path = root / "visual_manifest.json"
@@ -2024,6 +2094,47 @@ class VisualGroundtruthAndCommandContractTests(unittest.TestCase):
         self.assertLessEqual(m4["roi_1to1_metrics"]["ramp_effective_buckets"], 16)
         self.assertGreaterEqual(m4["roi_1to1_metrics"]["ramp_effective_buckets"], 12)
         self.assertIn("ramp_effective_buckets", p4.stderr)
+
+        # Negative Case 5 (Fail-Open Path A): missing 09b/09c/09d slices (e.g., offload_enabled=false) MUST fail closed
+        p5, m5, s10_5 = run_case("fail-missing-slices", sharp_local, None, None, None, dithered=True)
+        self.assertEqual(p5.returncode, 1)
+        self.assertTrue(s10_5, "Decision 2A: partial Sheet 10 must still be written for inspection")
+        self.assertFalse(m5["ok"])
+        self.assertIn("missing required 640x480 slice(s): 09b, 09c, 09d", p5.stderr)
+
+        # Negative Case 6 (Fail-Open Path B): X-MA-Offload-Fallback=1 with crisp local renders MUST fail closed
+        p6, m6, s10_6 = run_case(
+            "fail-fallback",
+            sharp_local,
+            sharp_local,
+            sharp_local,
+            ramp_floyd,
+            dithered=False,
+            offload_fallback=True,
+            offload_preset=None,
+        )
+        self.assertEqual(p6.returncode, 1)
+        self.assertTrue(s10_6, "Decision 2A: Sheet 10 must still be generated when fallback fails closed")
+        self.assertFalse(m6["ok"])
+        self.assertIn("offload_fallback=true", p6.stderr)
+        self.assertIn("offload_preset", p6.stderr)
+        self.assertIn("expected dithered=true", p6.stderr)
+
+        # Negative Case 7 (Fail-Open Path B2): crisp_bw preset with dithered=false MUST fail closed instead of skipping Metric 4
+        p7, m7, s10_7 = run_case(
+            "fail-nodither",
+            sharp_local,
+            sharp_offload,
+            sharp_offload,
+            bare4_09d,
+            dithered=False,
+            offload_fallback=False,
+            offload_preset="crisp_bw",
+        )
+        self.assertEqual(p7.returncode, 1)
+        self.assertTrue(s10_7)
+        self.assertFalse(m7["ok"])
+        self.assertIn("expected dithered=true", p7.stderr)
 
     def test_synthetic_server_p5_p6_targets_and_offload_cache_key_isolation(self) -> None:
         import importlib.util
