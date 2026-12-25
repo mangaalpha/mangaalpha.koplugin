@@ -13,7 +13,8 @@
         "dithers": [
           "none",
           "floyd16",
-          "bayer16"
+          "bayer16",
+          "atkinson16"
         ],
         "enabled": true,
         "endpoints": [
@@ -40,8 +41,10 @@
           "invert",
           "grayscale",
           "anti_rainbow",
-          "dither"
+          "dither",
+          "descreen_adaptive"
         ],
+        "pipeline_rev": 2,
         "presets": [
           "balanced",
           "crisp_bw",
@@ -52,7 +55,9 @@
           "catmullrom",
           "mitchell",
           "lanczos3",
-          "area"
+          "area",
+          "spline36",
+          "bilinear"
         ],
         "version": 1
       },
@@ -79,7 +84,8 @@
         "dithers": [
           "none",
           "floyd16",
-          "bayer16"
+          "bayer16",
+          "atkinson16"
         ],
         "enabled": false,
         "endpoints": [
@@ -106,8 +112,10 @@
           "invert",
           "grayscale",
           "anti_rainbow",
-          "dither"
+          "dither",
+          "descreen_adaptive"
         ],
+        "pipeline_rev": 2,
         "presets": [
           "balanced",
           "crisp_bw",
@@ -118,7 +126,9 @@
           "catmullrom",
           "mitchell",
           "lanczos3",
-          "area"
+          "area",
+          "spline36",
+          "bilinear"
         ],
         "version": 1
       },
@@ -145,7 +155,8 @@
         "dithers": [
           "none",
           "floyd16",
-          "bayer16"
+          "bayer16",
+          "atkinson16"
         ],
         "enabled": true,
         "endpoints": [
@@ -172,8 +183,10 @@
           "invert",
           "grayscale",
           "anti_rainbow",
-          "dither"
+          "dither",
+          "descreen_adaptive"
         ],
+        "pipeline_rev": 2,
         "presets": [
           "balanced",
           "crisp_bw",
@@ -184,7 +197,9 @@
           "catmullrom",
           "mitchell",
           "lanczos3",
-          "area"
+          "area",
+          "spline36",
+          "bilinear"
         ],
         "version": 1
       },

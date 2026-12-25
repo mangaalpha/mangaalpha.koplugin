@@ -17,6 +17,21 @@
     },
     {
       "endpoint": "/opds/v1.2/books/{bookId}/pages/0",
+      "expectGrayscaleNonInterlacedPng": true,
+      "expectedContentType": "image/png",
+      "expectedHeaders": {
+        "X-MA-Applied-Ops": "cropped,filtered,fitted,dithered",
+        "X-MA-Crop-Rect": "10,10,90,100",
+        "X-MA-Offload-Preset": "crisp_bw",
+        "X-MA-Orig-Size": "240x120",
+        "X-MA-Out-Size": "180x200"
+      },
+      "fixture": "spread_with_outer_and_gutter",
+      "name": "kobo_bw_atkinson_spline36_adaptive",
+      "query": "zero_based=true&updateProgress=false&eink=1&eink_preset=crisp_bw&part=left&crop=1&resample=spline36&dither=atkinson16&descreen_adaptive=1&w=180&h=200"
+    },
+    {
+      "endpoint": "/opds/v1.2/books/{bookId}/pages/0",
       "expectGrayscaleNonInterlacedPng": false,
       "expectedContentType": "image/jpeg",
       "expectedHeaders": {
@@ -97,6 +112,7 @@
       "autoLevels": true,
       "crop": true,
       "descreen": 20,
+      "descreenAdaptive": true,
       "dither": "none",
       "effectiveMimeColor": "image/jpeg",
       "effectiveMimeGray": "image/jpeg",
@@ -105,16 +121,17 @@
       "gray": true,
       "invert": false,
       "q": 85,
-      "resample": "catmullrom",
-      "usm": 25,
-      "usmR": 1,
+      "resample": "mitchell",
+      "usm": 30,
+      "usmR": 1.1,
       "usmT": 4
     },
     "crisp_bw": {
       "antiRainbow": false,
       "autoLevels": true,
       "crop": true,
-      "descreen": 40,
+      "descreen": 25,
+      "descreenAdaptive": true,
       "dither": "floyd16",
       "effectiveMimeColor": "image/jpeg",
       "effectiveMimeGray": "image/png",
@@ -123,9 +140,9 @@
       "gray": true,
       "invert": false,
       "q": 85,
-      "resample": "lanczos3",
-      "usm": 35,
-      "usmR": 1,
+      "resample": "mitchell",
+      "usm": 40,
+      "usmR": 1.15,
       "usmT": 4
     },
     "custom": {
@@ -133,6 +150,7 @@
       "autoLevels": false,
       "crop": false,
       "descreen": 0,
+      "descreenAdaptive": false,
       "dither": "none",
       "effectiveMimeColor": "image/jpeg",
       "effectiveMimeGray": "image/jpeg",
@@ -151,6 +169,7 @@
       "autoLevels": true,
       "crop": true,
       "descreen": 0,
+      "descreenAdaptive": false,
       "dither": "none",
       "effectiveMimeColor": "image/jpeg",
       "effectiveMimeGray": "image/jpeg",

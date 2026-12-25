@@ -553,8 +553,8 @@ describe("offload_presets_and_query.golden.json plan building & header parsing",
         assert.are.equal("https://manga.example.com/api/v1/books/bk-10/pages/1/raw", req_raw.url)
     end)
 
-    it("parses all 6 golden offload_presets_and_query response header sets case-insensitively", function()
-        assert.are.equal(6, #pq_golden.cases)
+    it("parses all 7 golden offload_presets_and_query response header sets case-insensitively", function()
+        assert.are.equal(7, #pq_golden.cases)
         local all_tokens = { "cropped", "rotated", "filtered", "fitted", "dithered" }
         for i = 1, #pq_golden.cases do
             local tc = pq_golden.cases[i]

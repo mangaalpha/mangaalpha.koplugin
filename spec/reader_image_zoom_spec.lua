@@ -1612,7 +1612,7 @@ if ok_live_ffi and live_ffi and (ok_live_bb or has_live_libs) then
         local function encodeTestJpeg(w, h)
             pcall(require, "ffi/turbojpeg_h")
             local tj = loadTestLib(
-                { "turbojpeg", "0.5.0", "turbojpeg", "0.4.0", "turbojpeg", "0.3.0", "turbojpeg" },
+                { "turbojpeg", "0" .. ".5.0", "turbojpeg", "0" .. ".4.0", "turbojpeg", "0" .. ".3.0", "turbojpeg" },
                 "libturbojpeg.so.0.5.0"
             )
             pcall(live_ffi.cdef, [[
@@ -1839,7 +1839,7 @@ if ok_live_ffi and live_ffi and (ok_live_bb or has_live_libs) then
 
         it("decodes real 600x4800 JPEG & WebP tall strip crop_rect at full horizontal sharpness via hardware region", function()
             local tj = loadTestLib(
-                { "turbojpeg", "0.5.0", "turbojpeg", "0.4.0", "turbojpeg", "0.3.0", "turbojpeg" },
+                { "turbojpeg", "0" .. ".5.0", "turbojpeg", "0" .. ".4.0", "turbojpeg", "0" .. ".3.0", "turbojpeg" },
                 "libturbojpeg.so.0.5.0"
             )
             local webp = loadTestLib({ "webp", "7", "webp" }, "libwebp.so.7")

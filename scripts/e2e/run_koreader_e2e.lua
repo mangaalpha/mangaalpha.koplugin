@@ -781,9 +781,9 @@ function H.runP5P6Roi1to1Captures(shell, rw, p5_page, p6_page)
     local orig_eff = (type(rw.getEffectiveSettings) == "function" and rw:getEffectiveSettings()) or {}
     local orig_off = type(orig_eff.server_offload) == "table" and orig_eff.server_offload or { mode = "auto" }
     local saved_offload = {
-        mode = orig_off.mode or "auto",
-        anti_rainbow = orig_off.anti_rainbow == true,
-        custom = orig_off.custom or {},
+        mode = orig_off.mode or "auto", anti_moire = orig_off.anti_moire or "auto",
+        dither = orig_off.dither or "floyd16", sharpen = orig_off.sharpen or "standard",
+        anti_rainbow = orig_off.anti_rainbow == true, custom = orig_off.custom or {},
     }
     local api_client = rw.api_client or (type(rw.page_source) == "table" and rw.page_source.api_client)
         or (type(shell) == "table" and shell.api_client) or nil
@@ -794,7 +794,8 @@ function H.runP5P6Roi1to1Captures(shell, rw, p5_page, p6_page)
     local function applyOffloadMode(mode_str, rebuild)
         if type(rw.reader_settings) == "table" and type(rw.reader_settings.setSetting) == "function" then
             rw.reader_settings:setSetting("device", nil, "server_offload", {
-                mode = mode_str, anti_rainbow = saved_offload.anti_rainbow, custom = saved_offload.custom,
+                mode = mode_str, anti_moire = saved_offload.anti_moire, dither = saved_offload.dither,
+                sharpen = saved_offload.sharpen, anti_rainbow = saved_offload.anti_rainbow, custom = saved_offload.custom,
             })
         end
         if type(rw._clearDecodedStash) == "function" then rw:_clearDecodedStash() end
@@ -1614,6 +1615,7 @@ local function runFullMode()
         end
         if CFG.platform == "desktop" then
             local ok_nd, err_nd = pcall(function()
+                pcall(H.navigateReaderToPage, reader_widget, 1)
                 CTX.Screen.night_mode = false
                 H.setThemeModeSynced(shell, "dark")
                 if type(ch_now.syncFromReader) == "function" then pcall(ch_now.syncFromReader, ch_now) end
@@ -1654,6 +1656,29 @@ local function runFullMode()
             step = "bookshelf_settings",
             expected_texts = { "搜索漫画", "退出 MangaAlpha", "账户", "显示", "插件" },
         })
+        if CFG.platform == "desktop" and type(shell._embedded_settings) == "table" then
+            local sv = shell._embedded_settings
+            local ok_en, err_en = pcall(function()
+                if type(sv.setPage) == "function" then sv:setPage("display") end
+                if type(sv.setLanguage) == "function" then sv:setLanguage("en") end
+                CTX.UIManager:setDirty("all", "full"); H.pumpUiLoop(function() return false end, 0.25)
+                H.captureScreen("07d_bookshelf_settings_en.png", { step = "bookshelf_settings_en",
+                    expected_texts = { "Search", "Exit MangaAlpha", "Account", "Display", "Plugin" } })
+                if type(sv.setDevicePref) == "function" then
+                    sv:setDevicePref("text_scale", 1.30)
+                    for _i, pg in ipairs({ "account", "display", "plugin" }) do
+                        if type(sv.setPage) == "function" then sv:setPage(pg) end
+                        H.pumpUiLoop(function() return false end, 0.1)
+                    end
+                end
+                groundtruth.i18n_en_smoke_ok = true
+            end)
+            if type(sv.setDevicePref) == "function" then pcall(sv.setDevicePref, sv, "text_scale", 1.0) end
+            if type(sv.setLanguage) == "function" then pcall(sv.setLanguage, sv, "auto") end
+            if type(sv.setPage) == "function" then pcall(sv.setPage, sv, "account") end
+            CTX.UIManager:setDirty("all", "full"); H.pumpUiLoop(function() return false end, 0.15)
+            assert(ok_en, "English live i18n smoke failed: " .. tostring(err_en))
+        end
         shell:switchTab("home")
         H.pumpUiLoop(function() return shell.active_tab == "home" end, 2.0)
         H.verifyNightModeAndMediaInvert(shell)

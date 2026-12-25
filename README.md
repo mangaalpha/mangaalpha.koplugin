@@ -1,30 +1,29 @@
+[English](README_EN.md) | 简体中文
+
 # MangaAlpha KOReader Plugin (`mangaalpha.koplugin`)
 
-官方通用 **KOReader** 插件，直连 [MangaAlpha](https://github.com/xJogger/MangaAlpha)（`v4.8.0+` 开箱即用）在线漫画与电子书服务端，界面与交互 1:1 对齐 MangaAlpha 安卓电纸书专版。
+官方通用 **KOReader** 插件，直连 [MangaAlpha](https://github.com/xJogger/MangaAlpha)（`v4.8.0+` 向下兼容，`v4.10.0+` 满血解锁自适应抗摩尔纹与服务端 16 阶抖动）在线漫画与电子书服务端，核心界面与设置项与 MangaAlpha 安卓原生墨水屏书架保持统一视觉语言。
 
 ## 快速安装（3 步上手）
 
 1. 前往 [Releases](https://github.com/mangaalpha/mangaalpha.koplugin/releases/latest) 下载 `mangaalpha.koplugin.zip`（永久固定直链：`https://github.com/mangaalpha/mangaalpha.koplugin/releases/latest/download/mangaalpha.koplugin.zip`），可搭配 `SHA256SUMS` 校验完整性。
 2. 解压得到 `mangaalpha.koplugin/` 目录，拷入设备的 `koreader/plugins/` 目录（Kobo 为 `.adds/koreader/plugins/`，Kindle 为 `extensions/koreader/plugins/` 或 `koreader/plugins/`，Android 为 `/sdcard/koreader/plugins/`）。
-3. **免打字快速配对（推荐）**：在设备根目录新建 `mangaalpha.txt`，写入两行（第 1 行服务端地址，第 2 行个人 `X-API-Key`；自签内网 HTTPS 可附第 3 行 `insecure_tls=1`），打开 KOReader 顶部菜单「工具 → MangaAlpha」即可自动导入并焚毁明文文件。
+3. **免打字快速配对（推荐）**：在设备根目录新建 `mangaalpha.txt`，写入两行（第 1 行服务端地址，第 2 行个人 `X-API-Key`；可选附带 `insecure_tls=1` 与 `proxy_mode`/`proxy_url`/`proxy_username`/`proxy_password`），打开 KOReader 顶部菜单「工具 → MangaAlpha」即可自动导入并焚毁明文文件。
 
 ## 核心特性
 
 - **全机型通用适配**：基于物理屏幕尺寸、真实内存探测、驱动波形分流与 `FocusManager` 按键焦点矩阵，兼容 6 寸入门机、7~8 寸主流/彩墨屏、10.3 寸 Kindle Scribe / Kobo Elipsa 大屏、PocketBook、Android 墨水屏及无触屏实体按键机。
-- **零打字快速配对**：支持全平台优盘 / MTP 根目录放入两行 `mangaalpha.txt`（服务地址 + 个人 `X-API-Key`，可选第 3 行 `insecure_tls=1`），导入后真原子落盘并自动焚毁明文；亦支持手动输入 API Key 或账号密码一键换签个人密钥。
-- **一步直达入口**：
-  - **Kobo NickelMenu 一步直达**：支持在 Kobo 原生主界面的 NickelMenu 菜单添加独立 `MangaAlpha` 入口，点击直接进入插件书架，退出默认直返 Kobo 原生桌面（插件内置一键安装/卸载）；Kindle KUAL 等启动器可复用同一跨平台直达机制；
-  - **文件列表快捷入口**：在主目录放入 0 字节 `MangaAlpha.mangaalpha` 文件即可在 KOReader 文件列表一键直达。
-- **1:1 安卓电纸书纯在线 6-Tab 书架**：严格纯黑白直角零动画，精简顶栏系统状态栏（电量 / Wi-Fi / 时间）搭配按需子栏与浏览状态持久记忆；底置 6-Tab（首页 / 书库 / 收藏 / 列表 / 历史 / 内嵌设置，内嵌设置集齐账户/显示/插件及「搜索漫画」「退出 MangaAlpha」快捷操作）、多书库版本切换、冷封面虚线占位与脏区合并刷新。
-- **低内存流畅漫画阅读器**：
-  - 1:1 复刻安卓电纸书阅读器无滑块底部水平跳页条（RTL 自动镜像）、底栏 5 图标、底部零滚动自动分页 3-Tab 设置抽屉（采用 `koreader.reader.global` / `series.<id>` / `device.<id>` 三层独立配置空间，本地真原子优先并支持服务端云同步）与 256B LUT 净底强对比色阶（彩墨屏亮度比例保真）；
-  - 首版配齐三档显示模式：**单页适配** / **宽幅跨页自动切半** / **10 寸横屏双页对开拼版（含 Cover First）**，并支持超长竖图 85% 屏高分段翻页；
-  - 图像管线支持内存预算内等比放大全屏、保守贴边自动裁白边、单页高清原图（`low_bw=0`）与冷门格式自动转 JPEG 兜底；按字节魔数分发全格式低内存缩放解码（JPEG / PNG / WebP），黑白与彩墨屏统一按输出字节预算保护内存，配合纯内存环形预取与持久化离线进度发件箱；
-  - 零拷贝四象限放大 + 按需拉取 `/raw` 局部裁剪 HD 原图；
-  - 默认隐藏页码保持沉浸画幅、默认 `every_1` 每页全刷清零残影且「分段刷新」默认关闭（可按需切换双路径无闪扫页 + `24×32` 空间残影智能全刷）、直调设备原生前光/冷暖光面板、实体翻页键与遥控器兼容；
-  - **插件内休眠漫画封面锁屏与 Wi-Fi 保活**：在插件内合盖/休眠时自动展示当前阅读漫画封面（真原子备份宿主屏保配置且绝不篡改宿主 `lastfile`，唤醒、退出插件或异常重启后自动精确还原）；亮屏状态下轻量心跳保活 Wi-Fi（休眠期立即停表零唤醒），并在断网或页图加载失败时提供就地重连与重试面板；
-  - 在线文本 EPUB 自动下载至隐藏缓存目录移交 KOReader 原生 `ReaderUI` 排版阅读并回写进度。
-- **一键诊断上报**：内置强制脱敏内存环形日志，异常自动静默回传服务端，并在插件设置中提供手动一键上传按钮。
+- **纯插件级中英双语切换（零宿主污染）**：内置独立 `i18n` 引擎，在「设置 → 显示 → `语言 / Language`」支持 **`跟随系统 / 简体中文 / English`** 母语自命名即点即刷生效，绝不修改 KOReader 宿主全局语言配置，适配 6 寸窄屏与 `1.30x` 超大字号零截断自动分页。
+- **全界面白天 / 黑夜模式（防双反 + 零拷贝正像补偿）**：支持「跟随系统 / 白天 / 黑夜」三档，与 KOReader 宿主夜间模式防负负得正双反，并自动对书架封面与漫画内页实施上屏后零拷贝正像补偿（与阅读器「反色模式」独立解耦）。
+- **自适应抗摩尔纹与服务端 16 阶抖动（`eink_offload_v1` `pipeline_rev = 2`）**：
+  - 协同 MangaAlpha `v4.10.0+`：开放四维可控参数——**算力卸载档位**（`自动 / 锐利黑白 / 平衡 / 极速 / 关`）、**抗摩尔纹**（`智能自适应 / 纯净重采样 / 强力去网 / 关`）、**服务端抖动**（`Floyd / Atkinson / Bayer / 关`，黑白屏默认开启 16 阶无损误差扩散抖动）与**线条锐化**（`标准 / 柔和 / 增强 / 关`）；
+  - **新老服务端双向防糊与软硬抖动互斥**：连接未升级的老 `v4.9.0` 服务端时自动识别并注入防糊参数；连接老 `v4.8.0` 时无感降级本机管线；服务端已抖动帧自动关闭 Mk7/MTK 硬件二次抖动，本机渲染或省流 JPEG 帧自动按设备能力补齐硬件抖动。
+- **纯 Lua HTTP / SOCKS5 网络代理与自动回退**：零外部二进制依赖实现 HTTP 明文、HTTP `CONNECT` + TLS 与 `SOCKS5`/`SOCKS5H`（含账密认证与自动探活回退），代理凭据仅存本机绝不上云。
+- **可选外部远程翻页 / 遥控支持**：兼容 KOReader HTTP Inspector 与社区远程翻页器（默认关闭且绝不暗启 `:8080`），支持 `GotoViewRel` / `GotoView` / `GotoPage` / `FullRefresh` / 旋转事件及弹窗栈顶防穿透。
+- **统一墨水屏 6-Tab 书架与低内存漫画阅读器**：
+  - 纯黑白 0dp 直角零动画、零滚动自动分页 6-Tab 书架与 3-Tab 阅读设置抽屉（与安卓原生墨水屏客户端共同项分组与命名完全对齐），支持 `koreader.*` 三层配置云同步；
+  - 完整支持单页 / 宽幅跨页切半 / 10 寸横屏双页（双页首页单放）/ 超长竖图 85% 分段、四象限 `/raw` 局部 HD 放大、256B LUT 净底色阶、智能残影全刷与无闪扫页、休眠漫画封面锁屏（不改宿主 `lastfile`）、亮屏 Wi-Fi 保活及在线 EPUB 移交原生 `ReaderUI` 阅读；
+  - 支持 **Kobo NickelMenu** 与 `MangaAlpha.mangaalpha` 文件一步直达，内置强制脱敏一键诊断上报。
 
 ## 开源协议与跨仓边界
 
@@ -34,9 +33,8 @@
 ## 本地开发与自检
 
 ```bash
-luacheck .
-busted
-python3 scripts/verify-decisions.py
+bash scripts/verify-fast-ci.sh --no-receipt
+python3 scripts/verify-dist-package.py --no-receipt
 ```
 
 ## 相关链接

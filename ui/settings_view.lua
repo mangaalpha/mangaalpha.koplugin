@@ -52,7 +52,7 @@ local function resolvePluginVersionNumber()
     if ok_meta and type(meta) == "table" and type(meta.version) == "string" and meta.version ~= "" then
         return meta.version
     end
-    return "0.2.0"
+    return "0.3.0"
 end
 
 SettingsView.PLUGIN_VERSION = "MangaAlpha KOReader 插件 v" .. resolvePluginVersionNumber()

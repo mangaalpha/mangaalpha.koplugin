@@ -11,7 +11,8 @@
     "dithers": [
       "none",
       "floyd16",
-      "bayer16"
+      "bayer16",
+      "atkinson16"
     ],
     "endpoints": [
       "/api/v1/books/{bookId}/pages/{pageNumber}",
@@ -47,13 +48,15 @@
       "invert",
       "grayscale",
       "anti_rainbow",
-      "dither"
+      "dither",
+      "descreen_adaptive"
     ],
     "parts": [
       "full",
       "left",
       "right"
     ],
+    "pipelineRev": 2,
     "presets": [
       "balanced",
       "crisp_bw",
@@ -64,7 +67,9 @@
       "catmullrom",
       "mitchell",
       "lanczos3",
-      "area"
+      "area",
+      "spline36",
+      "bilinear"
     ],
     "responseHeaders": [
       "X-MA-Applied-Ops",
@@ -84,9 +89,9 @@
     "version": 1
   },
   "files": {
-    "auth_status_capabilities.golden.json": "6e742c25f2ea61507c855f3c3140c541e9c8ce29d376be18f39fcd027072765a",
+    "auth_status_capabilities.golden.json": "b97822b6b2f7de534f398adde0f1f66a140977fd06be3c9b048023f9c9cb9e9c",
     "offload_fallback_headers.golden.json": "f6903d53187ac1b9e047a2d9a45405ce02e4e241015a88f37d620cf02695c18c",
-    "offload_presets_and_query.golden.json": "b9a03f1faa7cce712d131600bfc8221765d644132ff896620ba414fe83cb0ec9"
+    "offload_presets_and_query.golden.json": "da41e0e72eeedf200dcd2da190928ff7e8258ed211ec2adf323e9f5536de4df6"
   },
   "koreaderSettings": {
     "allowUnauthenticated": false,
@@ -210,6 +215,7 @@
       "authenticatedApiKey.capabilities.eink_offload_v1.max_edge",
       "authenticatedApiKey.capabilities.eink_offload_v1.max_pixels",
       "authenticatedApiKey.capabilities.eink_offload_v1.ops",
+      "authenticatedApiKey.capabilities.eink_offload_v1.pipeline_rev",
       "authenticatedApiKey.capabilities.eink_offload_v1.presets",
       "authenticatedApiKey.capabilities.eink_offload_v1.resamplers",
       "authenticatedApiKey.capabilities.eink_offload_v1.version",
