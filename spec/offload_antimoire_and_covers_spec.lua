@@ -346,6 +346,92 @@ describe("OffloadClient 3A legacy antiblur & 4B anti-moire/dither/sharpen protoc
         assert.is_truthy(k1:find("dither=atkinson16", 1, true))
         assert.is_truthy(k3:find("usm=65", 1, true))
     end)
+
+    it("enforces custom preset fixed-descreen, jpeg dither=none guard, and legacy capability downgrades (A-P2-1)", function()
+        -- Modern server: explicit custom.descreen without descreen_adaptive clears pre-injected descreen_adaptive
+        local p_fixed = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", anti_moire = "auto", custom = { descreen = 35 } } },
+            { capabilities = modern_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal("custom", p_fixed.preset)
+        assert.are.equal(35, p_fixed.query.descreen)
+        assert.is_nil(p_fixed.query.descreen_adaptive)
+
+        -- Explicit custom.descreen_adaptive is honored
+        local p_adapt_on = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { descreen = 35, descreen_adaptive = true } } },
+            { capabilities = modern_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal(1, p_adapt_on.query.descreen_adaptive)
+
+        local p_adapt_off = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { descreen = 35, descreen_adaptive = false } } },
+            { capabilities = modern_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal(0, p_adapt_off.query.descreen_adaptive)
+
+        -- custom.fmt = "jpeg" without custom.dither forces dither="none" (even when monochrome default is floyd16)
+        local p_jpeg = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", dither = "floyd16", custom = { fmt = "jpeg" } } },
+            { capabilities = modern_caps, screen_w = 1404, screen_h = 1872, is_color_screen = false }
+        )
+        assert.are.equal("jpeg", p_jpeg.query.fmt)
+        assert.are.equal("none", p_jpeg.query.dither)
+        assert.are.equal("none", p_jpeg.effective_dither)
+
+        -- Explicit custom.dither alongside custom.fmt = "jpeg" is honored
+        local p_jpeg_exp = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { fmt = "jpeg", dither = "bayer16" } } },
+            { capabilities = modern_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal("jpeg", p_jpeg_exp.query.fmt)
+        assert.are.equal("bayer16", p_jpeg_exp.query.dither)
+
+        -- Modern server preserves atkinson16, spline36, bilinear in custom preset
+        local p_mod_custom = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { dither = "atkinson16", resample = "spline36" } } },
+            { capabilities = modern_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal("atkinson16", p_mod_custom.query.dither)
+        assert.are.equal("spline36", p_mod_custom.query.resample)
+
+        local p_mod_bilin = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { resample = "bilinear" } } },
+            { capabilities = modern_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal("bilinear", p_mod_bilin.query.resample)
+
+        -- Legacy server downgrades unsupported custom dither/resamplers safely
+        local p_leg_1 = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { dither = "atkinson16", resample = "spline36" } } },
+            { capabilities = legacy_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal("floyd16", p_leg_1.query.dither)
+        assert.are.equal("mitchell", p_leg_1.query.resample)
+
+        local p_leg_2 = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { resample = "bilinear", fmt = "jpeg" } } },
+            { capabilities = legacy_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal("catmullrom", p_leg_2.query.resample)
+        assert.are.equal("none", p_leg_2.query.dither)
+
+        local p_leg_3 = OffloadClient.buildSlotOffloadPlan(
+            { kind = "single" }, { page = 1 },
+            { server_offload = { mode = "custom", custom = { resample = "bicubic" } } },
+            { capabilities = legacy_caps, screen_w = 1404, screen_h = 1872 }
+        )
+        assert.are.equal("catmullrom", p_leg_3.query.resample)
+    end)
 end)
 
 -- ============================================================================
@@ -471,6 +557,306 @@ describe("Hardware dither mutual exclusion (applied_ops.dithered vs device:canHW
             assert.are.equal("fast", ui.dirty[idx].mode)
             assert.is_nil(ui.dirty[idx].dither)
         end
+    end)
+
+    it("syncs self.dithered before setDirty across zoom/HD/pan/step/exit/remote/clear paths (A-P1-1)", function()
+        local ui = { dirty = {}, shown = {}, closed = {} }
+        function ui:setDirty(widget, mode, region, dither)
+            local w_dith = nil
+            if type(widget) == "table" then
+                w_dith = widget.dithered
+            end
+            -- Simulate real KOReader UIManager:setDirty unilateral contagion ("Dither always wins").
+            local effective = (w_dith == true) or (dither == true)
+            self.dirty[#self.dirty + 1] = {
+                widget = widget,
+                mode = mode,
+                region = region,
+                dither = dither,
+                widget_dithered_at_call = w_dith,
+                effective_dither = effective,
+            }
+        end
+        function ui:show(w) self.shown[#self.shown + 1] = w end
+        function ui:close(w) self.closed[#self.closed + 1] = w end
+        function ui:scheduleIn() end
+        function ui:unschedule() end
+        function ui:nextTick(fn) if type(fn) == "function" then fn() end end
+
+        local dev = makeMockDevice(false, true)
+        local cur_rot = 0
+        local screen = {
+            dpi = 300,
+            getWidth = function() return (cur_rot % 2 == 1) and 1680 or 1264 end,
+            getHeight = function() return (cur_rot % 2 == 1) and 1264 or 1680 end,
+            getRotationMode = function() return cur_rot end,
+            setRotationMode = function(_s, r) cur_rot = r end,
+        }
+        local server_dithered = true
+        local defer_fetch = false
+        local pending_cb = nil
+
+        local function makeZoomableBuf(w, h)
+            local b = makeMockBuffer(w, h)
+            function b:viewport()
+                return makeMockBuffer(math.floor(self.w * 0.56), math.floor(self.h * 0.56))
+            end
+            return b
+        end
+
+        local pipe = {
+            probeDimensions = ImagePipeline.probeDimensions,
+            decodeAndTransform = function()
+                return makeZoomableBuf(1264, 1680), { orig_w = 1264, orig_h = 1680, bytes = 1264 * 1680 }, nil
+            end,
+            decodeRegionCrop = function()
+                return makeMockBuffer(700, 900), { orig_w = 1264, orig_h = 1680 }, nil
+            end,
+        }
+        local src = {
+            getManifest = function(_s, bid, cb)
+                cb(true, {
+                    book_id = bid,
+                    total_pages = 1,
+                    pages = { { number = 1, width = 1264, height = 1680 } },
+                })
+            end,
+            fetchSlotBytes = function(_s, _bid, _item, _prof, cb)
+                local finish = function()
+                    cb(true, makeJpegHeader(1264, 1680), {
+                        status = 200,
+                        applied_ops = {
+                            cropped = server_dithered,
+                            filtered = server_dithered,
+                            fitted = server_dithered,
+                            dithered = server_dithered,
+                        },
+                    }, nil)
+                end
+                if defer_fetch then
+                    pending_cb = finish
+                else
+                    finish()
+                end
+            end,
+            cancelPrefetch = function() end,
+        }
+
+        local reader = StreamReader.new({
+            book = { id = "bk-zoom-dith", title = "ZoomDither" },
+            remote_control_enabled = true,
+            page_source = src,
+            image_pipeline = pipe,
+            quadrant_zoom = QuadrantZoom.new({ image_pipeline = pipe, screen = screen }),
+            reader_settings = {
+                getRenderProfileGen = function() return 1 end,
+                getEffective = function()
+                    return {
+                        reading_mode = "ltr",
+                        refresh_policy = "every_1",
+                        swipe_mode = "off",
+                        keep_wifi_alive = false,
+                        lockscreen_manga_cover = false,
+                    }, {}
+                end,
+            },
+            ui_manager = ui,
+            device = dev,
+            screen = screen,
+        })
+        reader:open()
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Enter zoom on server-dithered page: still false
+        assert.is_true(reader:enterQuadrantZoom(1))
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].dither)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Upgrade to /raw HD: flips reader.dithered=true BEFORE setDirty("partial", true)
+        local up_ok = false
+        assert.is_true(reader:upgradeZoomToRaw(function(ok) up_ok = ok end))
+        assert.is_true(up_ok)
+        assert.is_true(reader.dithered)
+        assert.is_true(ui.dirty[#ui.dirty].dither)
+        assert.is_true(ui.dirty[#ui.dirty].widget_dithered_at_call)
+        assert.is_true(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Quadrant step forward (nextSlot) drops HD -> immediately restores false before setDirty
+        assert.is_true(reader:nextSlot())
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].dither)
+        assert.is_false(ui.dirty[#ui.dirty].widget_dithered_at_call)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Re-upgrade HD then step backward (prevSlot) -> restores false
+        assert.is_true(reader:upgradeZoomToRaw())
+        assert.is_true(reader.dithered)
+        assert.is_true(reader:prevSlot())
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Re-upgrade HD then panQuadrantZoom -> restores false
+        assert.is_true(reader:upgradeZoomToRaw())
+        assert.is_true(reader.dithered)
+        assert.is_true(reader:panQuadrantZoom(12, 12))
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Re-upgrade HD then zoomQuadrantBy -> restores false
+        assert.is_true(reader:upgradeZoomToRaw())
+        assert.is_true(reader.dithered)
+        assert.is_true(reader:zoomQuadrantBy(1.25))
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Re-upgrade HD then exit via onClose -> restores false before setDirty("partial", false)
+        assert.is_true(reader:upgradeZoomToRaw())
+        assert.is_true(reader.dithered)
+        assert.is_true(reader:onClose())
+        assert.is_false(reader:isQuadrantZoomActive())
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].dither)
+        assert.is_false(ui.dirty[#ui.dirty].widget_dithered_at_call)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Direct exitQuadrantZoom also restores reader.dithered immediately
+        assert.is_true(reader:enterQuadrantZoom(1))
+        assert.is_true(reader:upgradeZoomToRaw())
+        assert.is_true(reader.dithered)
+        assert.is_true(reader:exitQuadrantZoom())
+        assert.is_false(reader.dithered)
+
+        -- Remote onFullRefresh refreshes self.dithered first and emits exactly one clean full setDirty
+        reader.dithered = true
+        local dirty_before = #ui.dirty
+        assert.is_true(reader:onFullRefresh())
+        assert.are.equal(dirty_before + 1, #ui.dirty)
+        assert.are.equal("full", ui.dirty[#ui.dirty].mode)
+        assert.is_false(ui.dirty[#ui.dirty].dither)
+        assert.is_false(ui.dirty[#ui.dirty].widget_dithered_at_call)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Remote onSetRotationMode clears stash, reloads, and syncs self.dithered before _markDirty("full", want)
+        reader.dithered = true
+        assert.is_true(reader:onSetRotationMode(1))
+        assert.are.equal("full", ui.dirty[#ui.dirty].mode)
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].dither)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+
+        -- Switch to non-server-dithered page -> reader.dithered=true, then _clearDecodedStash resets to false
+        server_dithered = false
+        reader:_clearRawCache()
+        reader:_clearDecodedStash()
+        assert.is_false(reader.dithered)
+        reader:loadCurrentSlot({ skip_swipe = true })
+        assert.is_true(reader.dithered)
+
+        -- Async rotation clears stash and keeps dithered=false while loading, then flips true on decode completion
+        defer_fetch = true
+        reader:_clearRawCache()
+        assert.is_true(reader:onSetRotationMode(0))
+        assert.is_false(reader.dithered)
+        assert.is_false(ui.dirty[#ui.dirty].effective_dither)
+        assert.is_function(pending_cb)
+        pending_cb()
+        assert.is_true(reader.dithered)
+
+        reader:_clearDecodedStash()
+        assert.is_false(reader.dithered)
+        reader:onCloseWidget()
+    end)
+
+    it("suppresses widget.dithered during active mtk_p2sw, passes nil on strips 2..N, and restores cleanly (A-P1-1)", function()
+        local pending = {}
+        local sched = {
+            scheduleIn = function(_s, _delay, fn) pending[#pending + 1] = fn end,
+            unschedule = function(_s, fn)
+                for i = #pending, 1, -1 do
+                    if pending[i] == fn then table.remove(pending, i) end
+                end
+            end,
+        }
+        local dirty = {}
+        local ui = {
+            setDirty = function(_s, target, mode, region, dither)
+                local w_dith = nil
+                if type(target) == "table" then
+                    w_dith = target.dithered
+                end
+                dirty[#dirty + 1] = {
+                    target = target,
+                    mode = mode,
+                    region = region,
+                    dither = dither,
+                    widget_dithered_at_call = w_dith,
+                    effective_dither = (w_dith == true) or (dither == true),
+                }
+            end,
+        }
+        local mtk_dev = makeMockDevice(false, true, {
+            isKindle = function() return true end,
+            isMTK = function() return true end,
+        })
+        local mtk_screen = {
+            w = 1236, h = 1648,
+            dither_alignment_constraint = 16,
+            _MTK_ToggleFastMode = function() end,
+        }
+        local gov = EinkSwipeGovernor.new({
+            device = mtk_dev,
+            screen = mtk_screen,
+            ui_manager = ui,
+            scheduler = sched,
+        })
+
+        -- 1. Active mtk_p2sw swipe: strip 1 sees widget.dithered==false, strips 2..6 pass target==nil, completion restores true
+        local widget = { dithered = true }
+        local res = gov:performTurnRefresh({ widget = widget, swipe_mode = "fast", refresh_dither = true })
+        assert.are.equal("mtk_p2sw", res.path)
+        assert.are.equal(6, res.steps)
+        assert.is_true(gov:isSwipePending())
+        assert.is_false(widget.dithered)
+        assert.are.equal(1, #dirty)
+        assert.are.equal(widget, dirty[1].target)
+        assert.are.equal("fast", dirty[1].mode)
+        assert.is_false(dirty[1].widget_dithered_at_call)
+        assert.is_false(dirty[1].effective_dither)
+
+        while #pending > 0 do
+            local fn = table.remove(pending, 1)
+            fn()
+        end
+        assert.is_false(gov:isSwipePending())
+        assert.is_true(widget.dithered)
+        assert.are.equal(6, #dirty)
+        for idx = 2, 6 do
+            assert.is_nil(dirty[idx].target)
+            assert.are.equal("fast", dirty[idx].mode)
+            assert.is_nil(dirty[idx].dither)
+            assert.is_false(dirty[idx].effective_dither)
+        end
+
+        -- 2. Interruption via cancelPendingSwipe restores prior widget.dithered (including nil)
+        local w_nil = {}
+        gov:performTurnRefresh({ widget = w_nil, swipe_mode = "fast" })
+        assert.is_false(w_nil.dithered)
+        gov:cancelPendingSwipe()
+        assert.is_nil(w_nil.dithered)
+
+        -- 3. Rapid turn interrupting active mtk_p2sw with server-dithered refresh_dither=false never leaks stale true
+        widget.dithered = true
+        gov:performTurnRefresh({ widget = widget, swipe_mode = "fast", refresh_dither = true })
+        assert.is_false(widget.dithered)
+        local before_int = #dirty
+        gov:performTurnRefresh({ widget = widget, need_full_refresh = true, refresh_dither = false })
+        assert.is_false(widget.dithered)
+        assert.are.equal("full", dirty[before_int + 1].mode)
+        assert.is_false(dirty[before_int + 1].dither)
+        assert.is_false(dirty[before_int + 1].widget_dithered_at_call)
+        assert.is_false(dirty[before_int + 1].effective_dither)
     end)
 end)
 
@@ -921,6 +1307,155 @@ describe("R1..R5 residual regressions (cover, invert screensaver, cold wide rota
             end
         end
         reader:onCloseWidget()
+    end)
+
+    it("R3 (A-P1-3): reverse turn into dual(2,3) anchors p3, frees sibling p3:dual bb & evicts half-width cache", function()
+        local fetched_urls = {}
+        local pending_p2_cb = nil
+        local client = makeMockApiClient(function(req, _id, on_done)
+            if req.url:find("/admin/api/auth/status", 1, true) then
+                return {
+                    ok = true, status = 200, headers = {},
+                    body = ApiClient._builtinJson.encode({
+                        authenticated = true,
+                        capabilities = {
+                            eink_offload_v1 = {
+                                enabled = true, version = 1, pipeline_rev = 2,
+                                presets = { "crisp_bw" }, dithers = { "floyd16" },
+                            },
+                        },
+                    }),
+                }
+            elseif req.url:find("/pages$", 1, false) then
+                -- Cover p1, cold wide p2 (0x0 -> 2400x1600), normal p3, wide p4
+                -- Initial slots: single(1), dual(2,3), single(4). After probe: single(1), single(2), single(3), single(4).
+                return {
+                    ok = true, status = 200, headers = {},
+                    body = "["
+                        .. "{\"number\":1,\"width\":1000,\"height\":1400},"
+                        .. "{\"number\":2,\"width\":0,\"height\":0},"
+                        .. "{\"number\":3,\"width\":1000,\"height\":1400},"
+                        .. "{\"number\":4,\"width\":2400,\"height\":1600}]",
+                }
+            end
+            fetched_urls[#fetched_urls + 1] = req.url
+            if req.url:find("/pages/2?", 1, true) and req.url:find("w=936", 1, true) then
+                -- Defer cold page 2 so sibling page 3 decodes first into p3:dual stash & half-width raw_cache!
+                pending_p2_cb = function()
+                    on_done({
+                        ok = true, status = 200, body = makeJpegHeader(936, 624),
+                        headers = {
+                            ["X-MA-Applied-Ops"] = "cropped,filtered,fitted,dithered",
+                            ["X-MA-Orig-Size"] = "2400x1600",
+                            ["X-MA-Out-Size"] = "936x624",
+                        },
+                    })
+                end
+                return nil
+            elseif req.url:find("/pages/2?", 1, true) then
+                return {
+                    ok = true, status = 200, body = makeJpegHeader(1872, 1248),
+                    headers = {
+                        ["X-MA-Applied-Ops"] = "cropped,filtered,fitted,dithered",
+                        ["X-MA-Orig-Size"] = "2400x1600",
+                        ["X-MA-Out-Size"] = "1872x1248",
+                    },
+                }
+            elseif req.url:find("/pages/3?", 1, true) then
+                local out_w = req.url:find("w=936", 1, true) and 936 or 1872
+                return {
+                    ok = true, status = 200, body = makeJpegHeader(out_w, 1404),
+                    headers = {
+                        ["X-MA-Applied-Ops"] = "cropped,filtered,fitted,dithered",
+                        ["X-MA-Orig-Size"] = "1000x1400",
+                        ["X-MA-Out-Size"] = tostring(out_w) .. "x1404",
+                    },
+                }
+            end
+            return {
+                ok = true, status = 200, body = makeJpegHeader(1872, 1404),
+                headers = { ["X-MA-Applied-Ops"] = "cropped,filtered,fitted,dithered" },
+            }
+        end)
+        client:checkAuthStatus(function() end)
+
+        local created_buffers = {}
+        local reader = StreamReader.new({
+            book = { id = "bk-r3-rev", title = "ColdDualRev" },
+            api_client = client,
+            page_source = PageSource.RemotePageSource.new(client),
+            image_pipeline = {
+                sniffFormat = ImagePipeline.sniffFormat,
+                probeDimensions = ImagePipeline.probeDimensions,
+                decodeAndTransform = function(bytes)
+                    local w, h = ImagePipeline.probeDimensions(bytes)
+                    local b = makeMockBuffer(w or 100, h or 100)
+                    created_buffers[#created_buffers + 1] = b
+                    return b, { orig_w = w or 100, orig_h = h or 100 }, nil
+                end,
+            },
+            reader_settings = {
+                getRenderProfileGen = function() return 1 end,
+                getEffective = function()
+                    return {
+                        reading_mode = "default_rtl",
+                        dual_page_mode = "landscape_auto",
+                        cover_first = true,
+                        rotate_wide_pages = false,
+                        keep_wifi_alive = false,
+                        lockscreen_manga_cover = false,
+                        server_offload = { mode = "auto" },
+                    }, {}
+                end,
+            },
+            ui_manager = makeFakeUIManager(),
+            screen = { w = 1872, h = 1404, dpi = 300 },
+            ram_mb = 512,
+        })
+        reader:open({ start_page = 4 })
+        assert.are.equal(4, reader:getCurrentSlot().progress_page)
+
+        -- Reverse turn from single(4) into dual(2,3): sibling p3 decodes immediately into p3:dual while p2 is in-flight
+        reader:prevSlot()
+        assert.are.equal("dual", reader:getCurrentSlot().kind)
+        local p3_dual_entry = reader.decoded_stash["bk-r3-rev:p3:dual:1"]
+        assert.is_table(p3_dual_entry)
+        local p3_half_bb = p3_dual_entry.bb
+        assert.is_false(p3_half_bb.freed)
+        assert.is_function(pending_p2_cb)
+
+        -- Now cold page 2 finishes, probes 2400x1600, rebuilds dual(2,3) -> single(2) + single(3)
+        pending_p2_cb()
+
+        -- 1. Reverse turn MUST anchor on single(3) without skipping page 3!
+        local cur_slot = reader:getCurrentSlot()
+        assert.are.equal("single", cur_slot.kind)
+        assert.are.equal(3, cur_slot.progress_page)
+
+        -- 2. Orphan sibling half-width Blitbuffer p3:dual MUST be explicitly freed & removed from decoded_stash
+        assert.is_true(p3_half_bb.freed)
+        assert.is_nil(reader.decoded_stash["bk-r3-rev:p3:dual:1"])
+        assert.is_nil(reader.decoded_stash["bk-r3-rev:p2:dual:1"])
+        assert.is_table(reader.decoded_stash["bk-r3-rev:p3:single:1"])
+        assert.are.equal(1872, reader.decoded_stash["bk-r3-rev:p3:single:1"].bb.w)
+
+        -- 3. Stale half-width (w=936) raw_cache entries for BOTH page 2 and page 3 MUST be purged
+        for k, entry in pairs(reader.raw_cache) do
+            if entry.page == 2 or entry.page == 3 then
+                assert.is_nil(k:find("w=936", 1, true), "stale half-width raw_cache leaked: " .. k)
+            end
+        end
+
+        -- Turning back once more visits wide page 2 cleanly
+        reader:prevSlot()
+        assert.are.equal("single", reader:getCurrentSlot().kind)
+        assert.are.equal(2, reader:getCurrentSlot().progress_page)
+        assert.are.equal(1872, reader.decoded_stash["bk-r3-rev:p2:single:1"].bb.w)
+
+        reader:onCloseWidget()
+        for i = 1, #created_buffers do
+            assert.is_true(created_buffers[i].freed)
+        end
     end)
 
     it("R4: wires relative remote rotation onto MangaReader and prevents modal passthrough", function()

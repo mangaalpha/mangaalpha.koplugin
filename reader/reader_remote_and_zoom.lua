@@ -168,6 +168,11 @@ function Methods:_bindRemoteControl()
                     pcall(gov.reset, gov)
                 end
             end
+            local want = reader:_syncSlotDitherState(
+                reader:getCurrentSlot(), reader:getBookId(), reader:getRenderProfileGen()
+            )
+            reader:_setDirty("full", want)
+            return true
         end,
         on_set_rotation = function(mode, reader)
             reader._applied_rotation_mode = mode
@@ -185,7 +190,10 @@ function Methods:_bindRemoteControl()
             if type(reader.loadCurrentSlot) == "function" and #reader.slots > 0 then
                 reader:loadCurrentSlot({ skip_swipe = true })
             end
-            reader:_markDirty("full")
+            local want = reader:_syncSlotDitherState(
+                reader:getCurrentSlot(), reader:getBookId(), reader:getRenderProfileGen()
+            )
+            reader:_markDirty("full", want)
         end,
     })
 end
@@ -234,7 +242,8 @@ function Methods:enterQuadrantZoom(start_index)
     if self.chrome and type(self.chrome.syncFromReader) == "function" then
         self.chrome:syncFromReader()
     end
-    self:_setDirty("partial")
+    local want = self:_syncSlotDitherState(slot, self:getBookId(), gen)
+    self:_setDirty("partial", want)
     return true
 end
 
@@ -244,7 +253,8 @@ function Methods:panQuadrantZoom(dx, dy)
     end
     self:_releaseZoomScaledBuffer()
     self.quadrant_zoom:panBy(dx, dy)
-    self:_setDirty("partial")
+    local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+    self:_setDirty("partial", want)
     return true
 end
 
@@ -254,7 +264,8 @@ function Methods:zoomQuadrantBy(factor)
     end
     self:_releaseZoomScaledBuffer()
     self.quadrant_zoom:zoomBy(factor)
-    self:_setDirty("partial")
+    local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+    self:_setDirty("partial", want)
     return true
 end
 
@@ -328,7 +339,8 @@ function Methods:upgradeZoomToRaw(cb)
             want_color = want_color,
             device = self.device,
         })
-        self:_setDirty("partial")
+        local want = self:_syncSlotDitherState(self:getCurrentSlot(), book_id, self:getRenderProfileGen())
+        self:_setDirty("partial", want)
         if type(cb) == "function" then
             cb(true)
         end
@@ -383,6 +395,9 @@ function Methods:exitQuadrantZoom()
     end
     self._zoom_active = false
     self._zoom_parent_bb = nil
+    if type(self._syncSlotDitherState) == "function" then
+        self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+    end
     if self.chrome and type(self.chrome.syncFromReader) == "function" then
         self.chrome:syncFromReader()
     end

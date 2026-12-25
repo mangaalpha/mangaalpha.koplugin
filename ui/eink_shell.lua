@@ -513,6 +513,31 @@ function EinkShell:applyThemeMode(mode)
     return norm
 end
 
+function EinkShell:_refreshItemBadges()
+    if type(self.items) ~= "table" then
+        return
+    end
+    for i = 1, #self.items do
+        local item = self.items[i]
+        if type(item) == "table" then
+            local raw = type(item.raw) == "table" and item.raw or item
+            local badge = ""
+            if type(self._theme.formatItemBadge) == "function" then
+                local ok_b, formatted = pcall(self._theme.formatItemBadge, raw)
+                if ok_b and type(formatted) == "string" then
+                    badge = formatted
+                end
+            end
+            if badge == "" and item.kind == "collection" and type(raw.seriesIds) == "table" then
+                badge = string.format(_("%d部"), #raw.seriesIds)
+            elseif badge == "" and item.kind == "readlist" and type(raw.bookIds) == "table" then
+                badge = string.format(_("%d卷"), #raw.bookIds)
+            end
+            item.badge = badge
+        end
+    end
+end
+
 function EinkShell:_onLanguageChanged(mode)
     if mode ~= nil then
         self.language_mode = I18n.setLanguageMode(mode)
@@ -524,14 +549,22 @@ function EinkShell:_onLanguageChanged(mode)
     end
     self.pager_bar = nil
     if self.mode == "shelf" then
-        if type(self.items) == "table" and #self.items > 0 and self.grid and type(self.grid.setItems) == "function" then
-            self.grid:setItems(self.items, self.grid_layout)
-        end
         self:_computeGridLayout()
+        local has_shelf_items = (self.active_tab ~= "settings")
+            and type(self.items) == "table" and #self.items > 0
+        if has_shelf_items then
+            self:_refreshItemBadges()
+            if self.grid and type(self.grid.setItems) == "function" then
+                self.grid:setItems(self.items, self.grid_layout)
+            end
+        end
         self:_rebuildShelfUI()
         if self.active_tab == "settings" and self._embedded_settings
             and type(self._embedded_settings.rebuild) == "function" then
             self._embedded_settings:rebuild()
+        end
+        if has_shelf_items and type(self._scheduleCoversForItems) == "function" then
+            self:_scheduleCoversForItems(self.items, self._request_gen, self.is_offline)
         end
     elseif self.setup_view and type(self.setup_view._rebuildUI) == "function" then
         self.setup_view:_rebuildUI()
@@ -822,6 +855,9 @@ function EinkShell:onSuspend()
         elseif self.grid._coalescer and type(self.grid._coalescer.cancel) == "function" then
             pcall(self.grid._coalescer.cancel, self.grid._coalescer)
         end
+    end
+    if self._embedded_settings and type(self._embedded_settings.onSuspend) == "function" then
+        pcall(self._embedded_settings.onSuspend, self._embedded_settings)
     end
     return nil
 end

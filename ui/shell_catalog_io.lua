@@ -90,6 +90,14 @@ function ShellCatalogIO.attach(EinkShell, deps)
                     if theme_changed and self._theme and type(self._theme.setThemeMode) == "function" then
                         self._theme.setThemeMode(self.theme_mode, self:_getScreen())
                     end
+                    if self._embedded_settings then
+                        if type(self._embedded_settings.reloadConfig) == "function" then
+                            self._embedded_settings:reloadConfig()
+                        end
+                        if type(self._embedded_settings.rebuild) == "function" then
+                            self._embedded_settings:rebuild()
+                        end
+                    end
                     local layout_changed = (
                         self.grid_density ~= prev_density
                         or self.text_scale ~= prev_scale
@@ -97,17 +105,26 @@ function ShellCatalogIO.attach(EinkShell, deps)
                     )
                     if self.mode == "shelf" and (layout_changed or theme_changed or lang_changed) then
                         self:_computeGridLayout()
+                        local need_cover_rebind = false
                         if layout_changed or lang_changed then
                             if layout_changed then
                                 self:_freeAllCovers()
                                 self.grid = nil
+                            elseif self.active_tab ~= "settings"
+                                and type(self.items) == "table" and #self.items > 0 then
+                                if type(self._refreshItemBadges) == "function" then
+                                    self:_refreshItemBadges()
+                                end
+                                if self.grid and type(self.grid.setItems) == "function" then
+                                    self.grid:setItems(self.items, self.grid_layout)
+                                end
+                                need_cover_rebind = true
                             end
                             self.pager_bar = nil
                         end
                         self:_rebuildShelfUI()
-                        if (theme_changed or lang_changed) and self.active_tab == "settings"
-                            and self._embedded_settings and type(self._embedded_settings.rebuild) == "function" then
-                            self._embedded_settings:rebuild()
+                        if need_cover_rebind and type(self._scheduleCoversForItems) == "function" then
+                            self:_scheduleCoversForItems(self.items, self._request_gen, self.is_offline)
                         end
                         if layout_changed
                             and not (is_initial_enter and sync_in_progress)
@@ -123,6 +140,8 @@ function ShellCatalogIO.attach(EinkShell, deps)
                     elseif theme_changed or lang_changed then
                         self:rebuild()
                         self:_setDirty("full")
+                    elseif self.mode == "shelf" and self.active_tab == "settings" and self._embedded_settings then
+                        self:_setDirty("ui")
                     end
                 end)
             end
@@ -464,6 +483,14 @@ function ShellCatalogIO.attach(EinkShell, deps)
         if self.active_tab == "settings" then
             self:cancelInFlightRequests()
             self:_freeAllCovers()
+            if self._embedded_settings then
+                if type(self._embedded_settings.reloadConfig) == "function" then
+                    self._embedded_settings:reloadConfig()
+                end
+                if type(self._embedded_settings.rebuild) == "function" then
+                    self._embedded_settings:rebuild()
+                end
+            end
             self:_rebuildShelfUI()
             self:_setDirty(self:_consumeRefreshMode("ui"))
             return nil
@@ -1109,6 +1136,14 @@ function ShellCatalogIO.attach(EinkShell, deps)
         if self._closed then
             return
         end
+        if self._embedded_settings then
+            if type(self._embedded_settings.reloadConfig) == "function" then
+                self._embedded_settings:reloadConfig()
+            end
+            if type(self._embedded_settings.rebuild) == "function" then
+                self._embedded_settings:rebuild()
+            end
+        end
         local cur = self:_captureVisualSnapshot()
         local changed = type(snap) == "table" and (
             cur.w ~= snap.w
@@ -1437,6 +1472,14 @@ function ShellCatalogIO.attach(EinkShell, deps)
         if self.active_tab ~= "settings" then
             self:switchTab("settings")
         else
+            if self._embedded_settings then
+                if type(self._embedded_settings.reloadConfig) == "function" then
+                    self._embedded_settings:reloadConfig()
+                end
+                if type(self._embedded_settings.rebuild) == "function" then
+                    self._embedded_settings:rebuild()
+                end
+            end
             self:_rebuildShelfUI()
             self:_setDirty("ui")
         end

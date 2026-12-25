@@ -35,6 +35,7 @@ ReaderSettings.DEVICE_ONLY_KEYS = {
     exit_to_native = true,
     server_offload = true,
     theme_mode = true,
+    language = true,
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
 }
@@ -82,6 +83,7 @@ ReaderSettings.DEFAULTS = {
     default_layout_mode = "single",
     exit_to_native = true,
     theme_mode = "follow_host",
+    language = "auto",
     server_offload = {
         mode = "auto",
         anti_moire = "auto",
@@ -157,6 +159,11 @@ local VALID_ENUMS = {
         follow_host = true,
         light = true,
         dark = true,
+    },
+    language = {
+        auto = true,
+        zh_CN = true,
+        en = true,
     },
 }
 

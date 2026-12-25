@@ -444,6 +444,7 @@ function Methods:_clearDecodedStash()
         self:_freeStashEntry(keys[i])
     end
     self._decoded_stash_bytes = 0
+    self.dithered = false
 end
 
 function Methods:getDecodedStashCount()
@@ -867,19 +868,53 @@ function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta, book_id, rk
     local bid = book_id or self:getBookId()
     local cur_gen = self:getRenderProfileGen()
     if needs_rebuild then
-        local old_sk = RenderSlots.slotItemCacheKey(slot, item)
-        self:_freeStashEntry(self:_makeStashKey(bid, old_sk, cur_gen))
+        local old_items = type(slot.items) == "table" and slot.items or { item }
+        local old_raw_keys = {}
+        for i = 1, #old_items do
+            local old_it = old_items[i]
+            local old_sk = RenderSlots.slotItemCacheKey(slot, old_it)
+            self:_freeStashEntry(self:_makeStashKey(bid, old_sk, cur_gen))
+            if old_it.page ~= nil then
+                if old_it == item and rkey then
+                    old_raw_keys[i] = rkey
+                else
+                    local old_prof = self:_buildRenderProfile(slot, "interactive", old_it.page, old_it)
+                    old_raw_keys[i] = old_prof and old_prof.raw_cache_key or nil
+                end
+            end
+        end
         local anchor_page = item.page
-        if slot.kind == "dual" and type(slot.items) == "table" and slot.items[1] and slot.items[1].page
-            and self._last_nav_dir ~= -1 then
-            anchor_page = slot.items[1].page
+        if slot.kind == "dual" and type(slot.items) == "table" and #slot.items > 0 then
+            local anchor_item = (self._last_nav_dir == -1)
+                and slot.items[#slot.items] or slot.items[1]
+            if anchor_item and anchor_item.page then
+                anchor_page = anchor_item.page
+            end
         end
         local prefer_second = (self._last_nav_dir == -1)
         self:rebuildSlots(anchor_page, prefer_second)
-        local new_slot = self:getCurrentSlot()
-        local new_prof = new_slot and self:_buildRenderProfile(new_slot, "interactive", item.page, nil) or nil
-        if rkey and (not new_prof or new_prof.raw_cache_key ~= rkey) then
-            self:_deleteRawCacheEntry(bid, item.page, rkey)
+        for i = 1, #old_items do
+            local old_it = old_items[i]
+            local old_rkey = old_raw_keys[i]
+            if old_rkey and old_it.page ~= nil then
+                local target_idx = self.page_to_slot and self.page_to_slot[old_it.page] or nil
+                local target_slot = target_idx and self.slots[target_idx] or nil
+                local target_item = nil
+                if target_slot and type(target_slot.items) == "table" then
+                    for j = 1, #target_slot.items do
+                        if target_slot.items[j].page == old_it.page then
+                            target_item = target_slot.items[j]
+                            break
+                        end
+                    end
+                end
+                local new_prof = target_slot
+                    and self:_buildRenderProfile(target_slot, "interactive", old_it.page, target_item)
+                    or nil
+                if not new_prof or new_prof.raw_cache_key ~= old_rkey then
+                    self:_deleteRawCacheEntry(bid, old_it.page, old_rkey)
+                end
+            end
         end
         return true
     end

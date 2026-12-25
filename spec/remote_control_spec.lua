@@ -586,16 +586,112 @@ describe("remote_control external remote bridge", function()
 
         -- Disabled view ignores relative rotations & preserves pre-existing handlers
         local legacy_called = 0
+        local legacy_ccw = nil
         local legacy = {
-            onIterateRotation = function()
+            onIterateRotation = function(_, ccw)
                 legacy_called = legacy_called + 1
+                legacy_ccw = ccw
                 return "legacy_iter"
             end,
         }
-        RemoteControl.bindView(legacy, { is_enabled = false, screen = screen })
-        assert.are.equal("legacy_iter", legacy:onIterateRotation())
+        RemoteControl.bindView(legacy, { is_enabled = false, allow_rotation = false, screen = screen })
+        assert.are.equal("legacy_iter", legacy:onIterateRotation(true))
         assert.are.equal(1, legacy_called)
+        assert.is_true(legacy_ccw)
         assert.is_nil(legacy:onSwapRotation())
         assert.is_nil(legacy:onInvertRotation())
+    end)
+
+    it("supports onIterateRotation(ccw) counter-clockwise and allow_rotation guard (A-P1-2)", function()
+        local cur_rot = 0
+        local screen_rot_calls = {}
+        local cb_rot_calls = {}
+        local turns = 0
+
+        local screen = {
+            getRotationMode = function() return cur_rot end,
+            setRotationMode = function(_, r)
+                cur_rot = r
+                screen_rot_calls[#screen_rot_calls + 1] = r
+            end,
+        }
+
+        local w = {}
+        RemoteControl.bindView(w, {
+            is_enabled = true,
+            screen = screen,
+            on_set_rotation = function(r) cb_rot_calls[#cb_rot_calls + 1] = r end,
+        })
+
+        -- Counter-clockwise IterateRotation: true, 1, "1", "ccw", "CCW" -> 0 -> 3 -> 2 -> 1 -> 0 -> 3
+        assert.is_true(w:onIterateRotation(true))
+        assert.is_true(w:onIterateRotation(1))
+        assert.is_true(w:onIterateRotation("1"))
+        assert.is_true(w:onIterateRotation("ccw"))
+        assert.is_true(w:onIterateRotation("CCW"))
+        assert.are.same({ 3, 2, 1, 0, 3 }, screen_rot_calls)
+        assert.are.same({ 3, 2, 1, 0, 3 }, cb_rot_calls)
+
+        -- Non-CCW values remain clockwise: false, 0, "0", "cw", nil -> 3 -> 0 -> 1 -> 2 -> 3 -> 0
+        screen_rot_calls = {}
+        assert.is_true(w:onIterateRotation(false))
+        assert.is_true(w:onIterateRotation(0))
+        assert.is_true(w:onIterateRotation("0"))
+        assert.is_true(w:onIterateRotation("cw"))
+        assert.is_true(w:onIterateRotation(nil))
+        assert.are.same({ 0, 1, 2, 3, 0 }, screen_rot_calls)
+
+        -- Multi-page modal (e.g. MonoBottomSheet / ChoiceDialog) with allow_rotation=false
+        -- allows page turns while intercepting all 4 rotation events (blocking passthrough to underlying view)
+        local sheet = {}
+        RemoteControl.bindView(sheet, {
+            is_enabled = true,
+            allow_rotation = false,
+            screen = screen,
+            on_next = function() turns = turns + 1 end,
+            on_set_rotation = function() error("must not invoke on_set_rotation when allow_rotation=false") end,
+        })
+
+        local stack = { w, sheet }
+        local function dispatch(ev, arg)
+            for i = #stack, 1, -1 do
+                if stack[i][ev](stack[i], arg) then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local rot_before = #screen_rot_calls
+        local cb_before = #cb_rot_calls
+        assert.is_true(dispatch("onGotoViewRel", "1"))
+        assert.are.equal(1, turns)
+        assert.is_true(dispatch("onSetRotationMode", 2))
+        assert.is_true(dispatch("onIterateRotation"))
+        assert.is_true(dispatch("onIterateRotation", true))
+        assert.is_true(dispatch("onSwapRotation"))
+        assert.is_true(dispatch("onInvertRotation"))
+        assert.are.equal(rot_before, #screen_rot_calls)
+        assert.are.equal(cb_before, #cb_rot_calls)
+        assert.are.equal(0, cur_rot)
+
+        -- Callback form of allow_rotation dynamically gates rotation
+        local allow = false
+        local dyn = {}
+        RemoteControl.bindView(dyn, {
+            is_enabled = true,
+            allow_rotation = function() return allow end,
+            screen = screen,
+            on_set_rotation = function(r) cb_rot_calls[#cb_rot_calls + 1] = r end,
+        })
+        assert.is_true(dyn:onSetRotationMode(1))
+        assert.is_true(dyn:onIterateRotation(true))
+        assert.is_true(dyn:onSwapRotation())
+        assert.is_true(dyn:onInvertRotation())
+        assert.are.equal(0, cur_rot)
+
+        allow = true
+        assert.is_true(dyn:onIterateRotation(true))
+        assert.are.equal(3, cur_rot)
     end)
 end)

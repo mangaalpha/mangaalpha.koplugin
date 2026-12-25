@@ -1147,7 +1147,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                 parts[#parts + 1] = tr("兼容防糊已启用")
             end
 
-            return string.format("%s：%s", tr("服务端卸载"), table.concat(parts, " · "))
+            return string.format(tr("%s：%s"), tr("服务端卸载"), table.concat(parts, " · "))
         end
 
         function Chrome:_buildOffloadChipRow(key, badge_text, choices, selected_val, on_pick, width, scr)

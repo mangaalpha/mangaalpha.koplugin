@@ -457,7 +457,10 @@ function MangaReader:_scheduleNightModeRepaint()
     local this = self
     local function repaint()
         if not this._closed then
-            this:_markDirty("full")
+            local want = this:_syncSlotDitherState(
+                this:getCurrentSlot(), this:getBookId(), this:getRenderProfileGen()
+            )
+            this:_markDirty("full", want)
         end
     end
     local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
@@ -680,7 +683,8 @@ function MangaReader:nextSlot()
         if type(self.quadrant_zoom.nextQuadrant) == "function" then
             self:_releaseZoomScaledBuffer()
             self.quadrant_zoom:nextQuadrant()
-            self:_setDirty("partial")
+            local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+            self:_setDirty("partial", want)
             return true
         end
     end
@@ -731,7 +735,8 @@ function MangaReader:prevSlot()
         if type(self.quadrant_zoom.prevQuadrant) == "function" then
             self:_releaseZoomScaledBuffer()
             self.quadrant_zoom:prevQuadrant()
-            self:_setDirty("partial")
+            local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+            self:_setDirty("partial", want)
             return true
         end
     end
@@ -861,30 +866,44 @@ function MangaReader:_canDeviceHWDither()
     return false
 end
 
-function MangaReader:_isSlotServerDithered(slot, book_id, gen)
+function MangaReader:_getSlotDitherInfo(slot, book_id, gen)
     if type(slot) ~= "table" or type(slot.items) ~= "table" then
-        return false
+        return false, false
     end
     local bid = book_id or self:getBookId()
     local cur_gen = gen or self:getRenderProfileGen()
+    local has_decoded = false
+    local server_dithered = false
     for i = 1, #slot.items do
         local entry = self:_getDecodedStash(bid, H.slotItemCacheKey(slot, slot.items[i]), cur_gen)
-        if entry and type(entry.meta) == "table" and type(entry.meta.applied_ops) == "table"
-            and entry.meta.applied_ops.dithered == true then
-            return true
+        if entry and type(entry.bb) ~= "nil" and entry.bb ~= false then
+            has_decoded = true
+            if type(entry.meta) == "table" and type(entry.meta.applied_ops) == "table"
+                and entry.meta.applied_ops.dithered == true then
+                server_dithered = true
+            end
         end
     end
-    return false
+    return has_decoded, server_dithered
+end
+
+function MangaReader:_isSlotServerDithered(slot, book_id, gen)
+    return select(2, self:_getSlotDitherInfo(slot, book_id, gen))
 end
 
 function MangaReader:_syncSlotDitherState(slot, book_id, gen)
-    local server_dithered
+    local s = slot or self:getCurrentSlot()
+    local bid = book_id or self:getBookId()
+    local cur_gen = gen or self:getRenderProfileGen()
+    local want_hw_dither = false
     if self._zoom_active and self.quadrant_zoom and self.quadrant_zoom.is_hd == true then
-        server_dithered = false
+        want_hw_dither = self:_canDeviceHWDither()
     else
-        server_dithered = self:_isSlotServerDithered(slot, book_id, gen)
+        local has_decoded, server_dithered = self:_getSlotDitherInfo(s, bid, cur_gen)
+        if has_decoded then
+            want_hw_dither = (not server_dithered) and self:_canDeviceHWDither()
+        end
     end
-    local want_hw_dither = (not server_dithered) and self:_canDeviceHWDither()
     self.dithered = want_hw_dither
     return want_hw_dither
 end
@@ -962,7 +981,8 @@ function MangaReader:onTapReader(arg, ges)
     elseif action == "menu" then
         if self.chrome and type(self.chrome.toggleBars) == "function" then
             self.chrome:toggleBars()
-            self:_setDirty("ui")
+            local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+            self:_setDirty("ui", want)
         end
         return true
     end
@@ -1096,13 +1116,15 @@ end
 function MangaReader:onClose()
     if self.chrome and type(self.chrome.dismissTopLayer) == "function" then
         if self.chrome:dismissTopLayer() then
-            self:_setDirty("ui")
+            local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+            self:_setDirty("ui", want)
             return true
         end
     end
     if self._zoom_active then
         self:exitQuadrantZoom()
-        self:_setDirty("partial")
+        local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+        self:_setDirty("partial", want)
         return true
     end
     return self:close()
@@ -1242,7 +1264,9 @@ function MangaReader:paintTo(bb, x, y)
     local gen = self:getRenderProfileGen()
     local book_id = self:getBookId()
     local rendered_any = false
-    self:_syncSlotDitherState(slot, book_id, gen)
+    if not (self.swipe_governor and self.swipe_governor._mtk_fast_active == true) then
+        self:_syncSlotDitherState(slot, book_id, gen)
+    end
 
     if self._zoom_active and self.quadrant_zoom and type(self.quadrant_zoom.getCurrentBlitbuffer) == "function" then
         self:_paintZoomMode(bb, ox, oy, sw, sh)

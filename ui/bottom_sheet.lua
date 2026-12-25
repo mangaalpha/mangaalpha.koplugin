@@ -163,6 +163,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
             return (not sheet._closed) and H.isRemoteEnabled(sheet) and sheet:getPageCount() > 1
         end
         RemoteControl.bindView(self, {
+            allow_rotation = false,
             block_passthrough = function(sheet)
                 return not canSheetRemoteTurn(sheet)
             end,

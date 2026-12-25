@@ -139,7 +139,7 @@ SettingsView.LANGUAGE_OPTIONS = {
 }
 
 local VALID_ANTI_MOIRE = { auto = true, pure = true, strong = true, off = true }
-local VALID_DITHER = { floyd16 = true, atkinson16 = true, bayer16 = true, none = true }
+local VALID_DITHER = { floyd16 = true, atkinson16 = true, bayer16 = true, none = true, preset = true }
 local VALID_SHARPEN = { standard = true, soft = true, strong = true, off = true }
 
 function SettingsView.normalizeOffloadConfig(raw)
@@ -180,6 +180,7 @@ local OFFLOAD_MODE_LABELS = {
     crisp_bw = "锐利黑白",
     balanced = "平衡",
     fast = "极速",
+    custom = "自定义",
     off = "关闭",
 }
 
@@ -427,6 +428,21 @@ function SettingsView:_loadConfigSafe()
         devices = {},
         series = {},
     }
+end
+
+function SettingsView:reloadConfig()
+    if type(self._reader_settings_sync) == "table" then
+        if type(self._reader_settings_sync._cancelSyncTimer) == "function" then
+            pcall(self._reader_settings_sync._cancelSyncTimer, self._reader_settings_sync)
+        end
+    end
+    self._reader_settings_sync = nil
+
+    local cfg = self:_loadConfigSafe()
+    self.config = cfg
+    self.device_prefs = self:_extractDevicePrefs(cfg)
+    self.text_scale = self.theme.clampTextScale(self.device_prefs.text_scale or self.text_scale or 1.0)
+    return cfg
 end
 
 function SettingsView:_extractDevicePrefs(cfg)
@@ -1344,6 +1360,19 @@ function SettingsView:getFocusLayout()
     end
 
     return rows
+end
+
+function SettingsView:onSuspend()
+    local rs = self._reader_settings_sync
+    if type(rs) == "table" then
+        if type(rs._cancelSyncTimer) == "function" then
+            pcall(rs._cancelSyncTimer, rs)
+        end
+        if type(rs.close) == "function" then
+            pcall(rs.close, rs)
+        end
+    end
+    return nil
 end
 
 function SettingsView:onClose()

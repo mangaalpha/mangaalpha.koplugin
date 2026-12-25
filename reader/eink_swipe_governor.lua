@@ -503,6 +503,9 @@ function EinkSwipeGovernor.new(opts)
         _pending_swipe_gen = 0,
         _mtk_fast_active = false,
         _mtk_screen = nil,
+        _mtk_saved_widget = nil,
+        _mtk_saved_dithered = nil,
+        _mtk_has_saved_dithered = false,
     }, EinkSwipeGovernor)
     return self
 end
@@ -840,6 +843,16 @@ function EinkSwipeGovernor:evaluateTurn(curr_luma_grid, policy, opts)
 end
 
 function EinkSwipeGovernor:_releaseMtkFastMode()
+    if self._mtk_has_saved_dithered then
+        local w = self._mtk_saved_widget
+        local prev = self._mtk_saved_dithered
+        self._mtk_has_saved_dithered = false
+        self._mtk_saved_widget = nil
+        self._mtk_saved_dithered = nil
+        if type(w) == "table" then
+            w.dithered = prev
+        end
+    end
     if self._mtk_fast_active then
         local scr = self._mtk_screen
         self._mtk_fast_active = false
@@ -880,7 +893,8 @@ local function refreshSingleStrip(strip, path, widget, ui_mgr, screen, on_strip,
     if type(ui_mgr) == "table" and type(ui_mgr.setDirty) == "function" then
         local mode = (path == "mtk_p2sw") and "fast" or "partial"
         if mode == "fast" then
-            ui_mgr:setDirty(widget, mode, region)
+            local target = (idx == 1) and widget or nil
+            ui_mgr:setDirty(target, mode, region)
         else
             ui_mgr:setDirty(widget, mode, region, want_dither)
         end
@@ -899,12 +913,16 @@ end
 --- or standard/Kaleido partial refresh. Always cancels any in-flight swipe timer first.
 function EinkSwipeGovernor:performTurnRefresh(opts)
     opts = type(opts) == "table" and opts or {}
+    local had_mtk_saved = (self._mtk_has_saved_dithered == true) and (self._mtk_saved_widget == opts.widget)
     self:cancelPendingSwipe(opts)
 
     local device = self:_getDevice(opts)
     local screen = self:_getScreen(opts, device)
     local ui_mgr = self:_getUIManager(opts)
     local widget = opts.widget
+    if had_mtk_saved and type(widget) == "table" and type(opts.refresh_dither) == "boolean" then
+        widget.dithered = opts.refresh_dither
+    end
 
     local eval_res = nil
     local need_full = opts.need_full_refresh
@@ -993,6 +1011,12 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
         if ok_fast then
             self._mtk_fast_active = true
             self._mtk_screen = screen
+            if type(widget) == "table" then
+                self._mtk_saved_widget = widget
+                self._mtk_saved_dithered = widget.dithered
+                self._mtk_has_saved_dithered = true
+                widget.dithered = false
+            end
         end
     end
 

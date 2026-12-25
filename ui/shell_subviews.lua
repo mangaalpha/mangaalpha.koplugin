@@ -136,6 +136,14 @@ function ShellSubviews.attach(EinkShell, deps)
         self.setup_view = nil
         self.is_offline = not self:_isNetworkConnected()
         self:_computeGridLayout()
+        if self.active_tab == "settings" and self._embedded_settings then
+            if type(self._embedded_settings.reloadConfig) == "function" then
+                self._embedded_settings:reloadConfig()
+            end
+            if type(self._embedded_settings.rebuild) == "function" then
+                self._embedded_settings:rebuild()
+            end
+        end
         self:_rebuildShelfUI()
         self:_scheduleStatusBarClock()
         self:_startWifiKeepalive()
@@ -401,8 +409,6 @@ function ShellSubviews.attach(EinkShell, deps)
                     self.exit_to_native = (val ~= false)
                 elseif key == "theme_mode" then
                     self:applyThemeMode(val)
-                elseif key == "language" then
-                    self:_onLanguageChanged(val)
                 elseif key == "remote_control_enabled" then
                     self:setRemoteControlEnabled(val)
                 elseif key == "grid_density"

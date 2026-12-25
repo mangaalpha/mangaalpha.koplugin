@@ -1055,6 +1055,7 @@ function ModalSheet.showChoiceDialog(opts)
     end
 
     RemoteControl.bindView(dialog, {
+        allow_rotation = false,
         block_passthrough = function(dlg)
             return not canChoiceRemoteTurn(dlg)
         end,
@@ -1207,8 +1208,16 @@ function ModalSheet.showJumpPageDialog(opts)
     local total_pages = math.max(1, math.floor(tonumber(options.total_pages) or 1))
     local current_page = math.max(1, math.min(total_pages, math.floor(tonumber(options.current_page or options.page) or 1)))
     local metrics = Theme.getScreenMetrics(options.screen)
-    local dialog_w = math.max(260, math.min(metrics.w - 16, math.floor(tonumber(options.width) or math.min(480, metrics.w * 0.84))))
-    local inner_w = math.max(180, dialog_w - 2 * (Theme.DIALOG_OUTER_BORDER + Theme.DIALOG_GAP + Theme.DIALOG_INNER_BORDER + 14))
+    local default_w = math.min(
+        math.floor(metrics.w * 0.88),
+        math.max(480, math.floor(480 * ((metrics.dpi or 167) / 167) * text_scale + 0.5))
+    )
+    local dialog_w = math.max(260, math.min(metrics.w - 16, math.floor(tonumber(options.width) or default_w)))
+    local inner_pad = math.floor(14 * text_scale + 0.5)
+    local inner_w = math.max(
+        180,
+        dialog_w - 2 * (Theme.DIALOG_OUTER_BORDER + Theme.DIALOG_GAP + Theme.DIALOG_INNER_BORDER + inner_pad)
+    )
 
     local dialog
     local body

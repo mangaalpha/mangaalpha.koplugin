@@ -485,4 +485,5 @@ return {
     ["无抖动"] = "No Dither",
     ["预设抖动"] = "Preset Dither",
     ["服务端卸载"] = "Server Offload",
+    ["%s：%s"] = "%s: %s",
 }

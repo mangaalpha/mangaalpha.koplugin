@@ -271,6 +271,20 @@ function MangaAlpha:_getHostScreen()
     return nil
 end
 
+local function appendModelCandidates(candidates, dev_mod)
+    if type(dev_mod) ~= "table" or type(dev_mod.model) ~= "string" or dev_mod.model == "" then
+        return
+    end
+    local OffloadClient = safeRequire("reader/offload_client")
+    if type(OffloadClient) == "table" and type(OffloadClient.sanitizeDeviceId) == "function" then
+        local clean = OffloadClient.sanitizeDeviceId(dev_mod.model, "default-device")
+        if type(clean) == "string" and clean ~= "" and clean ~= dev_mod.model then
+            candidates[#candidates + 1] = clean
+        end
+    end
+    candidates[#candidates + 1] = dev_mod.model
+end
+
 function MangaAlpha:_applySavedThemeMode(cfg_override)
     local cfg = type(cfg_override) == "table" and cfg_override or self:_loadStoredConfig()
     local mode = nil
@@ -287,9 +301,7 @@ function MangaAlpha:_applySavedThemeMode(cfg_override)
                 candidates[#candidates + 1] = dev_id
             end
             local dev_mod = safeRequire("device")
-            if type(dev_mod) == "table" and type(dev_mod.model) == "string" and dev_mod.model ~= "" then
-                candidates[#candidates + 1] = dev_mod.model
-            end
+            appendModelCandidates(candidates, dev_mod)
             candidates[#candidates + 1] = "default-device"
             candidates[#candidates + 1] = "default"
             for i = 1, #candidates do
@@ -343,9 +355,7 @@ function MangaAlpha:_applySavedLanguageMode(cfg_override)
             candidates[#candidates + 1] = dev_id
         end
         local dev_mod = safeRequire("device")
-        if type(dev_mod) == "table" and type(dev_mod.model) == "string" and dev_mod.model ~= "" then
-            candidates[#candidates + 1] = dev_mod.model
-        end
+        appendModelCandidates(candidates, dev_mod)
         candidates[#candidates + 1] = "default-device"
         candidates[#candidates + 1] = "default"
         for i = 1, #candidates do
@@ -469,9 +479,7 @@ function MangaAlpha:_readDeviceBoolPref(pref_key, default_val, opts)
         candidates[1] = dev_id
     else
         local dev_mod = safeRequire("device")
-        if type(dev_mod) == "table" and type(dev_mod.model) == "string" and dev_mod.model ~= "" then
-            candidates[#candidates + 1] = dev_mod.model
-        end
+        appendModelCandidates(candidates, dev_mod)
         candidates[#candidates + 1] = "default-device"
         candidates[#candidates + 1] = "default"
     end
@@ -1072,13 +1080,26 @@ function MangaAlpha:syncAuthCapabilitiesAndSettings(opts)
                         and I18n.getLanguageMode() or nil
                     local resolved = this:_applySavedThemeMode(type(pull_data) == "table" and pull_data or nil)
                     local resolved_lang = this:_applySavedLanguageMode(type(pull_data) == "table" and pull_data or nil)
-                    if shell_alive and type(shell.applyThemeMode) == "function"
-                        and (resolved ~= prev_mode or (prev_shell_mode ~= nil and resolved ~= prev_shell_mode)) then
+                    if shell_alive and type(shell._embedded_settings) == "table" then
+                        if type(shell._embedded_settings.reloadConfig) == "function" then
+                            pcall(shell._embedded_settings.reloadConfig, shell._embedded_settings)
+                        end
+                        if type(shell._embedded_settings.rebuild) == "function" then
+                            pcall(shell._embedded_settings.rebuild, shell._embedded_settings)
+                        end
+                    end
+                    local theme_changed = (resolved ~= prev_mode
+                        or (prev_shell_mode ~= nil and resolved ~= prev_shell_mode))
+                    local lang_changed = (prev_lang ~= nil and resolved_lang ~= prev_lang)
+                    if shell_alive and theme_changed and type(shell.applyThemeMode) == "function" then
                         pcall(shell.applyThemeMode, shell, resolved)
                     end
-                    if shell_alive and type(shell._onLanguageChanged) == "function"
-                        and prev_lang ~= nil and resolved_lang ~= prev_lang then
+                    if shell_alive and lang_changed and type(shell._onLanguageChanged) == "function" then
                         pcall(shell._onLanguageChanged, shell, resolved_lang)
+                    elseif shell_alive and (not theme_changed) and shell.active_tab == "settings"
+                        and type(shell._embedded_settings) == "table"
+                        and type(shell._setDirty) == "function" then
+                        pcall(shell._setDirty, shell, "ui")
                     end
                 end
                 if cb then cb(pull_ok, pull_data, pull_meta) end

@@ -61,6 +61,7 @@ local VALID_DITHER = {
     atkinson16 = true,
     bayer16 = true,
     none = true,
+    preset = true,
 }
 
 local VALID_SHARPEN = {
@@ -108,6 +109,10 @@ function SettingsActions.attach(SettingsView, helpers)
             self.status_text = _("保存语言设置失败：") .. Util.sanitizeUiText(err, self.diag, cfg.auth)
             self:rebuild()
             return false, err
+        end
+        local rs = self:_getReaderSettings()
+        if rs and type(rs.setSetting) == "function" then
+            pcall(rs.setSetting, rs, "device", nil, "language", mode)
         end
 
         I18n.setLanguageMode(mode)
@@ -170,6 +175,15 @@ function SettingsActions.attach(SettingsView, helpers)
             self.status_text = _("保存本机设置失败：") .. Util.sanitizeUiText(err, self.diag, cfg.auth)
             self:rebuild()
             return false, err
+        end
+        local rs = self:_getReaderSettings()
+        if rs and type(rs.setSetting) == "function" then
+            pcall(rs.setSetting, rs, "device", nil, key, norm_val)
+            if key == "auto_full_refresh_pages" then
+                pcall(rs.setSetting, rs, "device", nil, "shelf_full_refresh_every", norm_val)
+            elseif key == "shelf_full_refresh_every" then
+                pcall(rs.setSetting, rs, "device", nil, "auto_full_refresh_pages", norm_val)
+            end
         end
 
         self.config = cfg

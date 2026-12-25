@@ -584,10 +584,14 @@ local function resolveSlotRotation(slot, item, eff, ctx)
     return 0
 end
 
-local function applyCustomQueryParams(query, custom)
+local function applyCustomQueryParams(query, custom, caps)
     if type(custom) ~= "table" then
         return
     end
+    local dithers_set = (type(caps) == "table" and type(caps.dithers_set) == "table") and caps.dithers_set or {}
+    local resamplers_set = (type(caps) == "table" and type(caps.resamplers_set) == "table")
+        and caps.resamplers_set or {}
+
     local descreen = tonumber(custom.descreen)
     if descreen ~= nil then
         query.descreen = clampInt(descreen, 0, 100)
@@ -595,10 +599,27 @@ local function applyCustomQueryParams(query, custom)
     if custom.descreen_adaptive ~= nil then
         query.descreen_adaptive = (custom.descreen_adaptive == true or tonumber(custom.descreen_adaptive) == 1)
             and 1 or 0
+    elseif descreen ~= nil then
+        -- Contract §3.1.A.1: explicit custom.descreen without descreen_adaptive uses fixed descreen.
+        query.descreen_adaptive = nil
     end
+
     if type(custom.resample) == "string" and VALID_RESAMPLERS[custom.resample] then
-        query.resample = custom.resample
+        local eff_resample = custom.resample
+        if eff_resample == "spline36" and not resamplers_set.spline36 then
+            eff_resample = "mitchell"
+        elseif eff_resample == "bilinear" and not resamplers_set.bilinear then
+            eff_resample = "catmullrom"
+        elseif eff_resample == "bicubic" and not resamplers_set.bicubic then
+            eff_resample = "catmullrom"
+        end
+        if next(resamplers_set) ~= nil and not resamplers_set[eff_resample] then
+            eff_resample = resamplers_set.mitchell and "mitchell"
+                or (resamplers_set.catmullrom and "catmullrom" or eff_resample)
+        end
+        query.resample = eff_resample
     end
+
     local usm = tonumber(custom.usm)
     if usm ~= nil then
         query.usm = clampInt(usm, 0, 200)
@@ -611,12 +632,25 @@ local function applyCustomQueryParams(query, custom)
     if usm_t ~= nil then
         query.usm_t = clampInt(usm_t, 0, 255)
     end
-    if type(custom.dither) == "string" and VALID_DITHERS[custom.dither] then
-        query.dither = custom.dither
-    end
+
     if type(custom.fmt) == "string" and VALID_FORMATS[custom.fmt] then
         query.fmt = custom.fmt
     end
+
+    if type(custom.dither) == "string" and VALID_DITHERS[custom.dither] then
+        local eff_dither = custom.dither
+        if eff_dither == "atkinson16" and not dithers_set.atkinson16 then
+            eff_dither = "floyd16"
+        end
+        if next(dithers_set) ~= nil and not dithers_set[eff_dither] then
+            eff_dither = dithers_set.floyd16 and "floyd16" or "none"
+        end
+        query.dither = eff_dither
+    elseif query.fmt == "jpeg" and custom.dither == nil then
+        -- Contract §2.4.2: disable server dither when custom fmt=jpeg has no explicit dither to avoid DCT artifacts.
+        query.dither = "none"
+    end
+
     local q = tonumber(custom.q)
     if q ~= nil then
         query.q = clampInt(q, 1, 100)
@@ -855,7 +889,7 @@ function OffloadClient.buildSlotOffloadPlan(slot, item, eff_settings, ctx)
     applySpatialAndDitherParams(query, offload_cfg, caps, pipeline_rev)
 
     if preset == "custom" then
-        applyCustomQueryParams(query, offload_cfg.custom)
+        applyCustomQueryParams(query, offload_cfg.custom, caps)
     end
 
     local cache_sig = buildDeterministicSig(query)

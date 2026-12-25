@@ -31,6 +31,8 @@ local EinkShell = require("ui/eink_shell")
 local DetailView = require("ui/detail_view")
 local SettingsView = require("ui/settings_view")
 local SetupLoginView = require("ui/setup_login_view")
+local ReaderChrome = require("reader/reader_chrome")
+local RemoteControl = require("remote_control")
 
 local tmp_counter = 0
 
@@ -249,6 +251,25 @@ local function makeCapableApi(overrides)
         for k, v in pairs(overrides) do api[k] = v end
     end
     return api
+end
+
+local function loadFreshMain()
+    local stubs = {
+        "dispatcher", "document/documentregistry", "ui/widget/infomessage",
+        "ui/network/manager", "ui/uimanager", "ui/widget/container/widgetcontainer",
+    }
+    local saved_mods, saved_main = {}, package.loaded["main"]
+    for i = 1, #stubs do
+        saved_mods[stubs[i]] = package.loaded[stubs[i]]
+        package.loaded[stubs[i]] = (stubs[i] == "ui/widget/container/widgetcontainer")
+            and { extend = function(_s, t) t = t or {}; t.__index = t; return t end } or {}
+    end
+    package.loaded["main"] = nil
+    local ok_main, MangaAlpha = pcall(require, "main")
+    for i = 1, #stubs do package.loaded[stubs[i]] = saved_mods[stubs[i]] end
+    package.loaded["main"] = saved_main
+    assert.is_true(ok_main)
+    return MangaAlpha
 end
 
 -- ============================================================================
@@ -1175,34 +1196,490 @@ describe("R5 regressions: fullscreen dark polarity & unified device ID sanitizat
         assert.are.equal(expected_long, SetupLoginView._resolveDeviceId({ device_id = overlong }))
 
         -- 5. main.lua MangaAlpha:_resolveDeviceId (preload KOReader stubs cleanly)
-        local stubs = {
-            "dispatcher", "document/documentregistry", "ui/widget/infomessage",
-            "ui/network/manager", "ui/uimanager", "ui/widget/container/widgetcontainer",
-        }
-        local saved_mods = {}
-        local saved_main = package.loaded["main"]
-        for i = 1, #stubs do
-            saved_mods[stubs[i]] = package.loaded[stubs[i]]
-            if stubs[i] == "ui/widget/container/widgetcontainer" then
-                package.loaded[stubs[i]] = {
-                    extend = function(_s, t)
-                        t = t or {}
-                        t.__index = t
-                        return t
-                    end,
-                }
-            else
-                package.loaded[stubs[i]] = {}
-            end
-        end
-        package.loaded["main"] = nil
-        local ok_main, MangaAlpha = pcall(require, "main")
-        for i = 1, #stubs do package.loaded[stubs[i]] = saved_mods[stubs[i]] end
-        package.loaded["main"] = saved_main
-        assert.is_true(ok_main)
-
+        local MangaAlpha = loadFreshMain()
         assert.are.equal(expected, MangaAlpha._resolveDeviceId({ device_id = dirty }))
         assert.are.equal(expected_long, MangaAlpha._resolveDeviceId({ device_id = overlong }))
         assert.is_nil(MangaAlpha._resolveDeviceId({}))
+    end)
+end)
+
+-- ============================================================================
+-- 6. Wave 1 Review Regressions (B-P1-1/2/3, A-P1-2 Modals, B-P2-1/2)
+-- ============================================================================
+
+describe("Wave 1 review fixes: sync, reload, cover rebind, modals, ReaderChrome & suspend", function()
+    local tmp_dir, storage_opts, saved_reader_settings, saved_device_id
+
+    before_each(function()
+        tmp_dir = makeTempDir("w1_fix")
+        storage_opts = { data_dir = tmp_dir .. "/data", settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        saved_reader_settings, saved_device_id = _G.G_reader_settings, _G.DEVICE_ID
+        _G.G_reader_settings, _G.DEVICE_ID = nil, nil
+        I18n.setLanguageMode("auto")
+        Theme.setThemeMode("follow_host")
+        assert(Storage.saveAuth({
+            server_url = "https://manga.example.com:8443",
+            api_key = "fk115_w1_fix_key", -- privacy-scan: allow-test-fixture
+            username = "tester", isAdmin = true,
+        }, storage_opts))
+    end)
+
+    after_each(function()
+        I18n.setLanguageMode("auto")
+        Theme.setThemeMode("follow_host")
+        _G.G_reader_settings, _G.DEVICE_ID = saved_reader_settings, saved_device_id
+        HttpWorker.closeAll()
+        Launcher.resetState()
+        removeTree(tmp_dir)
+    end)
+
+    local function makeReaderChromeFixture(scr, ts, api_overrides, rs)
+        local api = makeCapableApi(api_overrides)
+        local bw_dev, ui = { hasColorScreen = function() return false end }, makeMockUIManager()
+        local reader_settings = rs or ReaderSettings.new({
+            storage = Storage, storage_opts = storage_opts, api_client = api,
+            device_id = "chrome-geo-dev", device = bw_dev, screen = scr, ui_manager = ui,
+        })
+        local mock_reader = {
+            api_client = api, reader_settings = reader_settings, is_admin = true,
+            screen = scr, device = bw_dev, ui_manager = ui,
+            getSeriesId = function() return "series-42" end,
+            getSeriesTitle = function() return "DemoSeries" end,
+            getBookTitle = function() return "Vol 1" end,
+            getCurrentSlot = function() return { label = "5", progress_page = 5 } end,
+            getTotalPages = function() return 120 end,
+            hasPrevVolume = function() return true end, hasNextVolume = function() return true end,
+            getEffectiveSettings = function() return reader_settings:getEffective("series-42") end,
+            getScreenMetrics = function() return Theme.getScreenMetrics(scr) end,
+            isQuadrantZoomActive = function() return false end,
+            _isRemoteControlEnabled = function() return false end,
+            onSettingsChanged = function() end,
+        }
+        local chrome = ReaderChrome.new({
+            reader = mock_reader, reader_settings = reader_settings, is_admin = true,
+            screen = scr, device = bw_dev, ui_manager = ui, text_scale = ts,
+        })
+        return chrome, reader_settings, ui
+    end
+
+    it("[B-P1-1] registers language in ReaderSettings and prevents setLanguage/setDevicePref revert on setThemeMode", function()
+        assert.is_true(ReaderSettings.DEVICE_ONLY_KEYS.language)
+        assert.are.equal("auto", ReaderSettings.DEFAULTS.language)
+
+        local patched_payloads = {}
+        local api = makeCapableApi({
+            patchClientSettings = function(_s, patch_map, cb)
+                patched_payloads[#patched_payloads + 1] = patch_map
+                if cb then cb(true, {}) end
+            end,
+        })
+        local ui, scr = makeMockUIManager(), makeMockScreen(1404, 1872, 300)
+
+        local direct_rs = ReaderSettings.new({
+            storage = Storage, storage_opts = storage_opts, api_client = api,
+            device_id = "bp1-enum", screen = scr, ui_manager = ui,
+        })
+        local ok_bad, err_bad = direct_rs:setSetting("device", nil, "language", "fr")
+        assert.is_false(ok_bad)
+        assert.are.equal("invalid_setting_value:language", err_bad)
+        assert.is_true((direct_rs:setSetting("device", nil, "language", "en")))
+        direct_rs:close()
+
+        local sv = SettingsView:new{
+            device_id = "bp1-sync-dev", storage_opts = storage_opts, api_client = api,
+            theme = Theme, modal_sheet = ModalSheet, ui_manager = ui, screen = scr,
+            device = { hasColorScreen = function() return false end },
+        }
+        assert.is_true((sv:setThemeMode("light")))
+        assert.is_table(sv._reader_settings_sync)
+        assert.is_true((sv:setLanguage("en")))
+        assert.is_true((sv:setDevicePref("grid_density", "compact")))
+        assert.is_true((sv:setDevicePref("text_scale", 1.15)))
+        assert.is_true((sv:setDevicePref("auto_full_refresh_pages", 10)))
+        assert.is_true((sv:setThemeMode("dark")))
+        assert.is_true((sv:setOffloadAntiMoire("pure")))
+        sv._reader_settings_sync:flushSyncNow()
+
+        local dp = Storage.loadConfig(storage_opts).devices["bp1-sync-dev"].device_prefs
+        assert.are.equal("en", dp.language)
+        assert.are.equal("compact", dp.grid_density)
+        assert.are.equal(1.15, dp.text_scale)
+        assert.are.equal(10, dp.auto_full_refresh_pages)
+        assert.are.equal(10, dp.shelf_full_refresh_every)
+        assert.are.equal("dark", dp.theme_mode)
+        assert.are.equal("pure", dp.server_offload.anti_moire)
+
+        local dev_entry = patched_payloads[#patched_payloads]["koreader.device.bp1-sync-dev"]
+        assert.is_table(dev_entry)
+        assert.is_truthy(dev_entry.value:find('"language":"en"', 1, true))
+        assert.is_truthy(dev_entry.value:find('"grid_density":"compact"', 1, true))
+        sv:onCloseWidget()
+    end)
+
+    it("[B-P1-2] reloads embedded SettingsView config on tab switch, sub-view return, and cloud sync", function()
+        local ui, scr, api = makeMockUIManager(), makeMockScreen(1404, 1872, 300), makeCapableApi()
+        local dev = { hasColorScreen = function() return false end, hasKeys = function() return true end }
+        local shell = EinkShell:new{
+            device_id = "bp12-dev", storage_opts = storage_opts, api_client = api,
+            theme = Theme, widgets = Widgets, modal_sheet = ModalSheet, ui_manager = ui,
+            network_mgr = { isConnected = function() return true end },
+            screen = scr, device = dev, initial_tab = "settings",
+        }
+        local sv = shell._embedded_settings
+        sv:setPage("display")
+        assert.is_true((sv:setThemeMode("light")))
+        assert.is_table(sv._reader_settings_sync)
+
+        -- Simulate MangaReader writing 4D offload overrides to disk while away from Settings tab.
+        shell:switchTab("home")
+        local disk_cfg = Storage.loadConfig(storage_opts)
+        local disk_node = Storage.ensureDeviceNode(disk_cfg, "bp12-dev")
+        disk_node.device_prefs.server_offload = {
+            mode = "crisp_bw", anti_moire = "pure", dither = "atkinson16",
+            sharpen = "strong", anti_rainbow = false, custom = {},
+        }
+        disk_node.server_offload = disk_node.device_prefs.server_offload
+        assert(Storage.saveConfig(disk_cfg, storage_opts))
+
+        -- 1. Sub-view return reloads config & invalidates stale _reader_settings_sync.
+        shell:_refreshAfterSubViewReturn(shell:_captureVisualSnapshot())
+        assert.is_nil(sv._reader_settings_sync)
+        local reloaded = sv:getServerOffloadConfig()
+        assert.are.equal("crisp_bw", reloaded.mode)
+        assert.are.equal("pure", reloaded.anti_moire)
+        assert.are.equal("atkinson16", reloaded.dither)
+        assert.are.equal("strong", reloaded.sharpen)
+
+        -- 2. Re-entering settings tab + mutating sharpen preserves Reader's other 4D dimensions.
+        shell:switchTab("settings")
+        assert.is_true((sv:setOffloadSharpen("soft")))
+        sv._reader_settings_sync:flushSyncNow()
+        local after_off = Storage.loadConfig(storage_opts).devices["bp12-dev"].device_prefs.server_offload
+        assert.are.equal("crisp_bw", after_off.mode)
+        assert.are.equal("pure", after_off.anti_moire)
+        assert.are.equal("atkinson16", after_off.dither)
+        assert.are.equal("soft", after_off.sharpen)
+
+        -- 3. Cloud sync callbacks in both main.lua and shell_catalog_io reload embedded SettingsView.
+        local reload_calls, orig_reload = 0, sv.reloadConfig
+        sv.reloadConfig = function(s) reload_calls = reload_calls + 1; return orig_reload(s) end
+        local MangaAlpha = loadFreshMain()
+        local plugin = setmetatable({
+            _active_shell = shell, storage = Storage, storage_opts = storage_opts,
+            device_id = "bp12-dev", theme = Theme, screen = scr,
+            api_client = {
+                server_url = "https://manga.example.com:8443",
+                api_key = "fk115_w1_fix_key", -- privacy-scan: allow-test-fixture
+                checkAuthStatus = function(_s, cb) cb(true, { capabilities = { koreader_settings = true } }) end,
+            },
+            cloud_reader_settings = {
+                pullFromCloud = function(_s, cb)
+                    local c = Storage.loadConfig(storage_opts)
+                    local n = Storage.ensureDeviceNode(c, "bp12-dev")
+                    n.device_prefs.server_offload.anti_moire = "strong"
+                    n.server_offload.anti_moire = "strong"
+                    Storage.saveConfig(c, storage_opts)
+                    cb(true, c)
+                end,
+            },
+        }, { __index = MangaAlpha })
+        local done = false
+        plugin:syncAuthCapabilitiesAndSettings({ skip_network_check = true, cb = function(ok) done = ok end })
+        assert.is_true(done)
+        assert.are.equal(1, reload_calls)
+        assert.are.equal("strong", sv:getServerOffloadConfig().anti_moire)
+
+        -- 4. shell_catalog_io:_maybePullCloudSettings also reloads embedded SettingsView.
+        shell._cloud_settings_pulled = false
+        shell.reader_settings_class = {
+            new = function()
+                return {
+                    pullFromCloud = function(_s, cb)
+                        local c = Storage.loadConfig(storage_opts)
+                        local n = Storage.ensureDeviceNode(c, "bp12-dev")
+                        n.device_prefs.server_offload.dither = "bayer16"
+                        n.server_offload.dither = "bayer16"
+                        Storage.saveConfig(c, storage_opts)
+                        cb(true, c)
+                    end,
+                }
+            end,
+        }
+        assert.is_true(shell:_maybePullCloudSettings(false))
+        assert.are.equal(2, reload_calls)
+        assert.are.equal("bayer16", sv:getServerOffloadConfig().dither)
+        shell:onCloseWidget()
+    end)
+
+    it("[B-P1-3] rebinds covers & refreshes badges in _onLanguageChanged and fires only once via on_language_changed", function()
+        local ui, scr = makeMockUIManager(), makeMockScreen(1404, 1872, 300)
+        local cover_path = Storage.getCoverCachePath("series", "s1", storage_opts)
+        assert(Storage.atomicWriteFile(cover_path, "\255\216\255\217fakejpeg", storage_opts))
+
+        local decoded_count = 0
+        local api = makeCapableApi({
+            listBookshelfSeries = function(_s, _p, cb)
+                cb(true, {
+                    content = { { id = "s1", title = "DemoManga", booksCount = 12, booksReadCount = 0 } },
+                    totalPages = 1, totalElements = 1,
+                })
+            end,
+        })
+        local shell = EinkShell:new{
+            device_id = "bp13-dev", storage_opts = storage_opts, api_client = api,
+            theme = Theme, widgets = Widgets, modal_sheet = ModalSheet, ui_manager = ui,
+            network_mgr = { isConnected = function() return true end }, screen = scr,
+            device = { hasColorScreen = function() return false end, hasKeys = function() return true end },
+            decode_cover_fn = function()
+                decoded_count = decoded_count + 1
+                return { getWidth = function() return 100 end, getHeight = function() return 140 end, free = function() end }
+            end,
+        }
+        assert.are.equal("12卷", shell.items[1].badge)
+        assert.is_not_nil(shell.grid.cards[1].cover_bb)
+        local before_decodes = decoded_count
+
+        shell:_onLanguageChanged("en")
+        assert.are.equal("12v", shell.items[1].badge)
+        assert.is_true(decoded_count > before_decodes)
+        assert.is_not_nil(shell.grid.cards[1].cover_bb)
+        assert.are.equal("Home", shell._tab_buttons[1].text)
+
+        shell:switchTab("settings")
+        local lang_cb_calls, orig_on_lang = 0, shell._onLanguageChanged
+        shell._onLanguageChanged = function(s, mode) lang_cb_calls = lang_cb_calls + 1; return orig_on_lang(s, mode) end
+        assert.is_true((shell._embedded_settings:setLanguage("zh_CN")))
+        assert.are.equal(1, lang_cb_calls)
+        shell:onCloseWidget()
+    end)
+
+    it("[A-P1-2 modals] passes allow_rotation = false to RemoteControl.bindView for MonoBottomSheet and showChoiceDialog", function()
+        local orig_bind, captured = RemoteControl.bindView, {}
+        RemoteControl.bindView = function(widget, spec)
+            captured[#captured + 1] = { widget = widget, spec = spec }
+            return orig_bind(widget, spec)
+        end
+        local ok_test, err_test = pcall(function()
+            local scr = makeMockScreen(600, 800, 167)
+            local sheet = ModalSheet.MonoBottomSheet:new{
+                title = "Drawer", screen = scr,
+                blocks = { Theme.MonoButton:new{ text = "A" }, Theme.MonoButton:new{ text = "B" } },
+            }
+            local sheet_spec
+            for i = 1, #captured do if captured[i].widget == sheet then sheet_spec = captured[i].spec end end
+            assert.is_table(sheet_spec)
+            assert.is_false(sheet_spec.allow_rotation)
+            sheet:free()
+
+            local dlg = ModalSheet.showChoiceDialog({
+                title = "Choices", screen = scr, auto_show = false,
+                choices = { { label = "One", value = 1 }, { label = "Two", value = 2 } },
+            })
+            local dlg_spec
+            for i = 1, #captured do if captured[i].widget == dlg then dlg_spec = captured[i].spec end end
+            assert.is_table(dlg_spec)
+            assert.is_false(dlg_spec.allow_rotation)
+            dlg:close()
+        end)
+        RemoteControl.bindView = orig_bind
+        assert.is_true(ok_test, tostring(err_test))
+    end)
+
+    it("[B-P2-1] enforces 0 CJK & 0 full-width colon on real ReaderChrome & JumpPageDialog, plus 300-DPI/1.30x geometry", function()
+        I18n.setLanguageMode("en")
+        local viewports = {
+            { name = "kindle-entry-6", w = 600, h = 800, dpi = 167 },
+            { name = "kobo-aura-one-78", w = 1404, h = 1872, dpi = 300 },
+        }
+        local function assertZeroCjkAndColon(texts, ctx_label, extra_allowed)
+            assertNoChineseResidue(texts, ctx_label, extra_allowed)
+            for i = 1, #texts do
+                local raw = tostring(texts[i] or "")
+                assert.is_nil(raw:find("：", 1, true), string.format("[%s] full-width colon: %q", ctx_label, raw))
+            end
+        end
+
+        for _, vp in ipairs(viewports) do
+            local scr, dpi_factor = makeMockScreen(vp.w, vp.h, vp.dpi), (vp.dpi or 167) / 167
+
+            -- A. JumpPageDialog width scaling & zero-truncation at 1.0x and 1.30x + zero CJK/colon
+            for _, ts in ipairs({ 1.0, 1.30 }) do
+                local jdlg = ModalSheet.showJumpPageDialog({
+                    current_page = 5, total_pages = 120, text_scale = ts, screen = scr, auto_show = false,
+                })
+                local exp_w = math.min(math.floor(vp.w * 0.88), math.max(480, math.floor(480 * dpi_factor * ts + 0.5)))
+                assert.are.equal(exp_w, jdlg.width)
+
+                local jbb = makeTrackedBB(vp.w, vp.h)
+                jdlg:paintTo(jbb, 0, 0)
+                local jtexts = {}
+                for i = 1, #jbb.texts do jtexts[i] = jbb.texts[i].text end
+                assertZeroCjkAndColon(jtexts, vp.name .. ":JumpPageDialog@" .. ts)
+
+                local box = jdlg.box_dimen
+                for r = 1, #jdlg.content_widget.rows do
+                    local row = jdlg.content_widget.rows[r]
+                    assertRowNoOverlap(row, vp.name .. ":JumpKeypad:r" .. r .. "@" .. ts, box.x + box.w)
+                    for c = 1, #row do
+                        local btn = row[c]
+                        local pt = Theme.scaleFont(btn.font_size or 16, btn.text_scale or 1.0)
+                        local scaled_tw = math.ceil(Theme.measureText(btn.text, pt, btn.bold == true) * dpi_factor)
+                        local bw = btn.border or 1
+                        local avail = btn.dimen.w - ((bw > 0) and (2 * (bw + 2)) or 0)
+                        assert.is_true(scaled_tw <= avail, string.format(
+                            "[%s@%.2fx] JumpPageDialog %q scaled=%dpx > avail=%dpx", vp.name, ts, tostring(btn.text), scaled_tw, avail
+                        ))
+                    end
+                end
+                for r = 1, #jdlg.button_rows do
+                    assertRowNoOverlap(jdlg.button_rows[r], vp.name .. ":JumpBtns:r" .. r .. "@" .. ts, box.x + box.w)
+                end
+                jdlg:clearInput()
+                local ok_empty, err_empty = jdlg:confirm()
+                assert.is_false(ok_empty)
+                assertZeroCjkAndColon({ err_empty }, vp.name .. ":JumpErr@" .. ts)
+                jdlg:close()
+            end
+
+            -- B. Real ReaderChrome (bars, long-press menu, 3-Tab drawer with 4D offload) @ 1.30x
+            local chrome, rs = makeReaderChromeFixture(scr, 1.30)
+            chrome:showBars()
+            local bar_bb = makeTrackedBB(vp.w, vp.h)
+            chrome:paintTo(bar_bb, 0, 0)
+            local bar_texts = {}
+            for i = 1, #bar_bb.texts do bar_texts[i] = bar_bb.texts[i].text end
+            assertZeroCjkAndColon(bar_texts, vp.name .. ":ReaderChrome:Bars", { "DemoSeries", "Vol 1" })
+
+            local lp_menu = chrome:showPageLongPressMenu({ auto_show = false })
+            local lp_bb = makeTrackedBB(vp.w, vp.h)
+            lp_menu:paintTo(lp_bb, 0, 0)
+            local lp_texts = { lp_menu.title }
+            for i = 1, #lp_bb.texts do lp_texts[#lp_texts + 1] = lp_bb.texts[i].text end
+            assertZeroCjkAndColon(lp_texts, vp.name .. ":ReaderChrome:LongPressMenu")
+            lp_menu:close()
+
+            local sheet = chrome:openSettingsDrawer({ tab = ReaderChrome.TAB_READING_MODE, auto_show = false })
+            local pad_x, locked_h = sheet._pad_x, nil
+            for _, tab_idx in ipairs({ ReaderChrome.TAB_READING_MODE, ReaderChrome.TAB_GENERAL, ReaderChrome.TAB_COLOR_FILTER }) do
+                chrome:selectSettingsTab(tab_idx)
+                for p = 1, sheet:getPageCount() do
+                    sheet:setPage(p)
+                    local sbb = makeTrackedBB(vp.w, vp.h)
+                    sheet:paintTo(sbb, 0, 0)
+                    locked_h = locked_h or sheet.sheet_dimen.h
+                    assert.are.equal(locked_h, sheet.sheet_dimen.h)
+
+                    local content_right = sheet.sheet_dimen.x + sheet.sheet_dimen.w - pad_x
+                    local footer_top_y = sheet.sheet_dimen.y + sheet.sheet_dimen.h - sheet._footer_h
+                    for pi = 1, #sheet.pinned_blocks do
+                        if type(sheet.pinned_blocks[pi].buttons) == "table" then
+                            assertRowNoOverlap(sheet.pinned_blocks[pi].buttons, vp.name .. ":Pinned:" .. pi, content_right)
+                        end
+                    end
+                    assertRowNoOverlap(
+                        { sheet.prev_button, sheet.page_label_button, sheet.next_button, sheet.close_button },
+                        vp.name .. ":ChromeFooter:t" .. tab_idx .. ":p" .. p, content_right
+                    )
+                    local cur_blocks = sheet:getCurrentPageBlocks()
+                    assert.is_true(#cur_blocks > 0)
+                    for bi = 1, #cur_blocks do
+                        local blk = cur_blocks[bi]
+                        assert.is_true((blk.dimen.y + blk.dimen.h) <= footer_top_y, string.format(
+                            "[%s:t%d:p%d] block %s bottom=%d > footer=%d",
+                            vp.name, tab_idx, p, tostring(blk.key or bi), blk.dimen.y + blk.dimen.h, footer_top_y
+                        ))
+                        if type(blk.buttons) == "table" then
+                            assertRowNoOverlap(blk.buttons, vp.name .. ":Row:" .. tostring(blk.key), content_right)
+                        end
+                        if type(blk.value_button) == "table" then
+                            assertButtonTextFits(blk.value_button, vp.name .. ":Opt:" .. tostring(blk.key))
+                        end
+                    end
+                    local painted = {}
+                    for i = 1, #sbb.texts do painted[i] = sbb.texts[i].text end
+                    assertZeroCjkAndColon(painted, vp.name .. ":ChromeDrawer:t" .. tab_idx .. ":p" .. p)
+                end
+            end
+            assert.is_truthy(chrome._last_offload_badge_text:find("^Server Offload: "))
+            assertZeroCjkAndColon({ chrome._last_offload_badge_text }, vp.name .. ":OffloadBadge")
+
+            local legacy_chrome, legacy_rs = makeReaderChromeFixture(scr, 1.0, {
+                server_capabilities = { eink_offload_v1 = { enabled = true, version = 1, pipeline_rev = 1 } },
+            })
+            local custom_badge = legacy_chrome:formatOffloadStatusBadge({
+                server_offload = { mode = "custom", anti_moire = "auto", dither = "preset", sharpen = "standard" },
+            }, false)
+            assert.is_truthy(custom_badge:find("Server Offload: Custom", 1, true))
+            assert.is_truthy(custom_badge:find("Legacy blur guard active", 1, true))
+            assertZeroCjkAndColon({ custom_badge }, vp.name .. ":LegacyCustomBadge")
+            sheet:close(); chrome:onCloseWidget(); rs:close(); legacy_chrome:onCloseWidget(); legacy_rs:close()
+        end
+    end)
+
+    it("[B-P2-2] handles spaced Device.model candidates, dither='preset'/custom label, and SettingsView/EinkShell onSuspend", function()
+        -- 1. main.lua candidate chain prefers sanitized Device.model with raw fallback.
+        local saved_dev_mod, MangaAlpha = package.loaded["device"], loadFreshMain()
+        local ok_main_check, main_err = pcall(function()
+            package.loaded["device"] = { model = "Kobo Aura ONE" }
+            local cfg = Storage.loadConfig(storage_opts)
+            cfg.devices["Kobo_Aura_ONE"] = { device_prefs = { theme_mode = "dark", language = "en", lockscreen_manga_cover = false } }
+            cfg.devices["Kobo Aura ONE"] = { device_prefs = { theme_mode = "light", language = "zh_CN", lockscreen_manga_cover = true } }
+            assert(Storage.saveConfig(cfg, storage_opts))
+
+            local plugin = setmetatable({ storage = Storage, storage_opts = storage_opts, theme = Theme }, { __index = MangaAlpha })
+            assert.are.equal("dark", plugin:_applySavedThemeMode())
+            assert.are.equal("en", plugin:_applySavedLanguageMode())
+            assert.is_false(plugin:isLockscreenCoverEnabled())
+
+            cfg.devices["Kobo_Aura_ONE"] = nil
+            assert(Storage.saveConfig(cfg, storage_opts))
+            assert.are.equal("light", plugin:_applySavedThemeMode())
+            assert.are.equal("zh_CN", plugin:_applySavedLanguageMode())
+            assert.is_true(plugin:isLockscreenCoverEnabled())
+        end)
+        package.loaded["device"] = saved_dev_mod
+        assert.is_true(ok_main_check, tostring(main_err))
+
+        -- 2. SettingsView VALID_DITHER accepts "preset" & OFFLOAD_MODE_LABELS maps "custom" -> "自定义" / "Custom".
+        I18n.setLanguageMode("zh_CN")
+        local ui, scr, api = makeMockUIManager(), makeMockScreen(1404, 1872, 300), makeCapableApi()
+        local sv = SettingsView:new{
+            device_id = "bp22-dev", storage_opts = storage_opts, api_client = api,
+            theme = Theme, modal_sheet = ModalSheet, ui_manager = ui, screen = scr,
+            device = { hasColorScreen = function() return false end },
+        }
+        assert.are.equal("preset", SettingsView.normalizeOffloadConfig({ dither = "preset" }).dither)
+        assert.is_true((sv:setOffloadDither("preset")))
+        assert.are.equal("preset", sv:getServerOffloadConfig().dither)
+        assert.is_true((sv:setServerOffload("custom")))
+        assert.are.equal("服务端支持 · 当前生效：自定义", sv:formatOffloadStatusText())
+        I18n.setLanguageMode("en")
+        assert.are.equal("Supported · Active: Custom", sv:formatOffloadStatusText())
+        sv:onCloseWidget()
+
+        -- 3. SettingsView:onSuspend() unschedules & flushes _reader_settings_sync; EinkShell:onSuspend() forwards it.
+        I18n.setLanguageMode("zh_CN")
+        local shell_ui = makeMockUIManager()
+        local shell = EinkShell:new{
+            device_id = "bp22-suspend-dev", storage_opts = storage_opts, api_client = api,
+            theme = Theme, widgets = Widgets, modal_sheet = ModalSheet, ui_manager = shell_ui,
+            network_mgr = { isConnected = function() return true end }, screen = scr,
+            device = { hasColorScreen = function() return false end, hasKeys = function() return true end },
+            initial_tab = "settings",
+        }
+        local esv = shell._embedded_settings
+        assert.is_true((esv:setThemeMode("dark")))
+        local rs_sync = esv._reader_settings_sync
+        local timer_cb = rs_sync._sync_timer_cb
+        assert.is_function(timer_cb)
+        assert.is_not_nil(shell_ui.scheduled[timer_cb])
+        rs_sync.cfg.devices["bp22-suspend-dev"].device_prefs.theme_mode = "light"
+        rs_sync._dirty.device = true
+
+        assert.is_nil(shell:onSuspend())
+        assert.is_nil(rs_sync._sync_timer_cb)
+        assert.is_nil(shell_ui.scheduled[timer_cb])
+        assert.are.equal("light", Storage.loadConfig(storage_opts).devices["bp22-suspend-dev"].device_prefs.theme_mode)
+        shell:onCloseWidget()
     end)
 end)

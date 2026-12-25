@@ -193,6 +193,17 @@ local function evalFlag(flag, self)
     return flag == true
 end
 
+local function isRotationAllowed(cfg, self)
+    if cfg.allow_rotation == nil then
+        return true
+    end
+    if type(cfg.allow_rotation) == "function" then
+        local ok, res = pcall(cfg.allow_rotation, self)
+        return ok and res ~= false and res ~= nil
+    end
+    return cfg.allow_rotation ~= false
+end
+
 -- Binds the 8 standard KOReader remote-control event handlers onto a widget while
 -- preserving any pre-existing handlers for backward compatibility when disabled.
 function RemoteControl.bindView(widget, spec)
@@ -300,13 +311,20 @@ function RemoteControl.bindView(widget, spec)
     widget.onFullRefresh = function(self)
         if evalFlag(cfg.block_passthrough, self) then return true end
         if not evalFlag(cfg.is_enabled, self) then return callPrev("onFullRefresh", self) end
+        local handled = false
         if type(cfg.on_full_refresh) == "function" then
-            cfg.on_full_refresh(self)
+            handled = (cfg.on_full_refresh(self) == true)
         end
-        local ui_mgr = resolveUIManager(self, cfg)
-        local set_dirty = getMethod(ui_mgr, "setDirty")
-        if set_dirty then
-            set_dirty(ui_mgr, self, "full")
+        if not handled then
+            local ui_mgr = resolveUIManager(self, cfg)
+            local set_dirty = getMethod(ui_mgr, "setDirty")
+            if set_dirty then
+                if type(self.dithered) == "boolean" then
+                    set_dirty(ui_mgr, self, "full", nil, self.dithered)
+                else
+                    set_dirty(ui_mgr, self, "full")
+                end
+            end
         end
         return true
     end
@@ -314,19 +332,25 @@ function RemoteControl.bindView(widget, spec)
     widget.onSetRotationMode = function(self, mode)
         if evalFlag(cfg.block_passthrough, self) then return true end
         if not evalFlag(cfg.is_enabled, self) then return callPrev("onSetRotationMode", self, mode) end
+        if not isRotationAllowed(cfg, self) then return true end
         return applyRotationMode(self, tonumber(mode))
     end
 
-    widget.onIterateRotation = function(self)
+    widget.onIterateRotation = function(self, ccw)
         if evalFlag(cfg.block_passthrough, self) then return true end
-        if not evalFlag(cfg.is_enabled, self) then return callPrev("onIterateRotation", self) end
+        if not evalFlag(cfg.is_enabled, self) then return callPrev("onIterateRotation", self, ccw) end
+        if not isRotationAllowed(cfg, self) then return true end
         local cur = readCurrentRotation(resolveScreen(self, cfg))
-        return applyRotationMode(self, (cur + 1) % 4)
+        local is_ccw = (ccw == true) or (tonumber(ccw) == 1)
+            or (type(ccw) == "string" and string.lower(ccw) == "ccw")
+        local step = is_ccw and 3 or 1
+        return applyRotationMode(self, (cur + step) % 4)
     end
 
     widget.onSwapRotation = function(self)
         if evalFlag(cfg.block_passthrough, self) then return true end
         if not evalFlag(cfg.is_enabled, self) then return callPrev("onSwapRotation", self) end
+        if not isRotationAllowed(cfg, self) then return true end
         local cur = readCurrentRotation(resolveScreen(self, cfg))
         local target
         if cur == 0 then
@@ -344,6 +368,7 @@ function RemoteControl.bindView(widget, spec)
     widget.onInvertRotation = function(self)
         if evalFlag(cfg.block_passthrough, self) then return true end
         if not evalFlag(cfg.is_enabled, self) then return callPrev("onInvertRotation", self) end
+        if not isRotationAllowed(cfg, self) then return true end
         local cur = readCurrentRotation(resolveScreen(self, cfg))
         return applyRotationMode(self, (cur + 2) % 4)
     end
