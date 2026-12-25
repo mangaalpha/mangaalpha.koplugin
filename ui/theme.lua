@@ -47,10 +47,11 @@ local function safeRequire(mod_name)
 end
 Theme.safeRequire = safeRequire
 
-local gettext_mod = safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
+local I18n = safeRequire("ui.i18n") or safeRequire("ui/i18n")
+local _ = (type(I18n) == "table" and type(I18n.t) == "function") and I18n.t or function(s)
     return s
 end
+Theme.tr = _
 
 local Blitbuffer = safeRequire("ffi/blitbuffer")
 local KoGeom = safeRequire("ui/geometry")
@@ -876,6 +877,8 @@ end
 function Theme.surface(screen)
     return pickPolarityColor(Theme.getPolarity(screen).sw_dark_ui, Theme.BLACK, Theme.WHITE)
 end
+
+Theme.getSurface = Theme.surface
 
 function Theme.ink(screen)
     return pickPolarityColor(Theme.getPolarity(screen).sw_dark_ui, Theme.WHITE, Theme.BLACK)

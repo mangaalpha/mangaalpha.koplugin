@@ -717,31 +717,37 @@ function DiagLogger:_resolveApiClient(override_client)
 end
 
 function DiagLogger:_resolveDeviceId(opts)
+    local raw = nil
     if opts then
         local direct = opts.deviceId or opts.device_id
         if type(direct) == "string" and direct ~= "" then
-            return direct
+            raw = direct
         end
     end
-    if type(self._device_id) == "string" and self._device_id ~= "" then
-        return self._device_id
+    if raw == nil and type(self._device_id) == "string" and self._device_id ~= "" then
+        raw = self._device_id
     end
-    if type(self._device_id_provider) == "function" then
+    if raw == nil and type(self._device_id_provider) == "function" then
         local ok, provided = pcall(self._device_id_provider)
         if ok and type(provided) == "string" and provided ~= "" then
-            return provided
+            raw = provided
         end
     end
-    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+    if raw == nil and type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
         local ok_id, setting_id = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
         if ok_id and type(setting_id) == "string" and setting_id ~= "" then
-            return setting_id
+            raw = setting_id
         end
     end
-    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
-        return DEVICE_ID
+    if raw == nil and type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        raw = DEVICE_ID
     end
-    return "unknown-device"
+    local OffloadClient = safeRequire("reader/offload_client") or safeRequire("reader.offload_client")
+    if type(OffloadClient) == "table" and type(OffloadClient.sanitizeDeviceId) == "function" then
+        local clean = OffloadClient.sanitizeDeviceId(raw, "unknown-device")
+        return clean
+    end
+    return raw or "unknown-device"
 end
 
 -- Mandatory case-insensitive redaction; never trust KOReader socketutil.redact_headers.

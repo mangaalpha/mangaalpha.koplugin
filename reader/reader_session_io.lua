@@ -218,13 +218,26 @@ function Methods:_putRawCache(book_id, page_num, bytes, meta, bypass_low_bw, key
             used_bypass = true
         end
     end
+    local stored_meta = type(meta) == "table" and meta or {}
+    if stored_meta.offload_applied == nil then
+        local is_offload_key = (type(key_or_plan) == "table" and key_or_plan.enabled == true)
+            or (type(key) == "string" and key:find(":eink:", 1, true) ~= nil)
+        if is_offload_key and stored_meta.offload_fallback ~= true then
+            local copied = {}
+            for k, v in pairs(stored_meta) do
+                copied[k] = v
+            end
+            copied.offload_applied = true
+            stored_meta = copied
+        end
+    end
     self.raw_cache[key] = {
         key = key,
         book_id = tostring(book_id),
         page = tonumber(page_num) or 0,
         bytes = bytes,
         size = size,
-        meta = meta or {},
+        meta = stored_meta,
         bypass_low_bw = used_bypass == true,
         last_used = self._cache_tick,
     }
@@ -801,7 +814,7 @@ function Methods:_buildDecodeOpts(slot, item, meta)
 end
 
 function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta, book_id, rkey)
-    if not slot or not slot.lazy_probe or not item
+    if not slot or not item
         or (item.width and item.width > 0 and item.height and item.height > 0) then
         return false
     end
@@ -841,13 +854,21 @@ function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta, book_id, rk
     local metrics = self:getScreenMetrics()
     local deps = IO.getDeps(self)
     local sr = deps.StreamReader
+    local spread_min = (type(sr) == "table" and tonumber(sr.SPREAD_ASPECT_THRESHOLD)) or 1.15
+    if (pw / ph) >= spread_min then
+        slot.is_wide = true
+    end
     local needs_rebuild = RenderSlots.shouldRebuildAfterLazyProbe(slot, pw, ph, eff, metrics, {
-        spread_aspect_threshold = type(sr) == "table" and sr.SPREAD_ASPECT_THRESHOLD or nil,
+        spread_aspect_threshold = spread_min,
         spread_max_aspect = type(sr) == "table" and sr.SPREAD_MAX_ASPECT or nil,
         tall_strip_step_ratio = type(sr) == "table" and sr.TALL_STRIP_STEP_RATIO or nil,
     })
 
+    local bid = book_id or self:getBookId()
+    local cur_gen = self:getRenderProfileGen()
     if needs_rebuild then
+        local old_sk = RenderSlots.slotItemCacheKey(slot, item)
+        self:_freeStashEntry(self:_makeStashKey(bid, old_sk, cur_gen))
         local anchor_page = item.page
         if slot.kind == "dual" and type(slot.items) == "table" and slot.items[1] and slot.items[1].page
             and self._last_nav_dir ~= -1 then
@@ -855,16 +876,24 @@ function Methods:_maybeLazyProbeAndReanchor(slot, item, bytes, meta, book_id, rk
         end
         local prefer_second = (self._last_nav_dir == -1)
         self:rebuildSlots(anchor_page, prefer_second)
+        local new_slot = self:getCurrentSlot()
+        local new_prof = new_slot and self:_buildRenderProfile(new_slot, "interactive", item.page, nil) or nil
+        if rkey and (not new_prof or new_prof.raw_cache_key ~= rkey) then
+            self:_deleteRawCacheEntry(bid, item.page, rkey)
+        end
         return true
     end
 
-    local bid = book_id or self:getBookId()
+    -- R3: Cold wide page under rotate_wide_pages (or changed offload geometry): invalidate stale
+    -- unrotated raw_cache & decoded_stash and trigger one clean oriented refetch without looping.
     local next_prof = self:_buildRenderProfile(slot, "interactive", item.page, item)
     if next_prof and next_prof.raw_cache_key and rkey and next_prof.raw_cache_key ~= rkey then
         self._lazy_probe_refetched = self._lazy_probe_refetched or {}
-        local refetch_key = tostring(bid) .. ":" .. tostring(item.page)
+        local refetch_key = tostring(bid) .. ":" .. tostring(item.page) .. ":" .. tostring(next_prof.raw_cache_key)
         if not self._lazy_probe_refetched[refetch_key] then
             self._lazy_probe_refetched[refetch_key] = true
+            local sk = RenderSlots.slotItemCacheKey(slot, item)
+            self:_freeStashEntry(self:_makeStashKey(bid, sk, cur_gen))
             self:_deleteRawCacheEntry(bid, item.page, rkey)
             return true
         end
@@ -920,9 +949,13 @@ function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts
     local protected = self:_getSlotProtectedKeys(book_id, slot, gen)
     self:_putDecodedStash(book_id, sk, item.page, gen, bb, OffloadClient.enrichDecodeMeta(dec_meta, decode_opts), protected)
 
-    -- Sync page 1 as lockscreen cover; when server offloaded a sliced half/strip, trigger full book cover thumbnail.
+    -- R2: Sync page 1 as lockscreen cover; when user invert_colors is on or server offloaded the frame,
+    -- never write current-page bytes (trigger clean positive full-book cover thumbnail instead).
+    local offload_active = (type(offload_plan) == "table" and offload_plan.enabled == true)
+        or (type(meta) == "table" and meta.offload_applied == true)
     if item.page == 1 then
-        if type(offload_plan) == "table" and offload_plan.is_sliced == true then
+        local eff_cov = self:getEffectiveSettings()
+        if eff_cov.invert_colors == true or offload_active then
             if self._screensaver_synced_book_id ~= book_id then
                 self:_syncScreensaverCover()
             end
@@ -933,13 +966,12 @@ function Methods:_decodeAndStashItem(book_id, slot, item, bytes, meta, gen, opts
                 fmt_ok = (not ok_sn) or (fmt ~= "unknown")
             end
             if fmt_ok then
-                self:_syncScreensaverCover({ bytes = bytes })
+                self:_syncScreensaverCover({ bytes = bytes, meta = meta })
             end
         end
     end
 
     -- opdsforcomic 0.1.5 optimization: pre-stash sibling half only when offload is off (offloaded bytes are already sliced).
-    local offload_active = (type(offload_plan) == "table" and offload_plan.enabled == true)
     local allow_sibling = (not offload_active)
         and (not self.ram_tier or self.ram_tier.stash_sibling ~= false)
         and (not opts or opts.stash_sibling ~= false)
@@ -984,6 +1016,10 @@ function Methods:_onSlotReady(slot, opts)
     local gen = self:getRenderProfileGen()
     local book_id = self:getBookId()
 
+    -- Sync widget hardware-dither flag strictly exclusive with server-side 16-level dither.
+    local want_hw_dither = (type(self._syncSlotDitherState) == "function")
+        and self:_syncSlotDitherState(slot, book_id, gen) or false
+
     -- Ghosting evaluation & dual-path flashless swipe refresh via EinkSwipeGovernor.
     local primary_bb = nil
     if slot.items and slot.items[1] then
@@ -1027,6 +1063,7 @@ function Methods:_onSlotReady(slot, opts)
             pcall(self.swipe_governor.performTurnRefresh, self.swipe_governor, {
                 widget = self,
                 need_full_refresh = need_full,
+                refresh_dither = want_hw_dither,
                 swipe_mode = eff_swipe,
                 swipe_animation = eff_swipe,
                 direction = sweep_dir,
@@ -1034,10 +1071,10 @@ function Methods:_onSlotReady(slot, opts)
                 screen_h = metrics.h,
             })
         else
-            self:_setDirty(refresh_mode)
+            self:_setDirty(refresh_mode, want_hw_dither)
         end
     else
-        self:_setDirty(refresh_mode)
+        self:_setDirty(refresh_mode, want_hw_dither)
     end
 
     if self.chrome and type(self.chrome.syncFromReader) == "function" then

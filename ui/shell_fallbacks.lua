@@ -34,6 +34,10 @@ function H.safeRequire(mod_name)
 end
 
 function H.resolveGettext()
+    local i18n = H.safeRequire("ui.i18n") or H.safeRequire("ui/i18n")
+    if type(i18n) == "table" and type(i18n.t) == "function" then
+        return i18n.t
+    end
     local gt = H.safeRequire("gettext")
     if type(gt) == "function" then
         return gt
@@ -311,13 +315,13 @@ function FallbackTheme.formatItemBadge(item)
     end
     local books_count = tonumber(item.booksCount or item.books_count)
     if books_count and books_count > 0 then
-        return string.format("%d卷", books_count)
+        return string.format(_("%d卷"), books_count)
     end
     if type(item.seriesIds) == "table" then
-        return string.format("%d部", #item.seriesIds)
+        return string.format(_("%d部"), #item.seriesIds)
     end
     if type(item.bookIds) == "table" then
-        return string.format("%d卷", #item.bookIds)
+        return string.format(_("%d卷"), #item.bookIds)
     end
     return ""
 end
@@ -786,9 +790,19 @@ function H.buildHorizontalGroup(items)
     return { _widget_kind = "HorizontalGroup", children = items }
 end
 
-function H.wrapFullScreen(inner, width, height)
+function H.wrapFullScreen(inner, width, height, screen)
+    local Theme = package.loaded["ui.theme"] or package.loaded["ui/theme"]
+        or H.safeRequire("ui.theme") or H.safeRequire("ui/theme")
+    local bg
+    if type(Theme) == "table" and type(Theme.getSurface) == "function" then
+        bg = Theme.getSurface(screen)
+    elseif type(Theme) == "table" and type(Theme.surface) == "function" then
+        bg = Theme.surface(screen)
+    else
+        local Blitbuffer = H.safeRequire("ffi/blitbuffer")
+        bg = Blitbuffer and Blitbuffer.COLOR_WHITE or "#FFFFFF"
+    end
     local FrameContainer = H.safeRequire("ui/widget/container/framecontainer")
-    local Blitbuffer = H.safeRequire("ffi/blitbuffer")
     if FrameContainer and type(FrameContainer.new) == "function" then
         return FrameContainer:new{
             width = width,
@@ -797,11 +811,11 @@ function H.wrapFullScreen(inner, width, height)
             margin = 0,
             bordersize = 0,
             radius = 0,
-            background = Blitbuffer and Blitbuffer.COLOR_WHITE or nil,
+            background = bg,
             inner,
         }
     end
-    return { _widget_kind = "RootFrame", width = width, height = height, child = inner }
+    return { _widget_kind = "RootFrame", width = width, height = height, background = bg, child = inner }
 end
 
 function H.rectContainsPoint(rect, point)

@@ -82,9 +82,11 @@ function ShellCatalogIO.attach(EinkShell, deps)
                     local prev_scale = self.text_scale
                     local prev_refresh = self.shelf_full_refresh_every
                     local prev_theme_mode = self.theme_mode
+                    local prev_lang = self.language_mode
                     local prev_page_size = self.grid_layout and self.grid_layout.page_size or nil
                     self:_loadConfigAndPrefs()
                     local theme_changed = (self.theme_mode ~= prev_theme_mode)
+                    local lang_changed = (self.language_mode ~= prev_lang)
                     if theme_changed and self._theme and type(self._theme.setThemeMode) == "function" then
                         self._theme.setThemeMode(self.theme_mode, self:_getScreen())
                     end
@@ -93,15 +95,17 @@ function ShellCatalogIO.attach(EinkShell, deps)
                         or self.text_scale ~= prev_scale
                         or self.shelf_full_refresh_every ~= prev_refresh
                     )
-                    if self.mode == "shelf" and (layout_changed or theme_changed) then
+                    if self.mode == "shelf" and (layout_changed or theme_changed or lang_changed) then
                         self:_computeGridLayout()
-                        if layout_changed then
-                            self:_freeAllCovers()
-                            self.grid = nil
+                        if layout_changed or lang_changed then
+                            if layout_changed then
+                                self:_freeAllCovers()
+                                self.grid = nil
+                            end
                             self.pager_bar = nil
                         end
                         self:_rebuildShelfUI()
-                        if theme_changed and self.active_tab == "settings"
+                        if (theme_changed or lang_changed) and self.active_tab == "settings"
                             and self._embedded_settings and type(self._embedded_settings.rebuild) == "function" then
                             self._embedded_settings:rebuild()
                         end
@@ -110,13 +114,13 @@ function ShellCatalogIO.attach(EinkShell, deps)
                             and prev_page_size ~= (self.grid_layout and self.grid_layout.page_size) then
                             self.ui_page = 1
                             self:loadCurrentTab()
-                            if theme_changed then
+                            if theme_changed or lang_changed then
                                 self:_setDirty("full")
                             end
                         else
-                            self:_setDirty(theme_changed and "full" or "ui")
+                            self:_setDirty((theme_changed or lang_changed) and "full" or "ui")
                         end
-                    elseif theme_changed then
+                    elseif theme_changed or lang_changed then
                         self:rebuild()
                         self:_setDirty("full")
                     end
@@ -199,9 +203,9 @@ function ShellCatalogIO.attach(EinkShell, deps)
             end
         end
         if badge == "" and kind == "collection" and type(raw.seriesIds) == "table" then
-            badge = string.format("%d部", #raw.seriesIds)
+            badge = string.format(_("%d部"), #raw.seriesIds)
         elseif badge == "" and kind == "readlist" and type(raw.bookIds) == "table" then
-            badge = string.format("%d卷", #raw.bookIds)
+            badge = string.format(_("%d卷"), #raw.bookIds)
         end
 
         local thumb_kind = raw.thumbnail_kind
@@ -1162,9 +1166,10 @@ function ShellCatalogIO.attach(EinkShell, deps)
         local choices = {}
         for i = 1, #EinkShell.SORT_OPTIONS do
             local opt = EinkShell.SORT_OPTIONS[i]
+            local lbl = _(opt.label)
             choices[i] = {
-                label = opt.label,
-                text = opt.label,
+                label = lbl,
+                text = lbl,
                 value = opt.key,
                 key = opt.key,
                 selected = (self.sort_key == opt.key),

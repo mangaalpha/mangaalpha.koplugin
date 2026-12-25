@@ -1143,9 +1143,17 @@ end
 
 function MonoControls.attach(Theme, gettext_fn)
     local tr = type(gettext_fn) == "function" and gettext_fn or nil
+    if not tr and type(Theme.tr) == "function" then
+        tr = Theme.tr
+    end
+    if not tr and type(Theme.safeRequire) == "function" then
+        local i18n = Theme.safeRequire("ui.i18n") or Theme.safeRequire("ui/i18n")
+        if type(i18n) == "table" and type(i18n.t) == "function" then
+            tr = i18n.t
+        end
+    end
     if not tr then
-        local gettext_mod = type(Theme.safeRequire) == "function" and Theme.safeRequire("gettext") or nil
-        tr = type(gettext_mod) == "function" and gettext_mod or function(s)
+        tr = function(s)
             return s
         end
     end

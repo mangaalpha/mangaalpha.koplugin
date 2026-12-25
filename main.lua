@@ -24,7 +24,6 @@ local InfoMessage = require("ui/widget/infomessage")
 local NetworkMgr = require("ui/network/manager")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
-local _ = require("gettext")
 
 local unpack_fn = unpack
 
@@ -44,6 +43,9 @@ local function safeRequire(mod_name)
     end
     return nil
 end
+
+local I18n = safeRequire("ui.i18n") or safeRequire("ui/i18n")
+local _ = (type(I18n) == "table" and type(I18n.t) == "function") and I18n.t or require("gettext")
 
 local function urlEncodePath(str)
     return (tostring(str):gsub("([^A-Za-z0-9%-_%.~])", function(ch)
@@ -326,25 +328,76 @@ function MangaAlpha:_applySavedThemeMode(cfg_override)
     return resolved
 end
 
-function MangaAlpha:_resolveDeviceId()
-    if type(self.device_id) == "string" and self.device_id ~= "" then
-        return self.device_id
-    end
-    local client = self.api_client or self._api_client
-    if type(client) == "table" and type(client.device_id) == "string" and client.device_id ~= "" then
-        return client.device_id
-    end
-    local settings = getReaderSettings(self, nil)
-    if type(settings) == "table" and type(settings.readSetting) == "function" then
-        local ok, setting_id = pcall(settings.readSetting, settings, "device_id")
-        if ok and type(setting_id) == "string" and setting_id ~= "" then
-            return setting_id
+function MangaAlpha:_applySavedLanguageMode(cfg_override)
+    local cfg = type(cfg_override) == "table" and cfg_override or self:_loadStoredConfig()
+    local lang = nil
+    if type(cfg) == "table" and type(cfg.devices) == "table" then
+        local candidates = {}
+        if type(self._active_shell) == "table"
+            and type(self._active_shell.device_id) == "string"
+            and self._active_shell.device_id ~= "" then
+            candidates[#candidates + 1] = self._active_shell.device_id
+        end
+        local dev_id = self:_resolveDeviceId()
+        if type(dev_id) == "string" and dev_id ~= "" then
+            candidates[#candidates + 1] = dev_id
+        end
+        local dev_mod = safeRequire("device")
+        if type(dev_mod) == "table" and type(dev_mod.model) == "string" and dev_mod.model ~= "" then
+            candidates[#candidates + 1] = dev_mod.model
+        end
+        candidates[#candidates + 1] = "default-device"
+        candidates[#candidates + 1] = "default"
+        for i = 1, #candidates do
+            local node = cfg.devices[candidates[i]]
+            if type(node) == "table" and type(node.device_prefs) == "table"
+                and type(node.device_prefs.language) == "string" and node.device_prefs.language ~= "" then
+                lang = node.device_prefs.language
+                break
+            end
         end
     end
-    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
-        return DEVICE_ID
+    local i18n_mod = I18n or safeRequire("ui.i18n") or safeRequire("ui/i18n")
+    if type(lang) == "string" and lang ~= ""
+        and type(i18n_mod) == "table" and type(i18n_mod.setLanguageMode) == "function" then
+        return i18n_mod.setLanguageMode(lang)
     end
-    return nil
+    if type(i18n_mod) == "table" and type(i18n_mod.getLanguageMode) == "function" then
+        return i18n_mod.getLanguageMode()
+    end
+    return "auto"
+end
+
+function MangaAlpha:_resolveDeviceId()
+    local raw = nil
+    if type(self.device_id) == "string" and self.device_id ~= "" then
+        raw = self.device_id
+    else
+        local client = self.api_client or self._api_client
+        if type(client) == "table" and type(client.device_id) == "string" and client.device_id ~= "" then
+            raw = client.device_id
+        else
+            local settings = getReaderSettings(self, nil)
+            if type(settings) == "table" and type(settings.readSetting) == "function" then
+                local ok, setting_id = pcall(settings.readSetting, settings, "device_id")
+                if ok and type(setting_id) == "string" and setting_id ~= "" then
+                    raw = setting_id
+                end
+            end
+            if raw == nil and type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+                raw = DEVICE_ID
+            end
+        end
+    end
+    if raw == nil then
+        return nil
+    end
+    local OffloadClient = safeRequire("reader/offload_client")
+    if type(OffloadClient) == "table" and type(OffloadClient.sanitizeDeviceId) == "function" then
+        local clean = OffloadClient.sanitizeDeviceId(raw, "default-device")
+        return clean
+    end
+    return raw
 end
 
 local function isPluginReceiver(val)
@@ -1015,10 +1068,17 @@ function MangaAlpha:syncAuthCapabilitiesAndSettings(opts)
                     local shell = this._active_shell
                     local shell_alive = type(shell) == "table" and shell._closed ~= true
                     local prev_shell_mode = shell_alive and shell.theme_mode or nil
+                    local prev_lang = (type(I18n) == "table" and type(I18n.getLanguageMode) == "function")
+                        and I18n.getLanguageMode() or nil
                     local resolved = this:_applySavedThemeMode(type(pull_data) == "table" and pull_data or nil)
+                    local resolved_lang = this:_applySavedLanguageMode(type(pull_data) == "table" and pull_data or nil)
                     if shell_alive and type(shell.applyThemeMode) == "function"
                         and (resolved ~= prev_mode or (prev_shell_mode ~= nil and resolved ~= prev_shell_mode)) then
                         pcall(shell.applyThemeMode, shell, resolved)
+                    end
+                    if shell_alive and type(shell._onLanguageChanged) == "function"
+                        and prev_lang ~= nil and resolved_lang ~= prev_lang then
+                        pcall(shell._onLanguageChanged, shell, resolved_lang)
                     end
                 end
                 if cb then cb(pull_ok, pull_data, pull_meta) end
@@ -1136,8 +1196,9 @@ function MangaAlpha:init()
     -- 0. Crash/power-loss safety net: restore any leftover host screensaver backup immediately.
     self:restoreLockscreenCover()
 
-    -- 0b. Restore saved interface theme polarity early (non-blocking).
+    -- 0b. Restore saved interface theme polarity & plugin language early (non-blocking).
     self:_applySavedThemeMode()
+    self:_applySavedLanguageMode()
 
     -- 1. Register Dispatcher hotkey/gesture action.
     self:onDispatcherRegisterActions()
@@ -1195,6 +1256,7 @@ function MangaAlpha:openBookshelf(launch_opts)
 
     local stored_cfg = self:_loadStoredConfig()
     self:_applySavedThemeMode(stored_cfg)
+    self:_applySavedLanguageMode(stored_cfg)
 
     local api_client = self:_getApiClient()
     if type(stored_cfg) == "table" and type(stored_cfg.auth) == "table" and type(api_client) == "table" then

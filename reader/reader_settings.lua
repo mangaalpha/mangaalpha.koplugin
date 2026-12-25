@@ -82,7 +82,14 @@ ReaderSettings.DEFAULTS = {
     default_layout_mode = "single",
     exit_to_native = true,
     theme_mode = "follow_host",
-    server_offload = { mode = "auto", anti_rainbow = false, custom = {} },
+    server_offload = {
+        mode = "auto",
+        anti_moire = "auto",
+        dither = "floyd16",
+        sharpen = "standard",
+        anti_rainbow = false,
+        custom = {},
+    },
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
 }

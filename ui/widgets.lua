@@ -15,11 +15,12 @@ cards), dashed cold-cover placeholder box, coalesced dirty-rect refresh schedule
 -- INVARIANT(§1.1, §1.6)
 
 local Theme = require("ui.theme")
-
-local gettext_mod = Theme.safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
-    return s
-end
+local I18n = Theme.safeRequire("ui.i18n") or Theme.safeRequire("ui/i18n")
+local _ = (type(Theme.tr) == "function" and Theme.tr)
+    or (type(I18n) == "table" and type(I18n.t) == "function" and I18n.t)
+    or function(s)
+        return s
+    end
 
 local Widgets = {}
 
@@ -973,10 +974,12 @@ function EinkPagerBar:setPage(page, total_pages)
     self.page = p
     self.total_pages = tp
 
+    self.prev_button:setText(_("上一页"))
     self.prev_button:setEnabled(p > 1)
+    self.next_button:setText(_("下一页"))
     self.next_button:setEnabled(p < tp)
     self.page_button:setEnabled(true)
-    self.page_button:setText(string.format("%s %d / %d %s", _("第"), p, tp, _("页")))
+    self.page_button:setText(string.format(_("第 %d / %d 页"), p, tp))
 end
 
 -- Guaranteed to return a non-empty button row (page_button is always focusable).

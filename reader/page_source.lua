@@ -297,6 +297,9 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
     end
 
     local profile = type(render_profile) == "table" and shallowCopy(render_profile) or {}
+    if profile.disable_offload == true then
+        profile.offload_plan = nil
+    end
     local req, req_err = self.api_client:buildPageRequest(book_id, slot_item, profile)
     if not req then
         if type(cb) == "function" then
@@ -346,6 +349,14 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
             local is_eink_req = (cur_req.eink_offload == true)
                 or (type(cur_req.url) == "string" and cur_req.url:find("[?&]eink=1", 1, false) ~= nil)
             local offload_fallback = (offload_meta.fallback == true)
+            local ops_tbl = type(offload_meta.applied_ops) == "table" and offload_meta.applied_ops or {}
+            local any_applied_op = (ops_tbl.cropped == true)
+                or (ops_tbl.rotated == true)
+                or (ops_tbl.filtered == true)
+                or (ops_tbl.fitted == true)
+                or (ops_tbl.dithered == true)
+            local offload_applied = (not offload_fallback)
+                and (is_eink_req or any_applied_op or offload_meta.offload_preset ~= nil)
             local skip_low_bw_retry = is_eink_req and (not offload_fallback)
 
             -- Automatically retry once with bypass_low_bw=true (&low_bw=0) when high-res decoding
@@ -381,6 +392,7 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
                         out_size = offload_meta.out_size,
                         offload_preset = offload_meta.offload_preset,
                         offload_fallback = offload_fallback,
+                        offload_applied = offload_applied,
                         low_bandwidth = true,
                         archive_locked = false,
                     }, retry_err or "retry_request_build_failed")
@@ -399,6 +411,7 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
                 out_size = offload_meta.out_size,
                 offload_preset = offload_meta.offload_preset,
                 offload_fallback = offload_fallback,
+                offload_applied = offload_applied,
                 low_bandwidth = low_bw,
                 archive_locked = archive_locked,
                 retried_high_res = (attempt > 1),

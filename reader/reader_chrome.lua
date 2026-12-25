@@ -30,8 +30,12 @@ local Theme = require("ui.theme")
 local ModalSheet = require("ui.modal_sheet")
 local DrawerBlocks = require("reader.reader_drawer_blocks")
 
-local gettext_mod = Theme.safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
+local ok_i18n, I18nMod = pcall(require, "ui.i18n")
+local function _(s)
+    local mod = package.loaded["ui.i18n"] or (ok_i18n and I18nMod) or nil
+    if type(mod) == "table" and type(mod.t) == "function" then
+        return mod.t(s)
+    end
     return s
 end
 
@@ -43,73 +47,102 @@ ReaderChrome.TAB_GENERAL = 1
 ReaderChrome.TAB_COLOR_FILTER = 2
 
 -- ============================================================================
--- Settings Option Tables (Strict 1:1 E-Ink Parity, Zero Pruned Webtoon/AI Items)
+-- Dynamic Settings Option Builders (Zero Module-Load Freeze, Strict 1:1 Parity)
 -- ============================================================================
 
-ReaderChrome.READING_MODE_OPTIONS = {
-    { value = "default_rtl", label = _("默认 (日漫右→左)") },
-    { value = "rtl", label = _("右向左 (RTL)") },
-    { value = "ltr", label = _("左向右 (LTR)") },
-    { value = "vertical", label = _("上下分页") },
-}
+function ReaderChrome.getReadingModeOptions()
+    return {
+        { value = "default_rtl", label = _("默认 (日漫右→左)") },
+        { value = "rtl", label = _("右向左 (RTL)") },
+        { value = "ltr", label = _("左向右 (LTR)") },
+        { value = "vertical", label = _("上下分页") },
+    }
+end
 
-ReaderChrome.SCREEN_ROTATION_OPTIONS = {
-    { value = "auto", label = _("跟随系统") },
-    { value = "portrait", label = _("竖屏") },
-    { value = "landscape", label = _("横屏") },
-    { value = "portrait_reversed", label = _("反向竖屏") },
-}
+function ReaderChrome.getScreenRotationOptions()
+    return {
+        { value = "auto", label = _("跟随系统") },
+        { value = "portrait", label = _("竖屏") },
+        { value = "landscape", label = _("横屏") },
+        { value = "portrait_reversed", label = _("反向竖屏") },
+    }
+end
 
-ReaderChrome.SCALE_TYPE_OPTIONS = {
-    { value = "fit_screen", label = _("适应屏幕") },
-    { value = "fit_width", label = _("适应宽度") },
-    { value = "fit_height", label = _("适应高度") },
-    { value = "original", label = _("原始尺寸") },
-}
+function ReaderChrome.getScaleTypeOptions()
+    return {
+        { value = "fit_screen", label = _("适应屏幕") },
+        { value = "fit_width", label = _("适应宽度") },
+        { value = "fit_height", label = _("适应高度") },
+        { value = "original", label = _("原始尺寸") },
+    }
+end
 
-ReaderChrome.ZOOM_START_OPTIONS = {
-    { value = "auto", label = _("自动") },
-    { value = "left", label = _("左侧") },
-    { value = "right", label = _("右侧") },
-    { value = "center", label = _("居中") },
-}
+function ReaderChrome.getZoomStartOptions()
+    return {
+        { value = "auto", label = _("自动") },
+        { value = "left", label = _("左侧") },
+        { value = "right", label = _("右侧") },
+        { value = "center", label = _("居中") },
+    }
+end
 
-ReaderChrome.DUAL_PAGE_OPTIONS = {
-    { value = "off", label = _("关闭") },
-    { value = "landscape_auto", label = _("横屏自动") },
-    { value = "always", label = _("始终开启") },
-}
+function ReaderChrome.getDualPageOptions()
+    return {
+        { value = "off", label = _("关闭") },
+        { value = "landscape_auto", label = _("横屏自动") },
+        { value = "always", label = _("始终开启") },
+    }
+end
 
-ReaderChrome.TAP_ZONE_SCHEME_OPTIONS = {
-    { value = "default_lr", label = _("标准三区") },
-    { value = "kindle", label = _("Kindle 式") },
-    { value = "l_shape", label = _("L 形单手") },
-    { value = "edge", label = _("仅边缘翻页") },
-    { value = "off", label = _("关闭点击翻页") },
-}
+function ReaderChrome.getTapZoneSchemeOptions()
+    return {
+        { value = "default_lr", label = _("标准三区") },
+        { value = "kindle", label = _("Kindle 式") },
+        { value = "l_shape", label = _("L 形单手") },
+        { value = "edge", label = _("仅边缘翻页") },
+        { value = "off", label = _("关闭点击翻页") },
+    }
+end
 
-ReaderChrome.TAP_ZONE_INVERT_OPTIONS = {
-    { value = "none", label = _("不翻转") },
-    { value = "horizontal", label = _("水平翻转") },
-    { value = "vertical", label = _("垂直翻转") },
-    { value = "both", label = _("水平+垂直") },
-}
+function ReaderChrome.getTapZoneInvertOptions()
+    return {
+        { value = "none", label = _("不翻转") },
+        { value = "horizontal", label = _("水平翻转") },
+        { value = "vertical", label = _("垂直翻转") },
+        { value = "both", label = _("水平+垂直") },
+    }
+end
 
-ReaderChrome.FULL_REFRESH_POLICY_OPTIONS = {
-    { value = "smart_ghosting", label = _("智能感知 24×32") },
-    { value = "every_1", label = _("每1页") },
-    { value = "every_3", label = _("每3页") },
-    { value = "every_5", label = _("每5页") },
-    { value = "every_10", label = _("每10页") },
-    { value = "follow_koreader", label = _("跟随 KOReader") },
-}
+function ReaderChrome.getFullRefreshPolicyOptions()
+    return {
+        { value = "smart_ghosting", label = _("智能感知 24×32") },
+        { value = "every_1", label = _("每1页") },
+        { value = "every_3", label = _("每3页") },
+        { value = "every_5", label = _("每5页") },
+        { value = "every_10", label = _("每10页") },
+        { value = "follow_koreader", label = _("跟随 KOReader") },
+    }
+end
 
-ReaderChrome.SWIPE_ANIMATION_OPTIONS = {
-    { value = "off", label = _("关") },
-    { value = "fast", label = _("快 6步") },
-    { value = "standard", label = _("标准 12步") },
-    { value = "slow", label = _("慢 20步") },
-}
+function ReaderChrome.getSwipeAnimationOptions()
+    return {
+        { value = "off", label = _("关") },
+        { value = "fast", label = _("快 6步") },
+        { value = "standard", label = _("标准 12步") },
+        { value = "slow", label = _("慢 20步") },
+    }
+end
+
+-- Backward-compatible table exports (UI rendering always calls dynamic get*Options() above).
+ReaderChrome.READING_MODE_OPTIONS = ReaderChrome.getReadingModeOptions()
+ReaderChrome.SCREEN_ROTATION_OPTIONS = ReaderChrome.getScreenRotationOptions()
+ReaderChrome.SCALE_TYPE_OPTIONS = ReaderChrome.getScaleTypeOptions()
+ReaderChrome.ZOOM_START_OPTIONS = ReaderChrome.getZoomStartOptions()
+ReaderChrome.DUAL_PAGE_OPTIONS = ReaderChrome.getDualPageOptions()
+ReaderChrome.TAP_ZONE_SCHEME_OPTIONS = ReaderChrome.getTapZoneSchemeOptions()
+ReaderChrome.TAP_ZONE_INVERT_OPTIONS = ReaderChrome.getTapZoneInvertOptions()
+ReaderChrome.FULL_REFRESH_POLICY_OPTIONS = ReaderChrome.getFullRefreshPolicyOptions()
+ReaderChrome.SWIPE_ANIMATION_OPTIONS = ReaderChrome.getSwipeAnimationOptions()
 
 -- ============================================================================
 -- Helper Namespace (keeps upvalues well under LuaJIT 60-upvalue limit, §1.6)
@@ -545,7 +578,7 @@ function Chrome:_buildJumpBar(eff)
     }
     local page_btn = Theme.MonoButton:new{
         id = "page_indicator",
-        text = string.format("%s %s %s", _("第"), ReaderChrome.formatPageBadge(slot or cur_page, total_pages), _("页")),
+        text = string.format(_("第 %s 页"), ReaderChrome.formatPageBadge(slot or cur_page, total_pages)),
         height = btn_h,
         font_size = 15,
         bold = true,
@@ -616,7 +649,7 @@ function Chrome:_cycleScreenRotation()
     elseif cur_rot == "portrait_inverted" then
         cur_rot = "portrait_reversed"
     end
-    local next_rot = H.nextOptionValue(ReaderChrome.SCREEN_ROTATION_OPTIONS, cur_rot)
+    local next_rot = H.nextOptionValue(ReaderChrome.getScreenRotationOptions(), cur_rot)
     self:_applySettingValue(scope, "screen_rotation", next_rot, true)
 end
 

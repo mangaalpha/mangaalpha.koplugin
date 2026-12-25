@@ -30,8 +30,12 @@ local function safeRequire(mod_name)
     return nil
 end
 
-local gettext_mod = safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
+local ok_i18n, I18nMod = pcall(require, "ui.i18n")
+local function _(s)
+    local mod = package.loaded["ui.i18n"] or (ok_i18n and I18nMod) or nil
+    if type(mod) == "table" and type(mod.t) == "function" then
+        return mod.t(s)
+    end
     return s
 end
 

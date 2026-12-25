@@ -25,9 +25,35 @@ local Storage = require("storage")
 local RenderSlots = require("reader.render_slots")
 local OffloadClient = require("reader.offload_client")
 
-local gettext_mod = Theme.safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
+local ok_i18n, I18nMod = pcall(require, "ui.i18n")
+local function _(s)
+    local mod = package.loaded["ui.i18n"] or (ok_i18n and I18nMod) or nil
+    if type(mod) == "table" and type(mod.t) == "function" then
+        return mod.t(s)
+    end
     return s
+end
+
+local function isOffloadMeta(meta)
+    if type(meta) ~= "table" then
+        return false
+    end
+    if meta.offload_applied == true then
+        return true
+    end
+    if meta.offload_fallback == true then
+        return false
+    end
+    if type(meta.offload_preset) == "string" and meta.offload_preset ~= "" then
+        return true
+    end
+    local ops = meta.applied_ops
+    if type(ops) == "table"
+        and (ops.cropped == true or ops.rotated == true or ops.filtered == true
+            or ops.fitted == true or ops.dithered == true) then
+        return true
+    end
+    return false
 end
 
 local ReaderProgressAndCovers = {}
@@ -152,6 +178,7 @@ function Methods:_setSlotError(raw_err)
 end
 
 -- Sync active manga cover for suspend lockscreen without polluting host lastfile.
+-- R2: Under user invert_colors or server-offloaded frames, ignore raw page bytes and fall back to positive thumbnail.
 function Methods:_syncScreensaverCover(opts)
     local eff = self:getEffectiveSettings()
     if eff.lockscreen_manga_cover == false then
@@ -160,6 +187,12 @@ function Methods:_syncScreensaverCover(opts)
     local cur_book_id = self:getBookId()
     local cur_series_id = self:getSeriesId()
     local raw_bytes = type(opts) == "table" and opts.bytes or nil
+    local opt_meta = type(opts) == "table" and opts.meta or nil
+    local offload_applied = (type(opts) == "table" and opts.offload_applied == true)
+        or isOffloadMeta(opt_meta)
+    if eff.invert_colors == true or offload_applied then
+        raw_bytes = nil
+    end
     if cur_book_id == "" and not (type(raw_bytes) == "string" and #raw_bytes > 0) then
         return false
     end
@@ -415,14 +448,16 @@ function Methods:setCurrentPageAsCover(cb)
         end)
     end
 
+    -- R1: Never upload server-offloaded/grayscale/dithered cache as book cover; fetch clean original bytes instead.
     local cached = self:_getRawCache(book_id, page_num)
-    if cached and type(cached.bytes) == "string" and #cached.bytes > 0 then
+    if cached and type(cached.bytes) == "string" and #cached.bytes > 0
+        and not isOffloadMeta(cached.meta) then
         uploadBytes(cached.bytes)
         return true
     end
     if self.page_source and type(self.page_source.fetchSlotBytes) == "function" then
         self.page_source:fetchSlotBytes(book_id, { page = page_num, lane = "interactive" },
-            { lane = "interactive", bypass_low_bw = true }, function(ok, bytes, _meta, err)
+            { lane = "interactive", bypass_low_bw = true, disable_offload = true }, function(ok, bytes, _meta, err)
                 if not ok or type(bytes) ~= "string" then
                     if type(cb) == "function" then
                         cb(false, err or "fetch_cover_bytes_failed")

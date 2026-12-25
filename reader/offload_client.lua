@@ -26,9 +26,12 @@ protocol client:
 
 local OffloadClient = {}
 
--- Locked constants (to be registered in docs/DECISIONS.md AT-14).
+-- Locked constants (registered in docs/DECISIONS.md AT-14).
 OffloadClient.DEVICE_ID_MAX_LEN = 64
 OffloadClient.MODES = { "auto", "crisp_bw", "balanced", "fast", "custom", "off" }
+OffloadClient.ANTI_MOIRE_MODES = { "auto", "pure", "strong", "off" }
+OffloadClient.DITHER_MODES = { "floyd16", "atkinson16", "bayer16", "none", "preset" }
+OffloadClient.SHARPEN_MODES = { "standard", "soft", "strong", "off" }
 
 local DEFAULT_MAX_EDGE = 3200
 local DEFAULT_MAX_PIXELS = 40000000
@@ -54,15 +57,41 @@ local VALID_PRESETS = {
 
 local VALID_RESAMPLERS = {
     catmullrom = true,
+    bicubic = true,
     mitchell = true,
     lanczos3 = true,
+    spline36 = true,
     area = true,
+    bilinear = true,
 }
 
 local VALID_DITHERS = {
     none = true,
     floyd16 = true,
+    atkinson16 = true,
     bayer16 = true,
+}
+
+local VALID_CONFIG_DITHERS = {
+    none = true,
+    floyd16 = true,
+    atkinson16 = true,
+    bayer16 = true,
+    preset = true,
+}
+
+local VALID_ANTI_MOIRE = {
+    auto = true,
+    pure = true,
+    strong = true,
+    off = true,
+}
+
+local VALID_SHARPEN = {
+    standard = true,
+    soft = true,
+    strong = true,
+    off = true,
 }
 
 local VALID_FORMATS = {
@@ -298,11 +327,13 @@ function OffloadClient.parseCapabilities(caps_tbl)
     local eov1 = type(caps.eink_offload_v1) == "table" and caps.eink_offload_v1 or nil
     local ver = eov1 and tonumber(eov1.version) or 0
     local offload_enabled = (eov1 ~= nil and eov1.enabled == true and ver == 1)
+    local raw_rev = eov1 and tonumber(eov1.pipeline_rev) or nil
+    local pipeline_rev = (raw_rev and raw_rev >= 1) and math.floor(raw_rev) or 1
 
     local presets, presets_set = copyStringArray(eov1 and eov1.presets)
     local ops, ops_set = copyStringArray(eov1 and eov1.ops)
-    local dithers = copyStringArray(eov1 and eov1.dithers)
-    local resamplers = copyStringArray(eov1 and eov1.resamplers)
+    local dithers, dithers_set = copyStringArray(eov1 and eov1.dithers)
+    local resamplers, resamplers_set = copyStringArray(eov1 and eov1.resamplers)
     local formats = copyStringArray(eov1 and eov1.formats)
     local endpoints = copyStringArray(eov1 and eov1.endpoints)
     local applied_ops_tokens = copyStringArray(eov1 and eov1.applied_ops_tokens)
@@ -325,12 +356,15 @@ function OffloadClient.parseCapabilities(caps_tbl)
         koreader_settings = (caps.koreader_settings == true),
         offload_enabled = offload_enabled,
         version = ver,
+        pipeline_rev = pipeline_rev,
         presets = presets,
         presets_set = presets_set,
         ops = ops,
         ops_set = ops_set,
         dithers = dithers,
+        dithers_set = dithers_set,
         resamplers = resamplers,
+        resamplers_set = resamplers_set,
         formats = formats,
         endpoints = endpoints,
         applied_ops_tokens = applied_ops_tokens,
@@ -432,17 +466,39 @@ function OffloadClient.stripLocalOnlyFields(tbl, depth)
     return out
 end
 
---- Normalize device `server_offload` setting into `{ mode, anti_rainbow, custom }`.
+--- Normalize device `server_offload` setting into
+-- `{ mode, anti_moire, dither, sharpen, anti_rainbow, custom }` (auto-migrating v0.2.0 saves).
 function OffloadClient.normalizeOffloadConfig(raw)
     if raw == false then
-        return { mode = "off", anti_rainbow = false, custom = {} }
+        return {
+            mode = "off",
+            anti_moire = "auto",
+            dither = "floyd16",
+            sharpen = "standard",
+            anti_rainbow = false,
+            custom = {},
+        }
     end
     if type(raw) == "string" then
         local m = VALID_MODES[raw] and raw or "auto"
-        return { mode = m, anti_rainbow = false, custom = {} }
+        return {
+            mode = m,
+            anti_moire = "auto",
+            dither = "floyd16",
+            sharpen = "standard",
+            anti_rainbow = false,
+            custom = {},
+        }
     end
     if type(raw) ~= "table" then
-        return { mode = "auto", anti_rainbow = false, custom = {} }
+        return {
+            mode = "auto",
+            anti_moire = "auto",
+            dither = "floyd16",
+            sharpen = "standard",
+            anti_rainbow = false,
+            custom = {},
+        }
     end
     local mode = "auto"
     if type(raw.mode) == "string" and VALID_MODES[raw.mode] then
@@ -450,9 +506,18 @@ function OffloadClient.normalizeOffloadConfig(raw)
     elseif raw.enabled == false then
         mode = "off"
     end
+    local anti_moire = (type(raw.anti_moire) == "string" and VALID_ANTI_MOIRE[raw.anti_moire])
+        and raw.anti_moire or "auto"
+    local dither = (type(raw.dither) == "string" and VALID_CONFIG_DITHERS[raw.dither])
+        and raw.dither or "floyd16"
+    local sharpen = (type(raw.sharpen) == "string" and VALID_SHARPEN[raw.sharpen])
+        and raw.sharpen or "standard"
     local custom = type(raw.custom) == "table" and deepCopy(raw.custom) or {}
     return {
         mode = mode,
+        anti_moire = anti_moire,
+        dither = dither,
+        sharpen = sharpen,
         anti_rainbow = (raw.anti_rainbow == true),
         custom = custom,
     }
@@ -527,6 +592,10 @@ local function applyCustomQueryParams(query, custom)
     if descreen ~= nil then
         query.descreen = clampInt(descreen, 0, 100)
     end
+    if custom.descreen_adaptive ~= nil then
+        query.descreen_adaptive = (custom.descreen_adaptive == true or tonumber(custom.descreen_adaptive) == 1)
+            and 1 or 0
+    end
     if type(custom.resample) == "string" and VALID_RESAMPLERS[custom.resample] then
         query.resample = custom.resample
     end
@@ -562,7 +631,80 @@ local function applyCustomQueryParams(query, custom)
     end
 end
 
---- Build per-slot server offload plan (`enabled`, `preset`, `query`, `cache_sig`, `is_sliced`).
+-- Apply 3A legacy-server antiblur fallback & 4B four-axis (anti_moire / dither / sharpen) mapping.
+local function applySpatialAndDitherParams(query, offload_cfg, caps, pipeline_rev)
+    local anti_moire = offload_cfg.anti_moire or "auto"
+    local sharpen = offload_cfg.sharpen or "standard"
+    local dither = offload_cfg.dither or "floyd16"
+    local dithers_set = type(caps.dithers_set) == "table" and caps.dithers_set or {}
+    local resamplers_set = type(caps.resamplers_set) == "table" and caps.resamplers_set or {}
+
+    if pipeline_rev < 2 then
+        -- 3A legacy v4.9.0 server guard: bypass preFactor*descreen blur unless user explicitly wants strong descreen.
+        if anti_moire == "strong" then
+            query.resample = "mitchell"
+            query.descreen = 20
+        elseif anti_moire == "off" then
+            query.resample = "catmullrom"
+            query.descreen = 0
+        else
+            -- "auto" and "pure" both disable legacy preFactor descreen blur cleanly.
+            query.resample = "mitchell"
+            query.descreen = 0
+        end
+
+        if sharpen == "off" then
+            query.usm = 0
+        elseif sharpen == "soft" then
+            query.usm = 20
+        elseif sharpen == "strong" then
+            query.usm = 65
+        elseif query.descreen == 0 then
+            -- Avoid empty-sharpening white halos when descreen is forced off on legacy server.
+            query.usm = 0
+        end
+    else
+        -- pipeline_rev >= 2: scale-adaptive anti-moiré & full 6-kernel + Atkinson16 support.
+        if anti_moire == "auto" then
+            query.resample = "mitchell"
+            query.descreen_adaptive = 1
+            query.descreen = 25
+        elseif anti_moire == "pure" then
+            query.resample = "mitchell"
+            query.descreen = 0
+            query.usm = 0
+        elseif anti_moire == "strong" then
+            query.resample = "mitchell"
+            query.descreen_adaptive = 0
+            query.descreen = 45
+        elseif anti_moire == "off" then
+            query.resample = resamplers_set.bilinear and "bilinear" or "catmullrom"
+            query.descreen = 0
+            query.usm = 0
+        end
+
+        if sharpen == "soft" then
+            query.usm = 20
+        elseif sharpen == "strong" then
+            query.usm = 65
+        elseif sharpen == "off" then
+            query.usm = 0
+        elseif anti_moire == "pure" or anti_moire == "off" then
+            query.usm = 0
+        end
+    end
+
+    -- Monochrome / forced-grayscale 16-level server dither override (never emit grayscale dither for color frames).
+    if query.gray == 1 and dither ~= "preset" and VALID_DITHERS[dither] then
+        local eff_dither = dither
+        if eff_dither == "atkinson16" and not dithers_set.atkinson16 then
+            eff_dither = "floyd16"
+        end
+        query.dither = eff_dither
+    end
+end
+
+--- Build per-slot server offload plan (`enabled`, `preset`, `query`, `cache_sig`, `is_sliced`, `compat_antiblur_active`).
 function OffloadClient.buildSlotOffloadPlan(slot, item, eff_settings, ctx)
     local s = type(slot) == "table" and slot or {}
     local it = type(item) == "table" and item or (type(s.items) == "table" and s.items[1]) or {}
@@ -585,6 +727,7 @@ function OffloadClient.buildSlotOffloadPlan(slot, item, eff_settings, ctx)
     if caps.offload_enabled ~= true
         or offload_cfg.mode == "off"
         or it.raw == true
+        or c.disable_offload == true
         or c.force_transcode == true then
         return {
             enabled = false,
@@ -592,8 +735,15 @@ function OffloadClient.buildSlotOffloadPlan(slot, item, eff_settings, ctx)
             query = {},
             cache_sig = "",
             is_sliced = false,
+            compat_antiblur_active = false,
         }
     end
+
+    local pipeline_rev = tonumber(caps.pipeline_rev) or 1
+    if pipeline_rev < 1 then
+        pipeline_rev = 1
+    end
+    local compat_antiblur_active = (pipeline_rev < 2)
 
     local is_color_screen = (c.is_color_screen == true) or (c.is_color == true)
     local grayscale_mode = (eff.grayscale_mode == true)
@@ -702,6 +852,8 @@ function OffloadClient.buildSlotOffloadPlan(slot, item, eff_settings, ctx)
         query.invert = 1
     end
 
+    applySpatialAndDitherParams(query, offload_cfg, caps, pipeline_rev)
+
     if preset == "custom" then
         applyCustomQueryParams(query, offload_cfg.custom)
     end
@@ -720,6 +872,9 @@ function OffloadClient.buildSlotOffloadPlan(slot, item, eff_settings, ctx)
         rotate_deg = rotate_deg,
         target_w = target_w,
         target_h = target_h,
+        pipeline_rev = pipeline_rev,
+        compat_antiblur_active = compat_antiblur_active,
+        effective_dither = query.dither,
     }
 end
 
@@ -867,6 +1022,9 @@ function OffloadClient.enrichDecodeMeta(dec_meta, decode_opts)
         end
         if out.auto_crop == nil then
             out.auto_crop = (decode_opts.auto_crop == true)
+        end
+        if out.applied_ops == nil and type(decode_opts.applied_ops) == "table" then
+            out.applied_ops = deepCopy(decode_opts.applied_ops)
         end
     end
     return out

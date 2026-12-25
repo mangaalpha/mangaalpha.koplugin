@@ -22,10 +22,12 @@ local Theme = require("ui.theme")
 local BottomSheet = require("ui.bottom_sheet")
 local RemoteControl = require("remote_control")
 
-local gettext_mod = Theme.safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s)
-    return s
-end
+local I18n = Theme.safeRequire("ui.i18n") or Theme.safeRequire("ui/i18n")
+local _ = (type(Theme.tr) == "function" and Theme.tr)
+    or (type(I18n) == "table" and type(I18n.t) == "function" and I18n.t)
+    or function(s)
+        return s
+    end
 
 local ModalSheet = {}
 local H = {}
@@ -986,9 +988,11 @@ function ModalSheet.showChoiceDialog(opts)
         local target = math.max(1, math.min(tp, math.floor(tonumber(p) or 1)))
         self._choice_page = target
         self._choice_body:setBlocks(self._choice_pages[target])
+        self.prev_button:setText(_("上一页"))
         self.prev_button:setEnabled(target > 1)
+        self.next_button:setText(_("下一页"))
         self.next_button:setEnabled(target < tp)
-        self.page_info_button:setText(string.format("%s %d / %d %s", _("第"), target, tp, _("页")))
+        self.page_info_button:setText(string.format(_("第 %d / %d 页"), target, tp))
         self:_recomputeSize()
         H.syncFocusSelection(self)
         local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)

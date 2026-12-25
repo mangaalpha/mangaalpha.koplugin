@@ -31,7 +31,9 @@ local SettingsBlocks = require("ui/settings_blocks")
 local SettingsActions = require("ui/settings_actions")
 local OffloadClient = require("reader/offload_client")
 local RemoteControl = require("remote_control")
+local I18n = require("ui/i18n")
 
+local _ = I18n.t
 local Util = SettingsBlocks.Util
 local FocusManagerBase = SettingsBlocks.resolveFocusManagerBase()
 
@@ -45,15 +47,19 @@ local SettingsView = FocusManagerBase:extend{
     has_scrollbar = false,
 }
 
-local function resolvePluginVersionString()
+local function resolvePluginVersionNumber()
     local ok_meta, meta = pcall(require, "_meta")
     if ok_meta and type(meta) == "table" and type(meta.version) == "string" and meta.version ~= "" then
-        return "MangaAlpha KOReader 插件 v" .. meta.version
+        return meta.version
     end
-    return "MangaAlpha KOReader 插件 v0.2.0"
+    return "0.2.0"
 end
 
-SettingsView.PLUGIN_VERSION = resolvePluginVersionString()
+SettingsView.PLUGIN_VERSION = "MangaAlpha KOReader 插件 v" .. resolvePluginVersionNumber()
+
+function SettingsView:_formatPluginVersion()
+    return _("MangaAlpha KOReader 插件") .. " v" .. resolvePluginVersionNumber()
+end
 
 SettingsView.PAGES = { "account", "display", "plugin" }
 SettingsView.PAGE_LABELS = {
@@ -61,6 +67,10 @@ SettingsView.PAGE_LABELS = {
     display = "显示",
     plugin = "插件",
 }
+
+function SettingsView.getPageLabel(page_key)
+    return _(SettingsView.PAGE_LABELS[page_key] or page_key)
+end
 
 SettingsView.DENSITY_OPTIONS = {
     { key = "large", label = "大图 2列" },
@@ -76,9 +86,9 @@ SettingsView.TEXT_SCALE_OPTIONS = {
 
 SettingsView.REFRESH_OPTIONS = {
     { value = 0, label = "关闭" },
-    { value = 3, label = "每3页" },
-    { value = 5, label = "每5页" },
-    { value = 10, label = "每10页" },
+    { value = 3, label = "每 3 页" },
+    { value = 5, label = "每 5 页" },
+    { value = 10, label = "每 10 页" },
 }
 
 SettingsView.PROXY_MODE_OPTIONS = {
@@ -88,7 +98,7 @@ SettingsView.PROXY_MODE_OPTIONS = {
 }
 
 SettingsView.THEME_MODE_OPTIONS = {
-    { key = "follow_host", label = "跟随宿主" },
+    { key = "follow_host", label = "跟随系统" },
     { key = "light", label = "白天" },
     { key = "dark", label = "黑夜" },
 }
@@ -98,8 +108,54 @@ SettingsView.OFFLOAD_MODE_OPTIONS = {
     { key = "crisp_bw", label = "锐利黑白" },
     { key = "balanced", label = "平衡" },
     { key = "fast", label = "极速" },
-    { key = "off", label = "关闭" },
+    { key = "off", label = "关" },
 }
+
+SettingsView.OFFLOAD_ANTI_MOIRE_OPTIONS = {
+    { key = "auto", label = "智能自适应" },
+    { key = "pure", label = "纯净重采样" },
+    { key = "strong", label = "强力去网" },
+    { key = "off", label = "关" },
+}
+
+SettingsView.OFFLOAD_DITHER_OPTIONS = {
+    { key = "floyd16", label = "Floyd" },
+    { key = "atkinson16", label = "Atkinson" },
+    { key = "bayer16", label = "Bayer" },
+    { key = "none", label = "关" },
+}
+
+SettingsView.OFFLOAD_SHARPEN_OPTIONS = {
+    { key = "standard", label = "标准" },
+    { key = "soft", label = "柔和" },
+    { key = "strong", label = "增强" },
+    { key = "off", label = "关" },
+}
+
+SettingsView.LANGUAGE_OPTIONS = {
+    { key = "auto", label = "跟随系统" },
+    { key = "zh_CN", label = "简体中文" },
+    { key = "en", label = "English" },
+}
+
+local VALID_ANTI_MOIRE = { auto = true, pure = true, strong = true, off = true }
+local VALID_DITHER = { floyd16 = true, atkinson16 = true, bayer16 = true, none = true }
+local VALID_SHARPEN = { standard = true, soft = true, strong = true, off = true }
+
+function SettingsView.normalizeOffloadConfig(raw)
+    local base = OffloadClient.normalizeOffloadConfig(raw)
+    local src = type(raw) == "table" and raw or {}
+    local am = (type(src.anti_moire) == "string" and VALID_ANTI_MOIRE[src.anti_moire]) and src.anti_moire
+        or ((type(base.anti_moire) == "string" and VALID_ANTI_MOIRE[base.anti_moire]) and base.anti_moire or "auto")
+    local dt = (type(src.dither) == "string" and VALID_DITHER[src.dither]) and src.dither
+        or ((type(base.dither) == "string" and VALID_DITHER[base.dither]) and base.dither or "floyd16")
+    local sh = (type(src.sharpen) == "string" and VALID_SHARPEN[src.sharpen]) and src.sharpen
+        or ((type(base.sharpen) == "string" and VALID_SHARPEN[base.sharpen]) and base.sharpen or "standard")
+    base.anti_moire = am
+    base.dither = dt
+    base.sharpen = sh
+    return base
+end
 
 local VALID_PAGES = {
     account = true,
@@ -193,7 +249,8 @@ function SettingsView:init()
         initial_page = "account"
     end
     self.current_page = initial_page
-    self.footer_hint = "所有本机显示偏好自动原子保存，不影响其他设备。"
+    self._custom_footer_hint = self.footer_hint
+    self.footer_hint = self:_getFooterHint()
     self.status_text = nil
     self.storage_usage = self:computeStorageUsage()
 
@@ -328,26 +385,33 @@ function SettingsView:_initKeyEvents()
     self.key_events.PrevSubPage = { { pg_back_group } }
 end
 
+function SettingsView:_getFooterHint()
+    if type(self._custom_footer_hint) == "string" and self._custom_footer_hint ~= "" then
+        return self._custom_footer_hint
+    end
+    return _("所有本机显示偏好自动原子保存，不影响其他设备。")
+end
+
 function SettingsView:_resolveDeviceId()
+    local raw = nil
     if type(self.device_id) == "string" and self.device_id ~= "" then
-        return self.device_id
-    end
-    if self.api_client and type(self.api_client.device_id) == "string" and self.api_client.device_id ~= "" then
-        return self.api_client.device_id
-    end
-    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        raw = self.device_id
+    elseif self.api_client and type(self.api_client.device_id) == "string" and self.api_client.device_id ~= "" then
+        raw = self.api_client.device_id
+    elseif type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
         local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
         if ok and type(sid) == "string" and sid ~= "" then
-            return sid
+            raw = sid
         end
     end
-    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
-        return DEVICE_ID
+    if raw == nil and type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        raw = DEVICE_ID
     end
-    if type(self.device) == "table" and type(self.device.model) == "string" and self.device.model ~= "" then
-        return self.device.model
+    if raw == nil and type(self.device) == "table" and type(self.device.model) == "string" and self.device.model ~= "" then
+        raw = self.device.model
     end
-    return "default-device"
+    local clean = OffloadClient.sanitizeDeviceId(raw, "default-device")
+    return clean
 end
 
 function SettingsView:_loadConfigSafe()
@@ -409,8 +473,27 @@ function SettingsView:_extractDevicePrefs(cfg)
         and next(node.server_offload) ~= nil then
         raw_offload = node.server_offload
     end
-    prefs.server_offload = OffloadClient.normalizeOffloadConfig(raw_offload)
+    prefs.server_offload = SettingsView.normalizeOffloadConfig(raw_offload)
+    if type(raw.language) == "string" and raw.language ~= "" then
+        prefs.language = I18n.setLanguageMode(raw.language)
+    else
+        prefs.language = I18n.getLanguageMode()
+    end
     return prefs
+end
+
+function SettingsView:_isGrayscaleMode()
+    local rs = self.reader_settings or self._reader_settings_sync
+    if type(rs) == "table" and type(rs.getEffective) == "function" then
+        local ok, eff = pcall(rs.getEffective, rs)
+        if ok and type(eff) == "table" and eff.grayscale_mode ~= nil then
+            return eff.grayscale_mode == true
+        end
+    end
+    if type(self.config) == "table" and type(self.config.global) == "table" then
+        return self.config.global.grayscale_mode == true
+    end
+    return false
 end
 
 function SettingsView:_hasColorScreen()
@@ -519,12 +602,12 @@ function SettingsView:_formatAccountDisplay()
     if type(name) ~= "string" or name == "" then
         local auth = type(self.config) == "table" and type(self.config.auth) == "table" and self.config.auth or nil
         if auth and type(auth.api_key) == "string" and auth.api_key ~= "" then
-            return "已连接（API 密钥）"
+            return _("已连接（API 密钥）")
         end
-        return "未登录"
+        return _("未登录")
     end
     if self.account.is_admin == true then
-        return name .. "（管理员）"
+        return name .. _("（管理员）")
     end
     return name
 end
@@ -562,13 +645,14 @@ function SettingsView:_paginateBlocks(blocks, body_h)
                 h = math.ceil(wsz.h)
             end
         end
-        if #cur_page > 0 and (cur_h + h) > budget then
+        local gap = (#cur_page > 0) and 6 or 0
+        if #cur_page > 0 and (cur_h + gap + h) > budget then
             pages[#pages + 1] = cur_page
             cur_page = { blk }
             cur_h = h
         else
             cur_page[#cur_page + 1] = blk
-            cur_h = cur_h + h
+            cur_h = cur_h + gap + h
         end
     end
     if #cur_page > 0 then
@@ -671,16 +755,18 @@ function SettingsView:rebuild()
         local back_fn = function()
             self:onClose()
         end
+        local back_label = _("← 返回")
+        local title_label = _("设置")
         self._back_button = self.theme.MonoButton:new{
-            text = "← 返回",
+            text = back_label,
             bordersize = self.theme.BORDER_THIN,
             text_scale = ts,
             show_parent = self,
             callback = back_fn,
         }
         self._header_widget = self.theme.MonoHeader:new{
-            title = "设置",
-            left_text = "← 返回",
+            title = title_label,
+            left_text = back_label,
             left_button = self._back_button,
             on_back = back_fn,
             back_callback = back_fn,
@@ -688,7 +774,7 @@ function SettingsView:rebuild()
             text_scale = ts,
             show_parent = self,
         }
-        self:_recordText("设置")
+        self:_recordText(title_label)
     end
 
     if self.show_top_actions then
@@ -700,8 +786,8 @@ function SettingsView:rebuild()
             math.floor(48 * ts + 0.5),
             self.theme.lineHeight and (self.theme.lineHeight(self.theme.scaleFont(16, ts), true) + 18) or 0
         )
-        local search_label = "搜索漫画"
-        local exit_label = "退出 MangaAlpha"
+        local search_label = _("搜索漫画")
+        local exit_label = _("退出 MangaAlpha")
         self:_recordText(search_label)
         self:_recordText(exit_label)
         self._search_action_button = self.theme.MonoButton:new{
@@ -745,7 +831,7 @@ function SettingsView:rebuild()
     local tab_rem = view_w - base_tab_w * n_tabs
     for i = 1, n_tabs do
         local page_key = SettingsView.PAGES[i]
-        local label = SettingsView.PAGE_LABELS[page_key]
+        local label = SettingsView.getPageLabel(page_key)
         local is_active = (self.current_page == page_key)
         self:_recordText(label)
         self._tab_buttons[i] = self.theme.MonoButton:new{
@@ -786,12 +872,14 @@ function SettingsView:rebuild()
     local footer_lh = self.theme.lineHeight and self.theme.lineHeight(self.theme.scaleFont(13, ts), false)
         or math.ceil(self.theme.scaleFont(13, ts) * 1.4)
     local footer_h = footer_lh + 20 + self.theme.BORDER_THIN
+    self._footer_h = footer_h
+    self._footer_top_y = view_h - footer_h
     local body_pad_v = 24
     local chrome_h = header_h + actions_h + tab_h + footer_h + body_pad_v
     local avail_body_h = math.max(120, view_h - chrome_h)
     self._sub_pages = self:_paginateBlocks(blocks, avail_body_h)
     if #self._sub_pages > 1 then
-        local pager_reserve = math.max(46, math.floor(52 * ts))
+        local pager_reserve = math.max(46, math.floor(52 * ts)) + 6
         self._sub_pages = self:_paginateBlocks(blocks, math.max(120, avail_body_h - pager_reserve))
     end
     if self._sub_page < 1 then
@@ -803,7 +891,7 @@ function SettingsView:rebuild()
     if #self._sub_pages > 1 then
         self._sub_pager_buttons = {
             prev = self.theme.MonoButton:new{
-                text = "上一页",
+                text = _("上一页"),
                 enabled = self._sub_page > 1,
                 bordersize = self.theme.BORDER_THIN,
                 text_scale = ts,
@@ -813,7 +901,7 @@ function SettingsView:rebuild()
                 end,
             },
             next = self.theme.MonoButton:new{
-                text = "下一页",
+                text = _("下一页"),
                 enabled = self._sub_page < #self._sub_pages,
                 bordersize = self.theme.BORDER_THIN,
                 text_scale = ts,
@@ -829,6 +917,7 @@ function SettingsView:rebuild()
 
     local visible_blocks = self._sub_pages[self._sub_page] or {}
     self._visible_blocks = visible_blocks
+    self.footer_hint = self:_getFooterHint()
     self:_recordText(self.status_text or self.footer_hint)
     self[1] = Util.buildRootTree(self, visible_blocks)
     self.layout = self:getFocusLayout()
@@ -896,7 +985,7 @@ function SettingsView:setThemeMode(mode)
     cfg.display.theme_mode = mode
     local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
     if not ok then
-        self.status_text = "保存界面主题失败：" .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+        self.status_text = _("保存界面主题失败：") .. Util.sanitizeUiText(err, self.diag, cfg.auth)
         self:rebuild()
         return false, err
     end
@@ -907,7 +996,7 @@ function SettingsView:setThemeMode(mode)
     self.theme.setThemeMode(mode, self.screen)
     self.config = cfg
     self.device_prefs = self:_extractDevicePrefs(cfg)
-    self.status_text = "界面主题已切换为：" .. self.theme.getThemeModeLabel(mode)
+    self.status_text = _("界面主题已切换为：") .. self.theme.getThemeModeLabel(mode)
     self:rebuild()
     self:_markDirty("full")
     if type(self.on_theme_changed) == "function" then
@@ -926,23 +1015,23 @@ function SettingsView:getOffloadCapabilities()
 end
 
 function SettingsView:getServerOffloadConfig()
-    return OffloadClient.normalizeOffloadConfig(self.device_prefs and self.device_prefs.server_offload)
+    return SettingsView.normalizeOffloadConfig(self.device_prefs and self.device_prefs.server_offload)
 end
 
 function SettingsView:formatOffloadStatusText(caps, offload_cfg)
     local c = type(caps) == "table" and caps or self:getOffloadCapabilities()
-    local cfg = OffloadClient.normalizeOffloadConfig(offload_cfg ~= nil and offload_cfg or self:getServerOffloadConfig())
+    local cfg = SettingsView.normalizeOffloadConfig(offload_cfg ~= nil and offload_cfg or self:getServerOffloadConfig())
     if c.offload_enabled ~= true then
-        return "旧版服务端 / 未开启（本机渲染）"
+        return _("旧版服务端 / 未开启（本机渲染）")
     end
     if cfg.mode == "off" then
-        return "服务端支持 · 当前生效：关闭（本机渲染）"
+        return _("服务端支持 · 当前生效：关闭（本机渲染）")
     end
     if cfg.mode == "auto" then
-        local auto_preset = self:_hasColorScreen() and "平衡" or "锐利黑白"
-        return "服务端支持 · 当前生效：自动（" .. auto_preset .. "）"
+        local auto_preset = (self:_hasColorScreen() and not self:_isGrayscaleMode()) and _("平衡") or _("锐利黑白")
+        return I18n.f("服务端支持 · 当前生效：自动（%s）", auto_preset)
     end
-    return "服务端支持 · 当前生效：" .. (OFFLOAD_MODE_LABELS[cfg.mode] or tostring(cfg.mode))
+    return I18n.f("服务端支持 · 当前生效：%s", _(OFFLOAD_MODE_LABELS[cfg.mode] or tostring(cfg.mode)))
 end
 
 function SettingsView:isRemoteControlEnabled()
@@ -972,9 +1061,9 @@ function SettingsView:toggleInspectorServer()
     local ok, status, err = RemoteControl.toggleInspectorServer(self:_getHostUI(), self.remote_control_opts)
     self._inspector_status = status
     if ok then
-        self.status_text = "8080 远程服务：" .. RemoteControl.formatStatusText(status)
+        self.status_text = _("8080 远程服务：") .. Util.translateInspectorStatus(RemoteControl.formatStatusText(status))
     else
-        self.status_text = "切换 8080 远程服务失败：" .. Util.sanitizeUiText(err or "unavailable", self.diag, self.config.auth)
+        self.status_text = _("切换 8080 远程服务失败：") .. Util.sanitizeUiText(err or "unavailable", self.diag, self.config.auth)
     end
     self:rebuild()
     self:_markDirty("ui")
@@ -1009,9 +1098,9 @@ function SettingsView:importUsbAuth()
             self.api_client:applyAuthConfig(res.auth)
         end
         if res.removed then
-            self.status_text = "已导入 mangaalpha.txt 并销毁原文件"
+            self.status_text = _("已导入 mangaalpha.txt 并销毁原文件")
         else
-            self.status_text = "已导入 mangaalpha.txt（请手动移除原文件）"
+            self.status_text = _("已导入 mangaalpha.txt（请手动移除原文件）")
         end
         self:rebuild()
         self:_markDirty("ui")
@@ -1020,7 +1109,7 @@ function SettingsView:importUsbAuth()
         end
     else
         local reason = type(res) == "table" and res.error or "not_found"
-        self.status_text = "未找到有效配对文件（" .. Util.sanitizeUiText(reason, self.diag, self.config.auth) .. "）"
+        self.status_text = I18n.f("未找到有效配对文件（%s）", Util.sanitizeUiText(reason, self.diag, self.config.auth))
         self:rebuild()
         self:_markDirty("ui")
     end
@@ -1072,7 +1161,7 @@ function SettingsView:switchServer(cb)
 end
 
 function SettingsView:triggerFullRefresh()
-    self.status_text = "已执行全屏刷新清除残影"
+    self.status_text = _("已执行全屏刷新清除残影")
     self:rebuild()
     self:_markDirty("full")
     if type(self.on_full_refresh) == "function" then
@@ -1087,9 +1176,9 @@ function SettingsView:installNickelMenu()
     end
     local ok, err = self.launcher.installNickelMenu(self:_getLauncherOpts())
     if ok then
-        self.status_text = "已安装 Kobo NickelMenu 直达入口（重启 Kobo 后生效）"
+        self.status_text = _("已安装 Kobo NickelMenu 直达入口（重启 Kobo 后生效）")
     else
-        self.status_text = "安装 NickelMenu 入口失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+        self.status_text = _("安装 NickelMenu 入口失败：") .. Util.sanitizeUiText(err, self.diag, self.config.auth)
     end
     self:rebuild()
     self:_markDirty("ui")
@@ -1102,9 +1191,9 @@ function SettingsView:uninstallNickelMenu()
     end
     local ok, err = self.launcher.uninstallNickelMenu(self:_getLauncherOpts())
     if ok then
-        self.status_text = "已卸载 Kobo NickelMenu 直达入口"
+        self.status_text = _("已卸载 Kobo NickelMenu 直达入口")
     else
-        self.status_text = "卸载 NickelMenu 入口失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+        self.status_text = _("卸载 NickelMenu 入口失败：") .. Util.sanitizeUiText(err, self.diag, self.config.auth)
     end
     self:rebuild()
     self:_markDirty("ui")

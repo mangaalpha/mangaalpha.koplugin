@@ -967,6 +967,7 @@ function RenderSlots.buildRenderSlots(pages, settings, screen_metrics, opts)
             if not emitted_strip then
                 pushSlot({
                     kind = "single",
+                    is_wide = is_wide_1 or nil,
                     is_ultra_wide = (p1.aspect ~= nil and p1.aspect > spread_max) or nil,
                     lazy_probe = (p1.aspect == nil) or nil,
                     items = {

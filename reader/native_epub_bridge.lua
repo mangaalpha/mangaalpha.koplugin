@@ -18,6 +18,7 @@ local lfs = (ok_ko_lfs and ko_lfs) or (ok_std_lfs and std_lfs) or nil
 
 local Launcher = require("launcher")
 local Storage = require("storage")
+local OffloadClient = require("reader.offload_client")
 
 local unpack_fn = unpack
 
@@ -529,27 +530,39 @@ function NativeEpubBridge:_isClientClosed(client)
     return false
 end
 
-function NativeEpubBridge:_resolveDeviceId(session, fallback_client)
+function NativeEpubBridge:_resolveDeviceId(session, fallback_client, auth_hint)
+    local raw_id = nil
     if type(session) == "table" and type(session.device_id) == "string" and session.device_id ~= "" then
-        return session.device_id
-    end
-    if type(fallback_client) == "table" and type(fallback_client.device_id) == "string"
+        raw_id = session.device_id
+    elseif type(fallback_client) == "table" and type(fallback_client.device_id) == "string"
         and fallback_client.device_id ~= "" then
-        return fallback_client.device_id
-    end
-    if type(self.device_id) == "string" and self.device_id ~= "" then
-        return self.device_id
-    end
-    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        raw_id = fallback_client.device_id
+    elseif type(self.device_id) == "string" and self.device_id ~= "" then
+        raw_id = self.device_id
+    elseif type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
         local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
         if ok and type(sid) == "string" and sid ~= "" then
-            return sid
+            raw_id = sid
         end
     end
-    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
-        return DEVICE_ID
+    if not raw_id and type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        raw_id = DEVICE_ID
     end
-    return nil
+    local persisted_id = (type(auth_hint) == "table" and type(auth_hint.device_id) == "string"
+        and auth_hint.device_id ~= "") and auth_hint.device_id or nil
+    if not persisted_id then
+        local storage = (type(session) == "table" and session.storage) or self.storage
+        local storage_opts = (type(session) == "table" and session.storage_opts) or self.storage_opts
+        if storage and type(storage.loadConfig) == "function" then
+            local ok_cfg, cfg = pcall(storage.loadConfig, storage_opts)
+            if ok_cfg and type(cfg) == "table" and type(cfg.auth) == "table"
+                and type(cfg.auth.device_id) == "string" and cfg.auth.device_id ~= "" then
+                persisted_id = cfg.auth.device_id
+            end
+        end
+    end
+    local clean_id = OffloadClient.sanitizeDeviceId(raw_id, persisted_id)
+    return clean_id
 end
 
 function NativeEpubBridge:_createDedicatedApiClient(session, fallback_client)
@@ -584,7 +597,7 @@ function NativeEpubBridge:_createDedicatedApiClient(session, fallback_client)
         api_key = api_key,
         insecure_tls = insecure_tls,
         custom_cafile = custom_cafile,
-        device_id = self:_resolveDeviceId(session, fallback_client),
+        device_id = self:_resolveDeviceId(session, fallback_client, auth),
         storage = storage,
         storage_opts = storage_opts,
         diag_logger = diag_logger,

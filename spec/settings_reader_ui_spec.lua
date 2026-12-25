@@ -1109,17 +1109,20 @@ describe("MangaReader night canvas, 5-mode invertRect, RemoteControl & Chrome of
         assert.are.equal(Theme.BLACK, bb_status.rects[1].color)
         assert.are.equal(Theme.WHITE, bb_status.texts[1].opts.fg)
 
-        -- Tab 2 Color Filter: compact read-only offload badge at top of presets_row (preserves 6 blocks & focus!)
+        -- Tab 2 Color Filter: interactive 4D offload block group at top + local levels/invert blocks
         local sheet_bw = reader_bw.chrome:openSettingsDrawer({ tab = ReaderChrome.TAB_COLOR_FILTER, auto_show = false })
-        assert.are.equal(6, #sheet_bw.blocks)
-        assert.are.equal("服务端算力卸载：自动（锐利黑白）", sheet_bw.blocks[1].offload_badge_text)
+        assert.are.equal(10, #sheet_bw.blocks)
+        assert.are.equal(
+            "服务端卸载：锐利黑白 · 智能防撞网 · Floyd · 兼容防糊已启用",
+            sheet_bw.blocks[1].offload_badge_text
+        )
         assertZeroEmptyFocusRows(sheet_bw:getFocusLayout())
 
         local bb_presets = makeTrackedBB(800, 200)
         sheet_bw.blocks[1]:paintTo(bb_presets, 10, 20)
         local badge_found = false
         for i = 1, #bb_presets.texts do
-            if bb_presets.texts[i].text == "服务端算力卸载：自动（锐利黑白）" then
+            if bb_presets.texts[i].text == "服务端卸载：锐利黑白 · 智能防撞网 · Floyd · 兼容防糊已启用" then
                 badge_found = true
                 assert.are.equal(Theme.WHITE, bb_presets.texts[i].opts.fg)
                 assert.are.equal(Theme.BLACK, bb_presets.texts[i].opts.bg)
@@ -1128,7 +1131,7 @@ describe("MangaReader night canvas, 5-mode invertRect, RemoteControl & Chrome of
         assert.is_true(badge_found)
         reader_bw:close()
 
-        -- Color screen + capable server -> 自动（平衡）; legacy server -> 未开启（本机渲染）
+        -- Color screen + capable server -> 平衡 + anti_rainbow (11 blocks); legacy server -> 未开启（本机渲染）
         local reader_color = makeReaderFixture({
             screen = screen,
             is_color = true,
@@ -1136,8 +1139,11 @@ describe("MangaReader night canvas, 5-mode invertRect, RemoteControl & Chrome of
             server_offload = { mode = "auto", anti_rainbow = true },
         })
         local sheet_color = reader_color.chrome:openSettingsDrawer({ tab = ReaderChrome.TAB_COLOR_FILTER, auto_show = false })
-        assert.are.equal(7, #sheet_color.blocks)
-        assert.are.equal("服务端算力卸载：自动（平衡）", sheet_color.blocks[1].offload_badge_text)
+        assert.are.equal(11, #sheet_color.blocks)
+        assert.are.equal(
+            "服务端卸载：平衡 · 智能防撞网 · 兼容防糊已启用",
+            sheet_color.blocks[1].offload_badge_text
+        )
         reader_color:close()
 
         local reader_legacy = makeReaderFixture({
@@ -1147,6 +1153,7 @@ describe("MangaReader night canvas, 5-mode invertRect, RemoteControl & Chrome of
             server_offload = { mode = "auto" },
         })
         local sheet_legacy = reader_legacy.chrome:openSettingsDrawer({ tab = ReaderChrome.TAB_COLOR_FILTER, auto_show = false })
+        assert.are.equal(6, #sheet_legacy.blocks)
         assert.are.equal("服务端算力卸载：未开启（本机渲染）", sheet_legacy.blocks[1].offload_badge_text)
         reader_legacy:close()
     end)

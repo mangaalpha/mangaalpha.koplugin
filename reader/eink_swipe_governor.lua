@@ -861,7 +861,17 @@ function EinkSwipeGovernor:cancelPendingSwipe(opts)
     return cb ~= nil
 end
 
-local function refreshSingleStrip(strip, path, widget, ui_mgr, screen, on_strip, idx, total)
+local function resolveRefreshDither(opts, widget, default_val)
+    if type(opts) == "table" and type(opts.refresh_dither) == "boolean" then
+        return opts.refresh_dither
+    end
+    if type(widget) == "table" and type(widget.dithered) == "boolean" then
+        return widget.dithered
+    end
+    return default_val == true
+end
+
+local function refreshSingleStrip(strip, path, widget, ui_mgr, screen, on_strip, idx, total, want_dither)
     if type(on_strip) == "function" then
         on_strip(strip, idx, total, path)
         return
@@ -869,7 +879,11 @@ local function refreshSingleStrip(strip, path, widget, ui_mgr, screen, on_strip,
     local region = makeRegionRect(strip.x, strip.y, strip.w, strip.h)
     if type(ui_mgr) == "table" and type(ui_mgr.setDirty) == "function" then
         local mode = (path == "mtk_p2sw") and "fast" or "partial"
-        ui_mgr:setDirty(widget, mode, region)
+        if mode == "fast" then
+            ui_mgr:setDirty(widget, mode, region)
+        else
+            ui_mgr:setDirty(widget, mode, region, want_dither)
+        end
         return
     end
     if type(screen) == "table" then
@@ -900,8 +914,9 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
     end
 
     if need_full == true then
+        local want_dither = resolveRefreshDither(opts, widget, true)
         if type(ui_mgr) == "table" and type(ui_mgr.setDirty) == "function" then
-            ui_mgr:setDirty(widget or "all", "full", nil, true)
+            ui_mgr:setDirty(widget or "all", "full", nil, want_dither)
         elseif type(screen) == "table" and type(screen.refreshFull) == "function" then
             screen:refreshFull(widget)
         end
@@ -910,10 +925,12 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
             mode = "full",
             path = "full",
             steps = 1,
+            refresh_dither = want_dither,
             eval = eval_res,
         }
     end
 
+    local want_dither = resolveRefreshDither(opts, widget, false)
     local swipe_mode = opts.swipe_mode or opts.swipe_animation or self.swipe_mode or "off"
     local steps = EinkSwipeGovernor.SWIPE_STEPS[swipe_mode] or 0
     local path = EinkSwipeGovernor.detectSwipePath(device, screen)
@@ -924,7 +941,7 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
     if swipe_mode == "off" or steps <= 0 or path == "standard" then
         local dirty_mode = is_color and "partial" or "ui"
         if type(ui_mgr) == "table" and type(ui_mgr.setDirty) == "function" then
-            ui_mgr:setDirty(widget, dirty_mode)
+            ui_mgr:setDirty(widget, dirty_mode, nil, want_dither)
         elseif type(screen) == "table" and type(screen.refreshPartial) == "function" then
             screen:refreshPartial(widget)
         end
@@ -932,6 +949,7 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
             mode = dirty_mode,
             path = "standard",
             steps = 0,
+            refresh_dither = want_dither,
             eval = eval_res,
         }
     end
@@ -955,12 +973,13 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
     if #strips == 0 then
         local dirty_mode = is_color and "partial" or "ui"
         if type(ui_mgr) == "table" and type(ui_mgr.setDirty) == "function" then
-            ui_mgr:setDirty(widget, dirty_mode)
+            ui_mgr:setDirty(widget, dirty_mode, nil, want_dither)
         end
         return {
             mode = dirty_mode,
             path = "standard",
             steps = 0,
+            refresh_dither = want_dither,
             eval = eval_res,
         }
     end
@@ -986,7 +1005,7 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
 
         local strip = strips[current_idx]
         if strip then
-            refreshSingleStrip(strip, path, widget, ui_mgr, screen, on_strip, current_idx, #strips)
+            refreshSingleStrip(strip, path, widget, ui_mgr, screen, on_strip, current_idx, #strips, want_dither)
         end
 
         current_idx = current_idx + 1
@@ -997,7 +1016,9 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
                 -- Synchronous fallback when no event loop/scheduler is attached.
                 self._pending_swipe_cb = nil
                 while current_idx <= #strips and gen == self._pending_swipe_gen do
-                    refreshSingleStrip(strips[current_idx], path, widget, ui_mgr, screen, on_strip, current_idx, #strips)
+                    refreshSingleStrip(
+                        strips[current_idx], path, widget, ui_mgr, screen, on_strip, current_idx, #strips, want_dither
+                    )
                     current_idx = current_idx + 1
                 end
                 self:_releaseMtkFastMode()
@@ -1015,6 +1036,7 @@ function EinkSwipeGovernor:performTurnRefresh(opts)
         steps = #strips,
         strips = strips,
         interval_sec = interval_sec,
+        refresh_dither = (path ~= "mtk_p2sw") and want_dither or false,
         eval = eval_res,
     }
 end

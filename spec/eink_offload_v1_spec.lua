@@ -324,13 +324,27 @@ describe("eink_offload_v1 contract manifest & koreader.* key vectors", function(
 
         local eff_def = rs:getEffective("ser-1")
         assert.are.equal("follow_host", eff_def.theme_mode)
-        assert.are.same({ mode = "auto", anti_rainbow = false, custom = {} }, eff_def.server_offload)
+        assert.are.same({
+            mode = "auto",
+            anti_moire = "auto",
+            dither = "floyd16",
+            sharpen = "standard",
+            anti_rainbow = false,
+            custom = {},
+        }, eff_def.server_offload)
         assert.is_false(rs:setSetting("device", nil, "theme_mode", "sepia"))
         assert.is_true(rs:setSetting("series", "ser-1", "theme_mode", "dark"))
         assert.is_nil(rs.cfg.series["ser-1"])
         assert.are.equal("dark", rs:getEffective("ser-1").theme_mode)
         assert.is_true(rs:setSetting("device", nil, "server_offload", { mode = "balanced", anti_rainbow = true }))
-        assert.are.same({ mode = "balanced", anti_rainbow = true, custom = {} }, rs:getEffective("ser-1").server_offload)
+        assert.are.same({
+            mode = "balanced",
+            anti_moire = "auto",
+            dither = "floyd16",
+            sharpen = "standard",
+            anti_rainbow = true,
+            custom = {},
+        }, rs:getEffective("ser-1").server_offload)
 
         rs.cfg.global.api_key = "leaked-key"
         rs.cfg.global.remote_control_enabled = true

@@ -35,11 +35,9 @@ function H.safeRequire(mod_name)
     return nil
 end
 
-local _ = H.safeRequire("gettext")
-if type(_) ~= "function" then
-    _ = function(s)
-        return s
-    end
+local I18n = H.safeRequire("ui.i18n") or H.safeRequire("ui/i18n")
+local _ = (type(I18n) == "table" and type(I18n.t) == "function") and I18n.t or function(s)
+    return s
 end
 
 local function resolveBaseClass()
@@ -482,6 +480,14 @@ function SetupLoginView:init()
                 self.proxy_password = cfg.auth.proxy_password
             end
         end
+        if ok_cfg and type(cfg) == "table" and type(cfg.devices) == "table" and type(I18n) == "table" then
+            local node = cfg.devices[self:_resolveDeviceId()]
+            if type(node) == "table" and type(node.device_prefs) == "table"
+                and type(node.device_prefs.language) == "string" and node.device_prefs.language ~= "" then
+                I18n.setLanguageMode(node.device_prefs.language)
+                self.status_message = _("请选择配对方式连接到 MangaAlpha 服务端。")
+            end
+        end
     end
 
     if type(BaseWidget.init) == "function" and BaseWidget.init ~= SetupLoginView.init then
@@ -585,26 +591,25 @@ function SetupLoginView:_resolveDeviceLabel()
 end
 
 function SetupLoginView:_resolveDeviceId()
+    local raw = nil
     if type(self.device_id) == "string" and self.device_id ~= "" then
-        return self.device_id
-    end
-    if self.api_client and type(self.api_client.device_id) == "string" and self.api_client.device_id ~= "" then
-        return self.api_client.device_id
-    end
-    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        raw = self.device_id
+    elseif self.api_client and type(self.api_client.device_id) == "string" and self.api_client.device_id ~= "" then
+        raw = self.api_client.device_id
+    elseif type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
         local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
-        if ok and type(sid) == "string" and sid ~= "" then
-            return sid
-        end
+        if ok and type(sid) == "string" and sid ~= "" then raw = sid end
     end
-    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
-        return DEVICE_ID
+    if raw == nil and type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then raw = DEVICE_ID end
+    if raw == nil then
+        local dev = self:_getDevice()
+        if type(dev) == "table" and type(dev.model) == "string" and dev.model ~= "" then raw = dev.model end
     end
-    local dev = self:_getDevice()
-    if type(dev) == "table" and type(dev.model) == "string" and dev.model ~= "" then
-        return dev.model
+    local oc = H.safeRequire("reader/offload_client")
+    if type(oc) == "table" and type(oc.sanitizeDeviceId) == "function" then
+        return (oc.sanitizeDeviceId(raw, "default-device"))
     end
-    return "default-device"
+    return raw or "default-device"
 end
 
 function SetupLoginView:_readExitToNativePref()
@@ -868,7 +873,7 @@ function SetupLoginView:updateProxyConfig(fields)
     self:_invalidateDiagSecretsCache()
     self:_syncProxyToClient()
     self:_logSafe("INFO", "updated network proxy config mode=" .. next_mode)
-    self:_setStatus(_("已保存网络代理配置（模式：") .. H.formatProxyModeLabel(next_mode) .. "）。")
+    self:_setStatus(string.format(_("已保存网络代理配置（模式：%s）。"), H.formatProxyModeLabel(next_mode)))
     return true, nil
 end
 
@@ -937,7 +942,7 @@ function SetupLoginView:openProxyConfigDialog()
                 self:openProxyModeDialog()
             elseif action == "url" then
                 self:_openFieldEditor(
-                    _("输入代理地址"), self.proxy_url, "http://host:port 或 socks5://host:port",
+                    _("输入代理地址"), self.proxy_url, _("http://host:port 或 socks5://host:port"),
                     false, function(val) self:setProxyUrl(val) end, { skip_rebuild = true }
                 )
             elseif action == "username" then

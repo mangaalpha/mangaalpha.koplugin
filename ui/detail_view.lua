@@ -27,6 +27,10 @@ local DetailHelpers = require("ui.detail_helpers")
 
 local Util = DetailHelpers.Util
 local FocusManagerBase = DetailHelpers.resolveFocusManagerBase()
+local I18n = Util.tryRequire("ui.i18n") or Util.tryRequire("ui/i18n")
+local _ = (type(I18n) == "table" and type(I18n.t) == "function") and I18n.t or function(s)
+    return s
+end
 
 -- ============================================================================
 -- DetailView Class
@@ -688,7 +692,7 @@ function DetailView:_buildVersionControls()
         end
     elseif self.version_bar_mode == "modal" then
         local cur_label = self:_findCurrentVersionLabel()
-        local btn_text = string.format("版本: %s (共 %d 个) ▾", cur_label, #self.versions)
+        local btn_text = string.format(_("版本: %s (共 %d 个) ▾"), cur_label, #self.versions)
         self._version_modal_button = self.theme.MonoButton:new{
             text = btn_text,
             bordersize = self.theme.BORDER_THIN,
@@ -741,7 +745,7 @@ function DetailView:rebuild()
     local total_count, read_count = Util.extractSeriesCounts(self.series, self.books, self.total_elements)
     self.total_books_count = total_count
     self.read_books_count = read_count
-    self.stats_text = string.format("共 %d 卷 · 已读 %d 卷", total_count, read_count)
+    self.stats_text = string.format(_("共 %d 卷 · 已读 %d 卷"), total_count, read_count)
 
     self.synopsis_full = Util.extractSeriesSynopsis(self.series)
     local line_chars = math.max(18, math.floor((self.metrics.w * 0.65) / math.max(10, self.theme.scaleFont(14, self.text_scale))))
@@ -752,7 +756,7 @@ function DetailView:rebuild()
     self.continue_book, self.continue_book_index = DetailView.selectContinueBook(self.books)
 
     self._back_button = self.theme.MonoButton:new{
-        text = "← 返回",
+        text = _("← 返回"),
         bordersize = self.theme.BORDER_THIN,
         font_size = 15,
         padding_v = math.floor(5 * self.text_scale + 0.5),
@@ -769,7 +773,7 @@ function DetailView:rebuild()
     local left_col_w = math.max(140, header_content_w - cta_w - 12)
 
     self._continue_button = self.theme.MonoButton:new{
-        text = "继续阅读",
+        text = _("继续阅读"),
         inverted = true,
         primary = true,
         bold = true,
@@ -986,7 +990,7 @@ function DetailView:openSynopsisDialog()
         buttons = {
             {
                 {
-                    text = "关闭",
+                    text = _("关闭"),
                     callback = button_close_fn,
                 },
             },
@@ -1017,7 +1021,7 @@ function DetailView:openVersionModal()
         }
     end
     local dlg = self.modal_sheet.showChoiceDialog({
-        title = "切换书库版本",
+        title = _("切换书库版本"),
         items = choices,
         choices = choices,
         selected_key = self.series_id,

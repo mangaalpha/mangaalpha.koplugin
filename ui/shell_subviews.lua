@@ -174,10 +174,10 @@ function ShellSubviews.attach(EinkShell, deps)
     function EinkShell:_getSelectedSortLabel()
         for i = 1, #EinkShell.SORT_OPTIONS do
             if EinkShell.SORT_OPTIONS[i].key == self.sort_key then
-                return EinkShell.SORT_OPTIONS[i].label
+                return _(EinkShell.SORT_OPTIONS[i].label)
             end
         end
-        return EinkShell.SORT_OPTIONS[1].label
+        return _(EinkShell.SORT_OPTIONS[1].label)
     end
 
     function EinkShell:_buildStatusBar(screen_w)
@@ -390,6 +390,9 @@ function ShellSubviews.attach(EinkShell, deps)
             on_theme_mode_changed = function(mode)
                 self:applyThemeMode(mode)
             end,
+            on_language_changed = function(mode)
+                self:_onLanguageChanged(mode)
+            end,
             on_remote_control_changed = function(enabled)
                 self:setRemoteControlEnabled(enabled)
             end,
@@ -398,6 +401,8 @@ function ShellSubviews.attach(EinkShell, deps)
                     self.exit_to_native = (val ~= false)
                 elseif key == "theme_mode" then
                     self:applyThemeMode(val)
+                elseif key == "language" then
+                    self:_onLanguageChanged(val)
                 elseif key == "remote_control_enabled" then
                     self:setRemoteControlEnabled(val)
                 elseif key == "grid_density"

@@ -23,7 +23,9 @@ and redacted diagnostic upload mixin attached onto `SettingsView` via
 local SettingsBlocks = require("ui/settings_blocks")
 local ProxyTunnel = require("net/proxy_tunnel")
 local DefaultOffloadClient = require("reader/offload_client")
+local I18n = require("ui/i18n")
 
+local _ = I18n.t
 local SettingsActions = {}
 
 local DEFAULT_VALID_DENSITIES = {
@@ -43,7 +45,35 @@ local VALID_OFFLOAD_MODES = {
     crisp_bw = true,
     balanced = true,
     fast = true,
+    custom = true,
     off = true,
+}
+
+local VALID_ANTI_MOIRE = {
+    auto = true,
+    pure = true,
+    strong = true,
+    off = true,
+}
+
+local VALID_DITHER = {
+    floyd16 = true,
+    atkinson16 = true,
+    bayer16 = true,
+    none = true,
+}
+
+local VALID_SHARPEN = {
+    standard = true,
+    soft = true,
+    strong = true,
+    off = true,
+}
+
+local VALID_LANGUAGE_MODES = {
+    auto = true,
+    zh_CN = true,
+    en = true,
 }
 
 local DEFAULT_OFFLOAD_MODE_LABELS = {
@@ -51,6 +81,7 @@ local DEFAULT_OFFLOAD_MODE_LABELS = {
     crisp_bw = "锐利黑白",
     balanced = "平衡",
     fast = "极速",
+    custom = "自定义",
     off = "关闭",
 }
 
@@ -65,9 +96,43 @@ function SettingsActions.attach(SettingsView, helpers)
     -- ========================================================================
 
     -- Device/display prefs write ONLY to cfg.devices[device_id].device_prefs, never cfg.global.
+    function SettingsView:setLanguage(mode)
+        if not VALID_LANGUAGE_MODES[mode] then
+            return false, "invalid_language_mode"
+        end
+        local cfg = self:_loadConfigSafe()
+        local node = self.storage.ensureDeviceNode(cfg, self.device_id, self.hardware_profile)
+        node.device_prefs.language = mode
+        local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
+        if not ok then
+            self.status_text = _("保存语言设置失败：") .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+            self:rebuild()
+            return false, err
+        end
+
+        I18n.setLanguageMode(mode)
+        self.config = cfg
+        self.device_prefs = self:_extractDevicePrefs(cfg)
+        local lang_label = (mode == "zh_CN") and "简体中文" or ((mode == "en") and "English" or _("跟随系统"))
+        self.status_text = I18n.f("界面语言已切换为：%s", lang_label)
+        self:rebuild()
+        self:_markDirty("full")
+
+        if type(self.on_language_changed) == "function" then
+            self.on_language_changed(mode, self)
+        end
+        if type(self.on_prefs_changed) == "function" then
+            self.on_prefs_changed("language", mode, Util.copyTable(self.device_prefs))
+        end
+        return true, nil
+    end
+
     function SettingsView:setDevicePref(key, value)
         if type(key) ~= "string" or key == "" then
             return false, "invalid_pref_key"
+        end
+        if key == "language" then
+            return self:setLanguage(value)
         end
 
         local norm_val = value
@@ -102,7 +167,7 @@ function SettingsActions.attach(SettingsView, helpers)
 
         local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
         if not ok then
-            self.status_text = "保存本机设置失败：" .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+            self.status_text = _("保存本机设置失败：") .. Util.sanitizeUiText(err, self.diag, cfg.auth)
             self:rebuild()
             return false, err
         end
@@ -112,7 +177,7 @@ function SettingsActions.attach(SettingsView, helpers)
         if key == "text_scale" then
             self.text_scale = norm_val
         end
-        self.status_text = "已保存本机显示偏好"
+        self.status_text = _("已保存本机显示偏好")
         self:rebuild()
         self:_markDirty("ui")
 
@@ -158,7 +223,7 @@ function SettingsActions.attach(SettingsView, helpers)
 
         local ok, err = self.storage.saveAuth({ insecure_tls = next_val }, self.storage_opts)
         if not ok then
-            self.status_text = "保存 HTTPS 选项失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+            self.status_text = _("保存 HTTPS 选项失败：") .. Util.sanitizeUiText(err, self.diag, self.config.auth)
             self:rebuild()
             return false, err
         end
@@ -167,7 +232,7 @@ function SettingsActions.attach(SettingsView, helpers)
         if self.api_client and type(self.api_client.setInsecureTls) == "function" then
             self.api_client:setInsecureTls(next_val)
         end
-        self.status_text = next_val and "已允许内网自签 HTTPS" or "已关闭内网自签 HTTPS"
+        self.status_text = next_val and _("已允许内网自签 HTTPS") or _("已关闭内网自签 HTTPS")
         self:rebuild()
         self:_markDirty("ui")
         return true, nil
@@ -184,14 +249,14 @@ function SettingsActions.attach(SettingsView, helpers)
         -- Preserves existing proxy_url/username/password when switching to "off".
         local ok, err = self.storage.saveAuth({ proxy_mode = mode }, self.storage_opts)
         if not ok then
-            self.status_text = "保存代理模式失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+            self.status_text = _("保存代理模式失败：") .. Util.sanitizeUiText(err, self.diag, self.config.auth)
             self:rebuild()
             return false, err
         end
         self.config = self:_loadConfigSafe()
         self:_syncProxyToApiClient()
-        local label = (mode == "auto") and "自动" or ((mode == "always") and "始终" or "关")
-        self.status_text = "网络代理模式已切换为：" .. label
+        local label = (mode == "auto") and _("自动") or ((mode == "always") and _("始终") or _("关"))
+        self.status_text = _("网络代理模式已切换为：") .. label
         self:rebuild()
         self:_markDirty("ui")
         if type(self.on_auth_changed) == "function" then
@@ -226,7 +291,7 @@ function SettingsActions.attach(SettingsView, helpers)
                 local safe_err = Util.sanitizeUiText(parse_err or "invalid proxy url", self.diag, {
                     proxy_url = next_url, proxy_username = next_user, proxy_password = next_pass,
                 })
-                self.status_text = "代理配置无效：" .. safe_err
+                self.status_text = _("代理配置无效：") .. safe_err
                 self:rebuild()
                 self:_markDirty("ui")
                 return false, parse_err or "invalid_proxy_url"
@@ -241,13 +306,13 @@ function SettingsActions.attach(SettingsView, helpers)
 
         local ok, err = self.storage.saveAuth(patch, self.storage_opts)
         if not ok then
-            self.status_text = "保存网络代理配置失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+            self.status_text = _("保存网络代理配置失败：") .. Util.sanitizeUiText(err, self.diag, self.config.auth)
             self:rebuild()
             return false, err
         end
         self.config = self:_loadConfigSafe()
         self:_syncProxyToApiClient()
-        self.status_text = "已保存网络代理配置"
+        self.status_text = _("已保存网络代理配置")
         self:rebuild()
         self:_markDirty("ui")
         if type(self.on_auth_changed) == "function" then
@@ -272,7 +337,7 @@ function SettingsActions.attach(SettingsView, helpers)
                 or (self.api_client and self.api_client.server_url or ""))
 
         if type(server_url) ~= "string" or server_url == "" then
-            local msg = "请先配置服务器地址后再测试连接"
+            local msg = _("请先配置服务器地址后再测试连接")
             self.status_text = msg
             self:rebuild()
             self:_markDirty("ui")
@@ -291,7 +356,7 @@ function SettingsActions.attach(SettingsView, helpers)
         end
 
         if not runner then
-            local msg = "当前环境不支持代理探活测试"
+            local msg = _("当前环境不支持代理探活测试")
             self.status_text = msg
             self:rebuild()
             self:_markDirty("ui")
@@ -314,9 +379,9 @@ function SettingsActions.attach(SettingsView, helpers)
             this:_markDirty("ui")
             if options.show_dialog ~= false then
                 this._active_dialog = this.modal_sheet.showConfirm({
-                    title = ok_probe and "连接测试通过" or "连接测试失败",
+                    title = ok_probe and _("连接测试通过") or _("连接测试失败"),
                     text = summary, message = summary,
-                    confirm_text = "确定", cancel_text = "关闭",
+                    confirm_text = _("确定"), cancel_text = _("关闭"),
                     text_scale = this.text_scale,
                     ui_manager = options.ui_manager or this.ui_manager,
                     screen = options.screen or this.screen,
@@ -338,6 +403,9 @@ function SettingsActions.attach(SettingsView, helpers)
         local cur = self:getServerOffloadConfig()
         local next_cfg = {
             mode = cur.mode,
+            anti_moire = cur.anti_moire or "auto",
+            dither = cur.dither or "floyd16",
+            sharpen = cur.sharpen or "standard",
             anti_rainbow = cur.anti_rainbow == true,
             custom = Util.copyTable(cur.custom),
         }
@@ -353,6 +421,24 @@ function SettingsActions.attach(SettingsView, helpers)
                 end
                 next_cfg.mode = mode_or_patch.mode
             end
+            if mode_or_patch.anti_moire ~= nil then
+                if not VALID_ANTI_MOIRE[mode_or_patch.anti_moire] then
+                    return false, "invalid_offload_anti_moire"
+                end
+                next_cfg.anti_moire = mode_or_patch.anti_moire
+            end
+            if mode_or_patch.dither ~= nil then
+                if not VALID_DITHER[mode_or_patch.dither] then
+                    return false, "invalid_offload_dither"
+                end
+                next_cfg.dither = mode_or_patch.dither
+            end
+            if mode_or_patch.sharpen ~= nil then
+                if not VALID_SHARPEN[mode_or_patch.sharpen] then
+                    return false, "invalid_offload_sharpen"
+                end
+                next_cfg.sharpen = mode_or_patch.sharpen
+            end
             if mode_or_patch.anti_rainbow ~= nil then
                 next_cfg.anti_rainbow = (mode_or_patch.anti_rainbow == true)
             end
@@ -363,23 +449,33 @@ function SettingsActions.attach(SettingsView, helpers)
             return false, "invalid_offload_config"
         end
 
+        local normalized = SettingsView.normalizeOffloadConfig(next_cfg)
         local cfg = self:_loadConfigSafe()
         local node = self.storage.ensureDeviceNode(cfg, self.device_id, self.hardware_profile)
-        node.device_prefs.server_offload = OffloadClient.normalizeOffloadConfig(next_cfg)
-        node.server_offload = OffloadClient.normalizeOffloadConfig(next_cfg)
+        node.device_prefs.server_offload = Util.copyTable(normalized)
+        node.server_offload = Util.copyTable(normalized)
         local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
         if not ok then
-            self.status_text = "保存服务端算力卸载配置失败：" .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+            self.status_text = _("保存服务端算力卸载配置失败：") .. Util.sanitizeUiText(err, self.diag, cfg.auth)
             self:rebuild()
             return false, err
         end
         local rs = self:_getReaderSettings()
         if rs and type(rs.setSetting) == "function" then
-            pcall(rs.setSetting, rs, "device", nil, "server_offload", node.device_prefs.server_offload)
+            pcall(rs.setSetting, rs, "device", nil, "server_offload", normalized)
+            local probe = OffloadClient.normalizeOffloadConfig({ anti_moire = "pure" })
+            if probe.anti_moire ~= "pure" then
+                local cfg2 = self:_loadConfigSafe()
+                local n2 = self.storage.ensureDeviceNode(cfg2, self.device_id, self.hardware_profile)
+                n2.device_prefs.server_offload = Util.copyTable(normalized)
+                n2.server_offload = Util.copyTable(normalized)
+                pcall(self.storage.saveConfig, cfg2, self.storage_opts)
+                cfg = cfg2
+            end
         end
         self.config = cfg
         self.device_prefs = self:_extractDevicePrefs(cfg)
-        self.status_text = "已更新服务端算力卸载：" .. (OFFLOAD_MODE_LABELS[next_cfg.mode] or next_cfg.mode)
+        self.status_text = _("已更新服务端算力卸载：") .. _(OFFLOAD_MODE_LABELS[next_cfg.mode] or next_cfg.mode)
         self:rebuild()
         self:_markDirty("ui")
         if type(self.on_prefs_changed) == "function" then
@@ -388,6 +484,18 @@ function SettingsActions.attach(SettingsView, helpers)
             self.on_display_changed(Util.copyTable(self.device_prefs))
         end
         return true, nil
+    end
+
+    function SettingsView:setOffloadAntiMoire(val)
+        return self:setServerOffload({ anti_moire = val })
+    end
+
+    function SettingsView:setOffloadDither(val)
+        return self:setServerOffload({ dither = val })
+    end
+
+    function SettingsView:setOffloadSharpen(val)
+        return self:setServerOffload({ sharpen = val })
     end
 
     function SettingsView:setOffloadAntiRainbow(flag)
@@ -402,12 +510,12 @@ function SettingsActions.attach(SettingsView, helpers)
         cfg.plugin.remote_control_enabled = next_val
         local ok, err = self.storage.saveConfig(cfg, self.storage_opts)
         if not ok then
-            self.status_text = "保存远程翻页开关失败：" .. Util.sanitizeUiText(err, self.diag, cfg.auth)
+            self.status_text = _("保存远程翻页开关失败：") .. Util.sanitizeUiText(err, self.diag, cfg.auth)
             self:rebuild()
             return false, err
         end
         self.config = cfg
-        self.status_text = next_val and "已允许外部远程翻页 / 遥控（仅本机）" or "已关闭外部远程翻页 / 遥控"
+        self.status_text = next_val and _("已允许外部远程翻页 / 遥控（仅本机）") or _("已关闭外部远程翻页 / 遥控")
         self:rebuild()
         self:_markDirty("ui")
         if type(self.on_remote_control_changed) == "function" then
@@ -423,11 +531,11 @@ function SettingsActions.attach(SettingsView, helpers)
     function SettingsView:logout(confirmed, cb)
         if confirmed ~= true then
             local dlg = self.modal_sheet.showConfirm({
-                title = "退出登录",
-                text = "退出登录前将尝试回传离线阅读进度，确认退出吗？",
-                message = "退出登录前将尝试回传离线阅读进度，确认退出吗？",
-                confirm_text = "确认退出",
-                cancel_text = "取消",
+                title = _("退出登录"),
+                text = _("退出登录前将尝试回传离线阅读进度，确认退出吗？"),
+                message = _("退出登录前将尝试回传离线阅读进度，确认退出吗？"),
+                confirm_text = _("确认退出"),
+                cancel_text = _("取消"),
                 text_scale = self.text_scale,
                 on_confirm = function()
                     self:logout(true, cb)
@@ -456,8 +564,8 @@ function SettingsActions.attach(SettingsView, helpers)
             end
             self.account.username = nil
             self.account.is_admin = false
-            self.status_text = ok and "已退出登录"
-                or ("退出登录失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth))
+            self.status_text = ok and _("已退出登录")
+                or (_("退出登录失败：") .. Util.sanitizeUiText(err, self.diag, self.config.auth))
             self:rebuild()
             self:_markDirty("ui")
 
@@ -484,14 +592,14 @@ function SettingsActions.attach(SettingsView, helpers)
         local res = self.storage.clearTempCache(self.storage_opts)
         self.storage_usage = self:computeStorageUsage()
         if type(res) == "table" and res.ok then
-            self.status_text = string.format(
+            self.status_text = I18n.f(
                 "已清理临时缓存：释放 %s（%d 个文件）",
                 Util.formatBytes(res.freed_bytes or 0),
                 tonumber(res.removed_files) or 0
             )
         else
             local err = type(res) == "table" and res.error or "clear_cache_failed"
-            self.status_text = "清理临时缓存失败：" .. Util.sanitizeUiText(err, self.diag, self.config.auth)
+            self.status_text = _("清理临时缓存失败：") .. Util.sanitizeUiText(err, self.diag, self.config.auth)
         end
         self:rebuild()
         self:_markDirty("ui")
@@ -503,7 +611,7 @@ function SettingsActions.attach(SettingsView, helpers)
 
     function SettingsView:uploadDiagReport(cb)
         if not self.diag or type(self.diag.uploadNow) ~= "function" then
-            self.status_text = "诊断日志模块不可用"
+            self.status_text = _("诊断日志模块不可用")
             self:rebuild()
             if type(cb) == "function" then
                 cb(false, "diag_unavailable")
@@ -516,10 +624,10 @@ function SettingsActions.attach(SettingsView, helpers)
             "manual-settings",
             function(upload_ok, resp_or_err, meta)
                 if upload_ok then
-                    self.status_text = "脱敏诊断日志上传成功"
+                    self.status_text = _("脱敏诊断日志上传成功")
                 else
                     local safe_err = Util.sanitizeUiText(resp_or_err or "upload_failed", self.diag, self.config.auth)
-                    self.status_text = "诊断日志上传失败：" .. safe_err
+                    self.status_text = _("诊断日志上传失败：") .. safe_err
                 end
                 self:rebuild()
                 self:_markDirty("ui")

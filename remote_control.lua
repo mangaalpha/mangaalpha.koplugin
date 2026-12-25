@@ -31,8 +31,14 @@ local function safeRequire(mod_name)
     return nil
 end
 
-local gettext_mod = safeRequire("gettext")
-local _ = type(gettext_mod) == "function" and gettext_mod or function(s) return s end
+local ok_i18n, I18nMod = pcall(require, "ui.i18n")
+local function _(s)
+    local mod = package.loaded["ui.i18n"] or (ok_i18n and I18nMod) or nil
+    if type(mod) == "table" and type(mod.t) == "function" then
+        return mod.t(s)
+    end
+    return s
+end
 
 local function indexField(obj, key)
     return obj[key]
@@ -187,7 +193,7 @@ local function evalFlag(flag, self)
     return flag == true
 end
 
--- Binds the 5 standard KOReader remote-control event handlers onto a widget while
+-- Binds the 8 standard KOReader remote-control event handlers onto a widget while
 -- preserving any pre-existing handlers for backward compatibility when disabled.
 function RemoteControl.bindView(widget, spec)
     if type(widget) ~= "table" then return widget end
@@ -201,6 +207,9 @@ function RemoteControl.bindView(widget, spec)
             onGotoPage = widget.onGotoPage,
             onFullRefresh = widget.onFullRefresh,
             onSetRotationMode = widget.onSetRotationMode,
+            onIterateRotation = widget.onIterateRotation,
+            onSwapRotation = widget.onSwapRotation,
+            onInvertRotation = widget.onInvertRotation,
         }
         widget._ma_remote_prev_handlers = prev_map
     end
@@ -211,6 +220,39 @@ function RemoteControl.bindView(widget, spec)
             return fn(self, ...)
         end
         return nil
+    end
+
+    local function readCurrentRotation(screen)
+        local get_rot = getMethod(screen, "getRotationMode")
+        if get_rot then
+            local ok_cur, cur = pcall(get_rot, screen)
+            local n = ok_cur and tonumber(cur) or nil
+            if n == 0 or n == 1 or n == 2 or n == 3 then
+                return n
+            end
+        end
+        return 0
+    end
+
+    local function applyRotationMode(self, r)
+        if r ~= 0 and r ~= 1 and r ~= 2 and r ~= 3 then
+            return true
+        end
+        local screen = resolveScreen(self, cfg)
+        local set_rot = getMethod(screen, "setRotationMode")
+        if set_rot then
+            local get_rot = getMethod(screen, "getRotationMode")
+            local should_apply = true
+            if get_rot then
+                local ok_cur, cur = pcall(get_rot, screen)
+                if ok_cur and cur == r then should_apply = false end
+            end
+            if should_apply then pcall(set_rot, screen, r) end
+        end
+        if type(cfg.on_set_rotation) == "function" then
+            cfg.on_set_rotation(r, self)
+        end
+        return true
     end
 
     widget.onGotoViewRel = function(self, diff)
@@ -256,6 +298,7 @@ function RemoteControl.bindView(widget, spec)
     end
 
     widget.onFullRefresh = function(self)
+        if evalFlag(cfg.block_passthrough, self) then return true end
         if not evalFlag(cfg.is_enabled, self) then return callPrev("onFullRefresh", self) end
         if type(cfg.on_full_refresh) == "function" then
             cfg.on_full_refresh(self)
@@ -269,24 +312,40 @@ function RemoteControl.bindView(widget, spec)
     end
 
     widget.onSetRotationMode = function(self, mode)
+        if evalFlag(cfg.block_passthrough, self) then return true end
         if not evalFlag(cfg.is_enabled, self) then return callPrev("onSetRotationMode", self, mode) end
-        local r = tonumber(mode)
-        if r ~= 0 and r ~= 1 and r ~= 2 and r ~= 3 then return true end
-        local screen = resolveScreen(self, cfg)
-        local set_rot = getMethod(screen, "setRotationMode")
-        if set_rot then
-            local get_rot = getMethod(screen, "getRotationMode")
-            local should_apply = true
-            if get_rot then
-                local ok_cur, cur = pcall(get_rot, screen)
-                if ok_cur and cur == r then should_apply = false end
-            end
-            if should_apply then pcall(set_rot, screen, r) end
+        return applyRotationMode(self, tonumber(mode))
+    end
+
+    widget.onIterateRotation = function(self)
+        if evalFlag(cfg.block_passthrough, self) then return true end
+        if not evalFlag(cfg.is_enabled, self) then return callPrev("onIterateRotation", self) end
+        local cur = readCurrentRotation(resolveScreen(self, cfg))
+        return applyRotationMode(self, (cur + 1) % 4)
+    end
+
+    widget.onSwapRotation = function(self)
+        if evalFlag(cfg.block_passthrough, self) then return true end
+        if not evalFlag(cfg.is_enabled, self) then return callPrev("onSwapRotation", self) end
+        local cur = readCurrentRotation(resolveScreen(self, cfg))
+        local target
+        if cur == 0 then
+            target = 1
+        elseif cur == 1 then
+            target = 0
+        elseif cur == 2 then
+            target = 3
+        else
+            target = 2
         end
-        if type(cfg.on_set_rotation) == "function" then
-            cfg.on_set_rotation(r, self)
-        end
-        return true
+        return applyRotationMode(self, target)
+    end
+
+    widget.onInvertRotation = function(self)
+        if evalFlag(cfg.block_passthrough, self) then return true end
+        if not evalFlag(cfg.is_enabled, self) then return callPrev("onInvertRotation", self) end
+        local cur = readCurrentRotation(resolveScreen(self, cfg))
+        return applyRotationMode(self, (cur + 2) % 4)
     end
 
     return widget

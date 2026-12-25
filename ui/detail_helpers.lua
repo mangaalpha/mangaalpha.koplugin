@@ -24,6 +24,11 @@ function Util.tryRequire(name)
     return nil
 end
 
+local I18n = Util.tryRequire("ui.i18n") or Util.tryRequire("ui/i18n")
+local _ = (type(I18n) == "table" and type(I18n.t) == "function") and I18n.t or function(s)
+    return s
+end
+
 local function resolveLfs()
     local ok_ko_lfs, ko_lfs = pcall(require, "libs/libkoreader-lfs")
     if ok_ko_lfs and type(ko_lfs) == "table" then
@@ -429,14 +434,22 @@ function Util.dispatchNightModeRefresh(ui_mgr, refresh_fn)
     return nil
 end
 
-function Util.wrapFullScreenThemed(inner, width, height, surface)
+function Util.wrapFullScreenThemed(inner, width, height, surface, screen)
+    local bg = surface
+    if type(bg) == "nil" then
+        local Theme = package.loaded["ui.theme"] or package.loaded["ui/theme"]
+            or Util.tryRequire("ui.theme") or Util.tryRequire("ui/theme")
+        if type(Theme) == "table" and type(Theme.getSurface) == "function" then
+            bg = Theme.getSurface(screen)
+        elseif type(Theme) == "table" and type(Theme.surface) == "function" then
+            bg = Theme.surface(screen)
+        else
+            local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
+            bg = Blitbuffer and Blitbuffer.COLOR_WHITE or "#FFFFFF"
+        end
+    end
     local FrameContainer = Util.tryRequire("ui/widget/container/framecontainer")
     if FrameContainer and type(FrameContainer.new) == "function" then
-        local bg = surface
-        if type(bg) == "nil" then
-            local Blitbuffer = Util.tryRequire("ffi/blitbuffer")
-            bg = Blitbuffer and Blitbuffer.COLOR_WHITE or nil
-        end
         return FrameContainer:new{
             width = width,
             height = height,
@@ -448,7 +461,7 @@ function Util.wrapFullScreenThemed(inner, width, height, surface)
             inner,
         }
     end
-    return { _widget_kind = "RootFrame", width = width, height = height, background = surface, child = inner }
+    return { _widget_kind = "RootFrame", width = width, height = height, background = bg, child = inner }
 end
 
 function Util.buildTextLineThemed(text, font_size, max_width, surface, ink)
@@ -749,7 +762,7 @@ function Fallback.formatItemBadge(item)
     local pages = tonumber(item.pages_count) or 0
     local profile = type(item.media_profile) == "string" and item.media_profile:upper() or ""
     if type(rp) == "table" and rp.completed == true then
-        return profile == "EPUB" and "EPUB · 已读" or "已读"
+        return profile == "EPUB" and _("EPUB · 已读") or _("已读")
     end
     if type(rp) == "table" and tonumber(rp.page) and tonumber(rp.page) > 0 then
         if pages > 0 then
@@ -961,17 +974,17 @@ function FallbackPagerBar:new(o)
     o.page = o.page or 1
     o.total_pages = o.total_pages or 1
     o.prev_button = Fallback.MonoButton:new{
-        text = "上一页",
+        text = _("上一页"),
         enabled = o.page > 1,
         callback = o.on_prev,
     }
     o.jump_button = Fallback.MonoButton:new{
-        text = string.format("第 %d / %d 页", o.page, o.total_pages),
+        text = string.format(_("第 %d / %d 页"), o.page, o.total_pages),
         enabled = o.total_pages > 1,
         callback = o.on_jump,
     }
     o.next_button = Fallback.MonoButton:new{
-        text = "下一页",
+        text = _("下一页"),
         enabled = o.page < o.total_pages,
         callback = o.on_next,
     }

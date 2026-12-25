@@ -22,6 +22,15 @@ for `reader/reader_chrome.lua` (UD-01, UD-06, INVARIANT §1.6):
 
 -- INVARIANT(§1.6)
 
+local ok_i18n_mod, I18nMod = pcall(require, "ui.i18n")
+local function defaultTranslate(s)
+    local mod = package.loaded["ui.i18n"] or (ok_i18n_mod and I18nMod) or nil
+    if type(mod) == "table" and type(mod.t) == "function" then
+        return mod.t(s)
+    end
+    return s
+end
+
 local DrawerBlocks = {}
 
 -- ============================================================================
@@ -159,6 +168,19 @@ function D.ensureInputContainerInit(Theme, widget)
         widget._zones = widget._zones or {}
         widget._ordered_touch_zones = widget._ordered_touch_zones or {}
     end
+end
+
+function D.resolveOptions(Options, getter_name, table_name)
+    if type(Options) == "table" then
+        local getter = Options[getter_name]
+        if type(getter) == "function" then
+            return getter()
+        end
+        if type(Options[table_name]) == "table" then
+            return Options[table_name]
+        end
+    end
+    return {}
 end
 
 function D.resolveRemoteEnabled(chrome, override)
@@ -1014,16 +1036,65 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             return { tab_bar, scope_bar }
         end
 
-        function Chrome:formatOffloadStatusBadge(eff, is_color_override)
+        function Chrome:_resolveOffloadCapabilities()
             local OffloadClient = Theme.safeRequire("reader.offload_client")
             local api_client = self.api_client or (type(self.reader) == "table" and self.reader.api_client or nil)
             local page_source = type(self.reader) == "table" and self.reader.page_source or nil
-            local caps = (type(OffloadClient) == "table" and type(OffloadClient.resolveClientCapabilities) == "function")
-                and OffloadClient.resolveClientCapabilities(api_client, page_source)
-                or { offload_enabled = false }
+            if type(OffloadClient) == "table" and type(OffloadClient.resolveClientCapabilities) == "function" then
+                return OffloadClient.resolveClientCapabilities(api_client, page_source), OffloadClient
+            end
+            return { offload_enabled = false, pipeline_rev = 1, dithers_set = {}, resamplers_set = {} }, OffloadClient
+        end
+
+        function Chrome:_applyServerOffloadPatch(patch)
+            if type(patch) ~= "table" then
+                return
+            end
+            local OffloadClient = Theme.safeRequire("reader.offload_client")
+            local eff = self:_getEffectiveSettings()
+            local raw_cur = type(eff) == "table" and eff.server_offload or nil
+            local cur = (type(OffloadClient) == "table" and type(OffloadClient.normalizeOffloadConfig) == "function")
+                and OffloadClient.normalizeOffloadConfig(raw_cur)
+                or {
+                    mode = "auto",
+                    anti_moire = "auto",
+                    dither = "floyd16",
+                    sharpen = "standard",
+                    anti_rainbow = false,
+                    custom = {},
+                }
+            for k, v in pairs(patch) do
+                cur[k] = v
+            end
+            local next_cfg = (type(OffloadClient) == "table"
+                and type(OffloadClient.normalizeOffloadConfig) == "function")
+                and OffloadClient.normalizeOffloadConfig(cur) or cur
+
+            -- server_offload is strictly device-scoped (ReaderSettings.DEVICE_ONLY_KEYS).
+            if self.reader_settings and type(self.reader_settings.setSetting) == "function" then
+                self.reader_settings:setSetting("device", nil, "server_offload", next_cfg)
+            else
+                self._local_settings = self._local_settings or {}
+                self._local_settings.server_offload = next_cfg
+                if self.reader then
+                    self.reader._fallback_settings = self.reader._fallback_settings or {}
+                    self.reader._fallback_settings.server_offload = next_cfg
+                    self.reader._fallback_render_gen = (self.reader._fallback_render_gen or 1) + 1
+                end
+            end
+
+            if self.reader and self.reader.page_source
+                and type(self.reader.page_source.cancelPrefetch) == "function" then
+                pcall(self.reader.page_source.cancelPrefetch, self.reader.page_source, nil)
+            end
+            self:_notifySettingsChanged("server_offload", false)
+        end
+
+        function Chrome:formatOffloadStatusBadge(eff, is_color_override)
+            local caps, OffloadClient = self:_resolveOffloadCapabilities()
             local cfg = (type(OffloadClient) == "table" and type(OffloadClient.normalizeOffloadConfig) == "function")
                 and OffloadClient.normalizeOffloadConfig(type(eff) == "table" and eff.server_offload or nil)
-                or { mode = "auto" }
+                or { mode = "auto", anti_moire = "auto", dither = "floyd16", sharpen = "standard" }
             if caps.offload_enabled ~= true then
                 return tr("服务端算力卸载：未开启（本机渲染）")
             end
@@ -1033,17 +1104,78 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
             local is_color = (is_color_override ~= nil) and (is_color_override == true)
                 or D.hasColorScreen(Theme, self.device)
             local grayscale = D.resolveEffectiveValue("grayscale_mode", eff) == true
-            if cfg.mode == "auto" then
-                local auto_lbl = (is_color and not grayscale) and tr("平衡") or tr("锐利黑白")
-                return string.format("%s：%s（%s）", tr("服务端算力卸载"), tr("自动"), auto_lbl)
-            end
+            local want_mono = (not is_color) or grayscale
+
             local mode_labels = {
                 crisp_bw = tr("锐利黑白"),
                 balanced = tr("平衡"),
                 fast = tr("极速"),
                 custom = tr("自定义"),
             }
-            return string.format("%s：%s", tr("服务端算力卸载"), mode_labels[cfg.mode] or tostring(cfg.mode))
+            local preset_lbl = (cfg.mode == "auto")
+                and (want_mono and tr("锐利黑白") or tr("平衡"))
+                or (mode_labels[cfg.mode] or tostring(cfg.mode))
+
+            local am_labels = {
+                auto = tr("智能防撞网"),
+                pure = tr("纯净重采样"),
+                strong = tr("强力去网"),
+                off = tr("抗摩尔纹关"),
+            }
+            local parts = {
+                preset_lbl,
+                am_labels[cfg.anti_moire] or tr("智能防撞网"),
+            }
+
+            if want_mono then
+                local dithers_set = type(caps.dithers_set) == "table" and caps.dithers_set or {}
+                local eff_dither = cfg.dither or "floyd16"
+                if eff_dither == "atkinson16" and not dithers_set.atkinson16 then
+                    eff_dither = "floyd16"
+                end
+                local dither_labels = {
+                    floyd16 = "Floyd",
+                    atkinson16 = "Atkinson",
+                    bayer16 = "Bayer",
+                    none = tr("无抖动"),
+                    preset = tr("预设抖动"),
+                }
+                parts[#parts + 1] = dither_labels[eff_dither] or "Floyd"
+            end
+
+            if (tonumber(caps.pipeline_rev) or 1) < 2 then
+                parts[#parts + 1] = tr("兼容防糊已启用")
+            end
+
+            return string.format("%s：%s", tr("服务端卸载"), table.concat(parts, " · "))
+        end
+
+        function Chrome:_buildOffloadChipRow(key, badge_text, choices, selected_val, on_pick, width, scr)
+            local btns = {}
+            for i = 1, #choices do
+                local item = choices[i]
+                local val = item.value
+                btns[i] = Theme.MonoButton:new{
+                    id = item.id,
+                    text = item.label,
+                    selected = (selected_val == val),
+                    font_size = 13,
+                    screen = scr,
+                    text_scale = self.text_scale,
+                    callback = function()
+                        on_pick(val)
+                    end,
+                }
+            end
+            return ButtonRowBlock:new{
+                key = key,
+                header_badge = badge_text,
+                offload_badge_text = (key == "server_offload_mode") and badge_text or nil,
+                screen = scr,
+                width = width,
+                text_scale = self.text_scale,
+                buttons = btns,
+            }
         end
 
         function Chrome:buildSettingsTabBlocks(tab_idx, inner_w)
@@ -1053,13 +1185,25 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
 
             if tab_idx == TAB_READING_MODE then
                 return {
-                    self:_buildOptionBlock("reading_mode", tr("阅读模式"), Options.READING_MODE_OPTIONS, eff, overrides, w, true),
                     self:_buildOptionBlock(
-                        "screen_rotation", tr("屏幕旋转"), Options.SCREEN_ROTATION_OPTIONS, eff, overrides, w, true
+                        "reading_mode", tr("阅读模式"),
+                        D.resolveOptions(Options, "getReadingModeOptions", "READING_MODE_OPTIONS"),
+                        eff, overrides, w, true
                     ),
-                    self:_buildOptionBlock("scale_type", tr("缩放类型"), Options.SCALE_TYPE_OPTIONS, eff, overrides, w, false),
                     self:_buildOptionBlock(
-                        "zoom_start_position", tr("缩放起始位置"), Options.ZOOM_START_OPTIONS, eff, overrides, w, false
+                        "screen_rotation", tr("屏幕旋转"),
+                        D.resolveOptions(Options, "getScreenRotationOptions", "SCREEN_ROTATION_OPTIONS"),
+                        eff, overrides, w, true
+                    ),
+                    self:_buildOptionBlock(
+                        "scale_type", tr("缩放类型"),
+                        D.resolveOptions(Options, "getScaleTypeOptions", "SCALE_TYPE_OPTIONS"),
+                        eff, overrides, w, false
+                    ),
+                    self:_buildOptionBlock(
+                        "zoom_start_position", tr("缩放起始位置"),
+                        D.resolveOptions(Options, "getZoomStartOptions", "ZOOM_START_OPTIONS"),
+                        eff, overrides, w, false
                     ),
                     self:_buildToggleBlock("landscape_zoom_wide", tr("横屏自动缩放宽图"), eff, overrides, w, false),
                     self:_buildToggleBlock("tap_pan_wide_first", tr("点击翻页优先平移宽图"), eff, overrides, w, false),
@@ -1068,13 +1212,21 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                     self:_buildToggleBlock("reverse_split_order", tr("反转拆分顺序"), eff, overrides, w, true),
                     self:_buildToggleBlock("rotate_wide_pages", tr("旋转宽幅双页适配屏幕"), eff, overrides, w, false),
                     self:_buildToggleBlock("rotate_wide_reverse", tr("反向旋转 180°"), eff, overrides, w, false),
-                    self:_buildOptionBlock("dual_page_mode", tr("单页并排合并双页"), Options.DUAL_PAGE_OPTIONS, eff, overrides, w, true),
-                    self:_buildToggleBlock("cover_first", tr("双页首页单放（Cover First）"), eff, overrides, w, true),
                     self:_buildOptionBlock(
-                        "tap_zone_scheme", tr("点击区域方案"), Options.TAP_ZONE_SCHEME_OPTIONS, eff, overrides, w, false
+                        "dual_page_mode", tr("单页并排合并双页"),
+                        D.resolveOptions(Options, "getDualPageOptions", "DUAL_PAGE_OPTIONS"),
+                        eff, overrides, w, true
+                    ),
+                    self:_buildToggleBlock("cover_first", tr("双页首页单放"), eff, overrides, w, true),
+                    self:_buildOptionBlock(
+                        "tap_zone_scheme", tr("点击区域方案"),
+                        D.resolveOptions(Options, "getTapZoneSchemeOptions", "TAP_ZONE_SCHEME_OPTIONS"),
+                        eff, overrides, w, false
                     ),
                     self:_buildOptionBlock(
-                        "tap_zone_invert", tr("点击区翻转"), Options.TAP_ZONE_INVERT_OPTIONS, eff, overrides, w, false
+                        "tap_zone_invert", tr("点击区翻转"),
+                        D.resolveOptions(Options, "getTapZoneInvertOptions", "TAP_ZONE_INVERT_OPTIONS"),
+                        eff, overrides, w, false
                     ),
                 }
             elseif tab_idx == TAB_GENERAL then
@@ -1106,8 +1258,8 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                     self:_buildToggleBlock("invert_hw_keys", tr("反转实体翻页键"), eff, overrides, w, false),
                     self:_buildOptionBlock(
                         "full_refresh_policy",
-                        tr("全刷消残影策略"),
-                        Options.FULL_REFRESH_POLICY_OPTIONS,
+                        tr("全刷消残影频率"),
+                        D.resolveOptions(Options, "getFullRefreshPolicyOptions", "FULL_REFRESH_POLICY_OPTIONS"),
                         eff,
                         overrides,
                         w,
@@ -1116,7 +1268,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                     self:_buildOptionBlock(
                         "swipe_animation",
                         tr("分段刷新"),
-                        Options.SWIPE_ANIMATION_OPTIONS,
+                        D.resolveOptions(Options, "getSwipeAnimationOptions", "SWIPE_ANIMATION_OPTIONS"),
                         eff,
                         overrides,
                         w,
@@ -1126,19 +1278,123 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                 }
             end
 
-            -- Tab 2: 色彩滤镜
+            -- Tab 2: 色彩滤镜 (Group 1: Server Offload 4D Controls; Group 2: Local Levels/Invert/Grayscale)
             local is_color_screen = D.hasColorScreen(Theme, self.device)
+            local grayscale_on = D.resolveEffectiveValue("grayscale_mode", eff) == true
+            local want_mono = (not is_color_screen) or grayscale_on
+            local caps, OffloadClient = self:_resolveOffloadCapabilities()
+            local offload_cfg = (type(OffloadClient) == "table"
+                and type(OffloadClient.normalizeOffloadConfig) == "function")
+                and OffloadClient.normalizeOffloadConfig(type(eff) == "table" and eff.server_offload or nil)
+                or {
+                    mode = "auto",
+                    anti_moire = "auto",
+                    dither = "floyd16",
+                    sharpen = "standard",
+                    anti_rainbow = false,
+                }
             local offload_badge = self:formatOffloadStatusBadge(eff, is_color_screen)
             self._last_offload_badge_text = offload_badge
             local scr = type(self._getScreen) == "function" and self:_getScreen() or self.screen
+
+            local color_blocks = {}
+            if caps.offload_enabled == true then
+                color_blocks[#color_blocks + 1] = self:_buildOffloadChipRow(
+                    "server_offload_mode",
+                    offload_badge,
+                    {
+                        { id = "offload_mode_auto", value = "auto", label = tr("自动") },
+                        { id = "offload_mode_crisp_bw", value = "crisp_bw", label = tr("锐利黑白") },
+                        { id = "offload_mode_balanced", value = "balanced", label = tr("平衡") },
+                        { id = "offload_mode_fast", value = "fast", label = tr("极速") },
+                        { id = "offload_mode_off", value = "off", label = tr("关") },
+                    },
+                    offload_cfg.mode,
+                    function(val)
+                        this:_applyServerOffloadPatch({ mode = val })
+                    end,
+                    w,
+                    scr
+                )
+
+                if offload_cfg.mode ~= "off" then
+                    color_blocks[#color_blocks + 1] = self:_buildOffloadChipRow(
+                        "server_offload_anti_moire",
+                        tr("抗摩尔纹"),
+                        {
+                            { id = "offload_am_auto", value = "auto", label = tr("智能自适应") },
+                            { id = "offload_am_pure", value = "pure", label = tr("纯净重采样") },
+                            { id = "offload_am_strong", value = "strong", label = tr("强力去网") },
+                            { id = "offload_am_off", value = "off", label = tr("关") },
+                        },
+                        offload_cfg.anti_moire,
+                        function(val)
+                            this:_applyServerOffloadPatch({ anti_moire = val })
+                        end,
+                        w,
+                        scr
+                    )
+
+                    if want_mono then
+                        color_blocks[#color_blocks + 1] = self:_buildOffloadChipRow(
+                            "server_offload_dither",
+                            tr("服务端抖动"),
+                            {
+                                { id = "offload_dither_floyd16", value = "floyd16", label = "Floyd" },
+                                { id = "offload_dither_atkinson16", value = "atkinson16", label = "Atkinson" },
+                                { id = "offload_dither_bayer16", value = "bayer16", label = "Bayer" },
+                                { id = "offload_dither_none", value = "none", label = tr("关") },
+                            },
+                            offload_cfg.dither,
+                            function(val)
+                                this:_applyServerOffloadPatch({ dither = val })
+                            end,
+                            w,
+                            scr
+                        )
+                    end
+
+                    color_blocks[#color_blocks + 1] = self:_buildOffloadChipRow(
+                        "server_offload_sharpen",
+                        tr("线条锐化"),
+                        {
+                            { id = "offload_sharpen_standard", value = "standard", label = tr("标准") },
+                            { id = "offload_sharpen_soft", value = "soft", label = tr("柔和") },
+                            { id = "offload_sharpen_strong", value = "strong", label = tr("增强") },
+                            { id = "offload_sharpen_off", value = "off", label = tr("关") },
+                        },
+                        offload_cfg.sharpen,
+                        function(val)
+                            this:_applyServerOffloadPatch({ sharpen = val })
+                        end,
+                        w,
+                        scr
+                    )
+
+                    if is_color_screen and not want_mono then
+                        color_blocks[#color_blocks + 1] = SettingToggleBlock:new{
+                            key = "server_offload_anti_rainbow",
+                            title = tr("彩墨去彩虹纹"),
+                            value = offload_cfg.anti_rainbow == true,
+                            show_reset = false,
+                            width = w,
+                            text_scale = self.text_scale,
+                            on_toggle = function(val)
+                                this:_applyServerOffloadPatch({ anti_rainbow = val == true })
+                            end,
+                        }
+                    end
+                end
+            end
+
             local lvl_en = D.resolveEffectiveValue("levels_enabled", eff) == true
             local lvl_blk = tonumber(D.resolveEffectiveValue("levels_black_point", eff))
             local lvl_wht = tonumber(D.resolveEffectiveValue("levels_white_point", eff))
             local lvl_gam = tonumber(D.resolveEffectiveValue("levels_gamma", eff))
             local presets_row = ButtonRowBlock:new{
                 key = "levels_presets",
-                header_badge = offload_badge,
-                offload_badge_text = offload_badge,
+                header_badge = (caps.offload_enabled ~= true) and offload_badge or nil,
+                offload_badge_text = (caps.offload_enabled ~= true) and offload_badge or nil,
                 screen = scr,
                 width = w,
                 text_scale = self.text_scale,
@@ -1149,6 +1405,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                         text = tr("原图关闭"),
                         selected = (not lvl_en),
                         font_size = 13,
+                        screen = scr,
                         text_scale = self.text_scale,
                         callback = function()
                             this:_applyLevelsPreset(this._active_scope, "off")
@@ -1159,6 +1416,7 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                         text = tr("墨水屏净底强对比 12/88/46"),
                         selected = (lvl_en and lvl_blk == 12 and lvl_wht == 88 and lvl_gam == 46),
                         font_size = 13,
+                        screen = scr,
                         text_scale = self.text_scale,
                         callback = function()
                             this:_applyLevelsPreset(this._active_scope, "eink_contrast")
@@ -1167,14 +1425,22 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                 },
             }
 
-            local color_blocks = {
-                presets_row,
-                self:_buildToggleBlock("levels_enabled", tr("净底强对比（色阶）"), eff, overrides, w, false),
-                self:_buildStepperBlock("levels_black_point", tr("输入黑场"), 0, 95, 1, eff, overrides, w),
-                self:_buildStepperBlock("levels_white_point", tr("输入白场"), 5, 100, 1, eff, overrides, w),
-                self:_buildStepperBlock("levels_gamma", tr("伽马中点"), 5, 95, 1, eff, overrides, w),
-                self:_buildToggleBlock("invert_colors", tr("反色模式"), eff, overrides, w, false),
-            }
+            color_blocks[#color_blocks + 1] = presets_row
+            color_blocks[#color_blocks + 1] = self:_buildToggleBlock(
+                "levels_enabled", tr("净底强对比（色阶）"), eff, overrides, w, false
+            )
+            color_blocks[#color_blocks + 1] = self:_buildStepperBlock(
+                "levels_black_point", tr("输入黑场"), 0, 95, 1, eff, overrides, w
+            )
+            color_blocks[#color_blocks + 1] = self:_buildStepperBlock(
+                "levels_white_point", tr("输入白场"), 5, 100, 1, eff, overrides, w
+            )
+            color_blocks[#color_blocks + 1] = self:_buildStepperBlock(
+                "levels_gamma", tr("伽马中点"), 5, 95, 1, eff, overrides, w
+            )
+            color_blocks[#color_blocks + 1] = self:_buildToggleBlock(
+                "invert_colors", tr("反色模式"), eff, overrides, w, false
+            )
 
             -- Grayscale toggle ONLY shown on color e-ink screens (Device:hasColorScreen() == true).
             if is_color_screen then
@@ -1308,10 +1574,7 @@ function DrawerBlocks.build(deps)
     local Options = cfg.options or cfg.ReaderChrome or {}
     local tr = cfg.gettext
     if type(tr) ~= "function" then
-        local gettext_mod = type(Theme.safeRequire) == "function" and Theme.safeRequire("gettext") or nil
-        tr = type(gettext_mod) == "function" and gettext_mod or function(s)
-            return s
-        end
+        tr = defaultTranslate
     end
 
     local blocks = {

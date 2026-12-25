@@ -413,6 +413,7 @@ function MangaReader:init()
     self._orig_rotation_mode = nil
     self._orig_rotation_captured = false
     self._applied_rotation_mode = nil
+    self.dithered = false
 
     self.raw_cache = {}
     self._raw_cache_bytes = 0
@@ -847,11 +848,54 @@ function MangaReader:prevVolume(opts)
     return self:switchVolume(prev_book, prev_idx, opts)
 end
 
+-- Device:canHWDither() MUST be invoked safely with colon + parentheses (INVARIANT §1.6).
+function MangaReader:_canDeviceHWDither()
+    local dev = H.getDevice(self.device)
+    local fn = Theme.getMethod(dev, "canHWDither")
+    if fn then
+        local ok, val = pcall(fn, dev)
+        if ok then
+            return val == true
+        end
+    end
+    return false
+end
+
+function MangaReader:_isSlotServerDithered(slot, book_id, gen)
+    if type(slot) ~= "table" or type(slot.items) ~= "table" then
+        return false
+    end
+    local bid = book_id or self:getBookId()
+    local cur_gen = gen or self:getRenderProfileGen()
+    for i = 1, #slot.items do
+        local entry = self:_getDecodedStash(bid, H.slotItemCacheKey(slot, slot.items[i]), cur_gen)
+        if entry and type(entry.meta) == "table" and type(entry.meta.applied_ops) == "table"
+            and entry.meta.applied_ops.dithered == true then
+            return true
+        end
+    end
+    return false
+end
+
+function MangaReader:_syncSlotDitherState(slot, book_id, gen)
+    local server_dithered
+    if self._zoom_active and self.quadrant_zoom and self.quadrant_zoom.is_hd == true then
+        server_dithered = false
+    else
+        server_dithered = self:_isSlotServerDithered(slot, book_id, gen)
+    end
+    local want_hw_dither = (not server_dithered) and self:_canDeviceHWDither()
+    self.dithered = want_hw_dither
+    return want_hw_dither
+end
+
 function MangaReader:triggerFullRefresh()
     if self.swipe_governor and type(self.swipe_governor.resetGhosting) == "function" then
         pcall(self.swipe_governor.resetGhosting, self.swipe_governor)
     end
-    self:_setDirty("full")
+    local slot = self:getCurrentSlot()
+    local want_hw_dither = self:_syncSlotDitherState(slot, self:getBookId(), self:getRenderProfileGen())
+    self:_setDirty("full", want_hw_dither)
     return true
 end
 
@@ -1104,10 +1148,14 @@ end
 -- Zero-Composite Direct Dual-Page Rendering (`paintTo`)
 -- ============================================================================
 
-function MangaReader:_setDirty(mode)
+function MangaReader:_setDirty(mode, dither)
     local ui = self._shown_on_ui or H.getUIManager(self.ui_manager)
     if type(ui) == "table" and type(ui.setDirty) == "function" then
-        ui:setDirty(self, mode or "partial")
+        if type(dither) == "boolean" then
+            ui:setDirty(self, mode or "partial", nil, dither)
+        else
+            ui:setDirty(self, mode or "partial")
+        end
     end
 end
 
@@ -1194,6 +1242,7 @@ function MangaReader:paintTo(bb, x, y)
     local gen = self:getRenderProfileGen()
     local book_id = self:getBookId()
     local rendered_any = false
+    self:_syncSlotDitherState(slot, book_id, gen)
 
     if self._zoom_active and self.quadrant_zoom and type(self.quadrant_zoom.getCurrentBlitbuffer) == "function" then
         self:_paintZoomMode(bb, ox, oy, sw, sh)

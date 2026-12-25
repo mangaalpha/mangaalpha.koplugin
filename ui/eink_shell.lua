@@ -26,7 +26,9 @@ local ShellFallbacks = require("ui/shell_fallbacks")
 local ShellCatalogIO = require("ui/shell_catalog_io")
 local ShellSubviews = require("ui/shell_subviews")
 local DetailHelpers = require("ui/detail_helpers")
+local OffloadClient = require("reader/offload_client")
 local RemoteControl = require("remote_control")
+local I18n = require("ui/i18n")
 
 local H = ShellFallbacks.H
 local UIUtil = DetailHelpers.Util
@@ -66,6 +68,19 @@ EinkShell.SORT_OPTIONS = {
     { key = "metadata.titleSort,asc", label = "标题" },
     { key = "bgmRank,asc", label = "Bangumi 排名" },
 }
+
+function EinkShell.getTabLabel(tab_id)
+    return _(EinkShell.TAB_LABELS[tab_id] or tab_id)
+end
+
+function EinkShell.getSortOptions()
+    local out = {}
+    for i = 1, #EinkShell.SORT_OPTIONS do
+        local opt = EinkShell.SORT_OPTIONS[i]
+        out[i] = { key = opt.key, label = _(opt.label) }
+    end
+    return out
+end
 
 local function isValidSortKey(key)
     if type(key) ~= "string" then
@@ -144,26 +159,28 @@ function EinkShell:_getNetworkMgr()
 end
 
 function EinkShell:_resolveDeviceId()
+    local raw = nil
     if type(self.device_id) == "string" and self.device_id ~= "" then
-        return self.device_id
-    end
-    if self.api_client and type(self.api_client.device_id) == "string" and self.api_client.device_id ~= "" then
-        return self.api_client.device_id
-    end
-    if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
+        raw = self.device_id
+    elseif self.api_client and type(self.api_client.device_id) == "string" and self.api_client.device_id ~= "" then
+        raw = self.api_client.device_id
+    elseif type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
         local ok, sid = pcall(G_reader_settings.readSetting, G_reader_settings, "device_id")
         if ok and type(sid) == "string" and sid ~= "" then
-            return sid
+            raw = sid
         end
     end
-    if type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
-        return DEVICE_ID
+    if raw == nil and type(DEVICE_ID) == "string" and DEVICE_ID ~= "" then
+        raw = DEVICE_ID
     end
-    local dev = self:_getDevice()
-    if type(dev) == "table" and type(dev.model) == "string" and dev.model ~= "" then
-        return dev.model
+    if raw == nil then
+        local dev = self:_getDevice()
+        if type(dev) == "table" and type(dev.model) == "string" and dev.model ~= "" then
+            raw = dev.model
+        end
     end
-    return "default-device"
+    local clean = OffloadClient.sanitizeDeviceId(raw, "default-device")
+    return clean
 end
 
 local function isLoopbackServerUrl(url)
@@ -230,6 +247,11 @@ function EinkShell:_loadConfigAndPrefs(restore_shelf_state)
     self.theme_mode = UIUtil.resolveConfigThemeMode(cfg, self.device_id, self._theme)
     if self._theme and type(self._theme.setThemeMode) == "function" then
         self._theme.setThemeMode(self.theme_mode, self:_getScreen())
+    end
+    if type(prefs.language) == "string" and prefs.language ~= "" then
+        self.language_mode = I18n.setLanguageMode(prefs.language)
+    else
+        self.language_mode = I18n.getLanguageMode()
     end
     if self._explicit_remote_control ~= nil then
         self.remote_control_enabled = (self._explicit_remote_control == true)
@@ -489,6 +511,37 @@ function EinkShell:applyThemeMode(mode)
         self:_markDirty("full")
     end
     return norm
+end
+
+function EinkShell:_onLanguageChanged(mode)
+    if mode ~= nil then
+        self.language_mode = I18n.setLanguageMode(mode)
+    else
+        self.language_mode = I18n.getLanguageMode()
+    end
+    if self._closed then
+        return self.language_mode
+    end
+    self.pager_bar = nil
+    if self.mode == "shelf" then
+        if type(self.items) == "table" and #self.items > 0 and self.grid and type(self.grid.setItems) == "function" then
+            self.grid:setItems(self.items, self.grid_layout)
+        end
+        self:_computeGridLayout()
+        self:_rebuildShelfUI()
+        if self.active_tab == "settings" and self._embedded_settings
+            and type(self._embedded_settings.rebuild) == "function" then
+            self._embedded_settings:rebuild()
+        end
+    elseif self.setup_view and type(self.setup_view._rebuildUI) == "function" then
+        self.setup_view:_rebuildUI()
+    end
+    local ui_mgr = self:_getUIManager()
+    self.last_refresh_mode = "full"
+    if ui_mgr and type(ui_mgr.setDirty) == "function" then
+        ui_mgr:setDirty("all", "full")
+    end
+    return self.language_mode
 end
 
 function EinkShell:rebuild()
@@ -973,15 +1026,36 @@ function EinkShell:_buildTabBar(screen_w)
     local n_tabs = #EinkShell.TABS
     local base_w = math.max(48, math.floor(screen_w / n_tabs))
     local rem = math.max(0, screen_w - base_w * n_tabs)
+    local tab_font_size = 16
+    if type(self._theme.measureText) == "function" and type(self._theme.scaleFont) == "function" then
+        local max_inner = math.max(24, base_w - 8)
+        while tab_font_size > 12 do
+            local fits = true
+            local pt = self._theme.scaleFont(tab_font_size, ts)
+            for i = 1, n_tabs do
+                local lbl = EinkShell.getTabLabel(EinkShell.TABS[i])
+                local tw = self._theme.measureText(lbl, pt, true)
+                if tw > max_inner then
+                    fits = false
+                    break
+                end
+            end
+            if fits then
+                break
+            end
+            tab_font_size = tab_font_size - 1
+        end
+    end
     local tab_buttons = {}
     for i = 1, n_tabs do
         local tab_id = EinkShell.TABS[i]
         local is_active = (self.active_tab == tab_id)
         tab_buttons[i] = self._theme.MonoButton:new{
-            text = _(EinkShell.TAB_LABELS[tab_id] or tab_id),
+            text = EinkShell.getTabLabel(tab_id),
             selected = is_active,
             active = is_active,
             width = base_w + (i <= rem and 1 or 0),
+            font_size = tab_font_size,
             padding_h = 2,
             border = is_active and self._theme.BORDER_THICK or self._theme.BORDER_THIN,
             text_scale = ts, screen = scr,

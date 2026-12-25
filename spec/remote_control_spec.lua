@@ -483,4 +483,119 @@ describe("remote_control external remote bridge", function()
             RemoteControl.formatStatusText({ available = true, running = true, port = 9090 })
         )
     end)
+
+    it("supports IterateRotation, SwapRotation, InvertRotation and blocks passthrough for all 8 events on modals (R4)", function()
+        local cur_rot = 0
+        local screen_rot_calls = {}
+        local cb_rot_calls = {}
+        local refresh_calls = 0
+        local ui_dirty = 0
+
+        local screen = {
+            getRotationMode = function()
+                return cur_rot
+            end,
+            setRotationMode = function(_, r)
+                cur_rot = r
+                screen_rot_calls[#screen_rot_calls + 1] = r
+            end,
+        }
+        local ui_mgr = {
+            setDirty = function()
+                ui_dirty = ui_dirty + 1
+            end,
+        }
+
+        local w = {}
+        RemoteControl.bindView(w, {
+            is_enabled = true,
+            screen = screen,
+            ui_manager = ui_mgr,
+            on_full_refresh = function() refresh_calls = refresh_calls + 1 end,
+            on_set_rotation = function(r) cb_rot_calls[#cb_rot_calls + 1] = r end,
+        })
+
+        -- onIterateRotation: 0 -> 1 -> 2 -> 3 -> 0
+        assert.is_true(w:onIterateRotation())
+        assert.is_true(w:onIterateRotation())
+        assert.is_true(w:onIterateRotation())
+        assert.is_true(w:onIterateRotation())
+        assert.are.same({ 1, 2, 3, 0 }, screen_rot_calls)
+        assert.are.same({ 1, 2, 3, 0 }, cb_rot_calls)
+
+        -- onSwapRotation: 0 <-> 1, 2 <-> 3
+        screen_rot_calls = {}
+        cur_rot = 0
+        assert.is_true(w:onSwapRotation())
+        assert.are.equal(1, cur_rot)
+        assert.is_true(w:onSwapRotation())
+        assert.are.equal(0, cur_rot)
+        cur_rot = 2
+        assert.is_true(w:onSwapRotation())
+        assert.are.equal(3, cur_rot)
+        assert.is_true(w:onSwapRotation())
+        assert.are.equal(2, cur_rot)
+        assert.are.same({ 1, 0, 3, 2 }, screen_rot_calls)
+
+        -- onInvertRotation: 0 <-> 2, 1 <-> 3
+        screen_rot_calls = {}
+        cur_rot = 0
+        assert.is_true(w:onInvertRotation())
+        assert.are.equal(2, cur_rot)
+        assert.is_true(w:onInvertRotation())
+        assert.are.equal(0, cur_rot)
+        cur_rot = 1
+        assert.is_true(w:onInvertRotation())
+        assert.are.equal(3, cur_rot)
+        assert.is_true(w:onInvertRotation())
+        assert.are.equal(1, cur_rot)
+        assert.are.same({ 2, 0, 3, 1 }, screen_rot_calls)
+
+        -- Modal with block_passthrough=true MUST swallow FullRefresh, SetRotationMode, and all 3 relative rotations
+        local modal = {}
+        RemoteControl.bindView(modal, {
+            block_passthrough = true,
+            screen = screen,
+            ui_manager = ui_mgr,
+            on_full_refresh = function() error("modal must not fire full refresh when blocked") end,
+            on_set_rotation = function() error("modal must not fire rotation when blocked") end,
+        })
+
+        local stack = { w, modal }
+        local function dispatch(handler_name, arg)
+            for i = #stack, 1, -1 do
+                local res = stack[i][handler_name](stack[i], arg)
+                if res then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local rot_before = #screen_rot_calls
+        local cb_before = #cb_rot_calls
+        assert.is_true(dispatch("onFullRefresh"))
+        assert.is_true(dispatch("onSetRotationMode", 2))
+        assert.is_true(dispatch("onIterateRotation"))
+        assert.is_true(dispatch("onSwapRotation"))
+        assert.is_true(dispatch("onInvertRotation"))
+        assert.are.equal(0, refresh_calls)
+        assert.are.equal(0, ui_dirty)
+        assert.are.equal(rot_before, #screen_rot_calls)
+        assert.are.equal(cb_before, #cb_rot_calls)
+
+        -- Disabled view ignores relative rotations & preserves pre-existing handlers
+        local legacy_called = 0
+        local legacy = {
+            onIterateRotation = function()
+                legacy_called = legacy_called + 1
+                return "legacy_iter"
+            end,
+        }
+        RemoteControl.bindView(legacy, { is_enabled = false, screen = screen })
+        assert.are.equal("legacy_iter", legacy:onIterateRotation())
+        assert.are.equal(1, legacy_called)
+        assert.is_nil(legacy:onSwapRotation())
+        assert.is_nil(legacy:onInvertRotation())
+    end)
 end)

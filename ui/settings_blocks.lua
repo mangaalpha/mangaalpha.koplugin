@@ -34,6 +34,11 @@ function Util.tryRequire(name)
     return nil
 end
 
+local I18n = Util.tryRequire("ui.i18n") or Util.tryRequire("ui/i18n")
+local _ = (type(I18n) == "table" and type(I18n.t) == "function") and I18n.t or function(s)
+    return s
+end
+
 function Util.resolveLfs()
     local loaded_ko = package.loaded["libs/libkoreader-lfs"]
     if type(loaded_ko) == "table" then
@@ -130,11 +135,11 @@ end
 -- Strip credentials/API keys/private paths before rendering any UI string.
 function Util.formatSafeServerUrl(raw_url)
     if type(raw_url) ~= "string" or raw_url == "" then
-        return "未配置"
+        return _("未配置")
     end
     local trimmed = raw_url:match("^%s*(.-)%s*$")
     if trimmed == "" then
-        return "未配置"
+        return _("未配置")
     end
     -- Strip accidental embedded userinfo (scheme://user:pass@host -> scheme://host).
     local safe = trimmed:gsub("^([A-Za-z][A-Za-z0-9%+%.%-]*://)[^/%?#%s]+@", "%1")
@@ -172,9 +177,9 @@ function Util.formatMaskedProxyEndpoint(auth)
     local standalone_pwd = type(a.proxy_password) == "string" and a.proxy_password ~= ""
     if raw_url == "" then
         if standalone_pwd then
-            return "未设置 · 密码：已设置"
+            return _("未设置 · 密码：已设置")
         end
-        return "未设置"
+        return _("未设置")
     end
     local ProxyTunnel = Util.tryRequire("net/proxy_tunnel")
     local parsed = nil
@@ -185,15 +190,15 @@ function Util.formatMaskedProxyEndpoint(auth)
         end
     end
     local has_pwd = standalone_pwd or (parsed ~= nil and type(parsed.password) == "string" and parsed.password ~= "")
-    local pwd_label = has_pwd and "已设置" or "未设置"
+    local pwd_label = has_pwd and _("已设置") or _("未设置")
     if parsed and type(parsed.scheme) == "string" and type(parsed.port) == "number" then
-        return string.format("%s://***:%d · 密码：%s", parsed.scheme, parsed.port, pwd_label)
+        return string.format(_("%s://***:%d · 密码：%s"), parsed.scheme, parsed.port, pwd_label)
     end
     local scheme = raw_url:match("^([A-Za-z][A-Za-z0-9+.-]*)://")
     if scheme then
-        return string.format("%s://*** · 密码：%s", string.lower(scheme), pwd_label)
+        return string.format(_("%s://*** · 密码：%s"), string.lower(scheme), pwd_label)
     end
-    return string.format("*** · 密码：%s", pwd_label)
+    return string.format(_("*** · 密码：%s"), pwd_label)
 end
 
 function Util.formatBytes(bytes)
@@ -375,8 +380,8 @@ function Fallback.showConfirm(opts)
         _dialog_type = "confirm",
         title = opts and opts.title or "",
         text = opts and (opts.text or opts.message) or "",
-        confirm_text = opts and opts.confirm_text or "确认",
-        cancel_text = opts and opts.cancel_text or "取消",
+        confirm_text = opts and opts.confirm_text or _("确认"),
+        cancel_text = opts and opts.cancel_text or _("取消"),
         on_confirm = opts and opts.on_confirm,
         on_cancel = opts and opts.on_cancel,
     }
@@ -544,9 +549,9 @@ function Util.resolveTheme(injected)
         normalizeThemeMode = type(mod.normalizeThemeMode) == "function" and mod.normalizeThemeMode or normMode,
         getThemeModeLabel = type(mod.getThemeModeLabel) == "function" and mod.getThemeModeLabel or function(m)
             local nm = normMode(m)
-            if nm == "light" then return "白天" end
-            if nm == "dark" then return "黑夜" end
-            return "跟随宿主"
+            if nm == "light" then return _("白天") end
+            if nm == "dark" then return _("黑夜") end
+            return _("跟随宿主")
         end,
         setThemeMode = syncLoadedThemes,
         getThemeMode = type(mod.getThemeMode) == "function" and mod.getThemeMode or function()
@@ -639,11 +644,12 @@ function Util.makeInfoRowWidget(label, value, width, theme, text_scale, screen)
     local surface, ink = Util.resolvePalette(theme, screen)
 
     if not (FrameContainer and VerticalGroup and TextWidget and Blitbuffer and Font) then
+        local sep = (type(I18n) == "table" and I18n.getEffectiveLanguage() == "en") and ": " or "："
         return {
             _kind = "InfoRow",
             label = label,
             value = value,
-            text = label .. "：" .. value,
+            text = label .. sep .. value,
             width = width,
             bg = surface,
             fg = ink,
@@ -824,7 +830,7 @@ function Util.buildRootTree(view, visible_blocks)
         local pager_row = HorizontalGroup:new{ align = "center" }
         pager_row[#pager_row + 1] = view._sub_pager_buttons.prev
         pager_row[#pager_row + 1] = TextWidget:new{
-            text = string.format("  第 %d / %d 页  ", view._sub_page, #view._sub_pages),
+            text = "  " .. string.format(_("第 %d / %d 页"), view._sub_page, #view._sub_pages) .. "  ",
             fgcolor = ink,
             face = Font:getFace("smallinfofont", theme.scaleFont(14, ts)),
         }
@@ -987,6 +993,8 @@ function Util.paintFallback(view, bb, rx, ry, view_w, view_h)
     cur_y = cur_y + 12
     local content_w = math.max(100, view_w - pad_x * 2)
     local visible = view._visible_blocks or {}
+    local title_pt = theme.scaleFont(15, ts)
+    local title_lh = math.max(24, theme.lineHeight and theme.lineHeight(title_pt, true) or math.ceil(title_pt * 1.4))
     for i = 1, #visible do
         local blk = visible[i]
         local w = blk.widget
@@ -999,11 +1007,11 @@ function Util.paintFallback(view, bb, rx, ry, view_w, view_h)
                 theme.paintBorder(bb, rx + pad_x, cur_y, content_w, bh, theme.BORDER_THIN, ink)
             end
             if theme.paintText then
-                theme.paintText(bb, rx + pad_x + 10, cur_y + 6, content_w - 20, 24, w.title or "", theme.scaleFont(15, ts), {
+                theme.paintText(bb, rx + pad_x + 10, cur_y + 6, content_w - 20, title_lh, w.title or "", title_pt, {
                     fg = ink, bg = surface, bold = true, align = "left",
                 })
             end
-            local cx, cy = rx + pad_x + 10, cur_y + 34
+            local cx, cy = rx + pad_x + 10, cur_y + 6 + title_lh + 4
             for j = 1, #w.chips do
                 local chip = w.chips[j]
                 local csz = type(chip.getSize) == "function" and chip:getSize() or { w = 100, h = 36 }
@@ -1012,23 +1020,43 @@ function Util.paintFallback(view, bb, rx, ry, view_w, view_h)
                 cx = cx + csz.w + 8
             end
         elseif type(w) == "table" and theme.paintText then
-            theme.paintText(bb, rx + pad_x + 8, cur_y, content_w - 16, bh, w.text or "", theme.scaleFont(15, ts), {
+            theme.paintText(bb, rx + pad_x + 8, cur_y, content_w - 16, bh, w.text or "", title_pt, {
                 fg = ink, bg = surface, align = "left",
             })
         end
+        blk.dimen = { x = rx + pad_x, y = cur_y, w = content_w, h = bh }
         cur_y = cur_y + bh + 6
     end
 
     if #view._sub_pages > 1 and view._sub_pager_buttons then
         local px = rx + pad_x
+        local pager_h = 0
         for _i, pbtn in ipairs({ view._sub_pager_buttons.prev, view._sub_pager_buttons.next }) do
             if pbtn then
                 local psz = type(pbtn.getSize) == "function" and pbtn:getSize() or { w = 100, h = 40 }
                 if type(pbtn.paintTo) == "function" then pbtn:paintTo(bb, px, cur_y) end
                 setChildDimen(theme, pbtn, px, cur_y, psz.w, psz.h)
                 px = px + psz.w + 24
+                pager_h = math.max(pager_h, psz.h)
             end
         end
+        view._sub_pager_dimen = { x = rx + pad_x, y = cur_y, w = content_w, h = pager_h }
+    else
+        view._sub_pager_dimen = nil
+    end
+
+    local footer_lh = theme.lineHeight and theme.lineHeight(theme.scaleFont(13, ts), false)
+        or math.ceil(theme.scaleFont(13, ts) * 1.4)
+    local footer_h = tonumber(view._footer_h) or (footer_lh + 20 + theme.BORDER_THIN)
+    local footer_top = ry + view_h - footer_h
+    view._rendered_footer_top_y = footer_top
+    if theme.paintRect then
+        theme.paintRect(bb, rx, footer_top, view_w, theme.BORDER_THIN, ink)
+    end
+    if theme.paintText then
+        theme.paintText(bb, rx + 10, footer_top + theme.BORDER_THIN + 4, math.max(100, view_w - 20),
+            footer_h - theme.BORDER_THIN - 8, view.status_text or view.footer_hint or "",
+            theme.scaleFont(13, ts), { fg = ink, bg = surface, align = "left" })
     end
 end
 
@@ -1093,15 +1121,22 @@ function Util.openProxyConfigDialog(view, opts)
     local function openFieldInput(field)
         local title, desc, init_val, text_type
         if field == "url" then
-            title, desc, init_val = "代理服务器地址", "支持 http://、socks5://、socks5h://（留空则清除）", auth.proxy_url or ""
+            title = _("代理服务器地址")
+            desc = _("支持 http://、socks5://、socks5h://（留空则清除）")
+            init_val = auth.proxy_url or ""
         elseif field == "username" then
-            title, desc, init_val = "代理用户名（可选）", "无需认证可留空", auth.proxy_username or ""
+            title = _("代理用户名（可选）")
+            desc = _("无需认证可留空")
+            init_val = auth.proxy_username or ""
         else
-            title, desc, init_val, text_type = "代理密码（可选）", "留空则清除已保存密码", "", "password"
+            title = _("代理密码（可选）")
+            desc = _("留空则清除已保存密码")
+            init_val = ""
+            text_type = "password"
         end
         local input_dlg = view.modal_sheet.showTextInputDialog({
             title = title, description = desc, input = init_val, text_type = text_type,
-            confirm_text = "保存", cancel_text = "取消", text_scale = view.text_scale,
+            confirm_text = _("保存"), cancel_text = _("取消"), text_scale = view.text_scale,
             ui_manager = options.ui_manager or view.ui_manager,
             screen = options.screen or view.screen, auto_show = options.auto_show,
             on_confirm = function(raw_val, dlg_ref)
@@ -1127,13 +1162,13 @@ function Util.openProxyConfigDialog(view, opts)
     end
 
     local choices = {
-        { id = "url", value = "url", label = "编辑代理地址（http / socks5 / socks5h）" },
-        { id = "username", value = "username", label = "编辑代理用户名（可选）" },
-        { id = "password", value = "password", label = "编辑代理密码（可选）" },
-        { id = "clear_auth", value = "clear_auth", label = "清除代理认证信息" },
+        { id = "url", value = "url", label = _("编辑代理地址（http / socks5 / socks5h）") },
+        { id = "username", value = "username", label = _("编辑代理用户名（可选）") },
+        { id = "password", value = "password", label = _("编辑代理密码（可选）") },
+        { id = "clear_auth", value = "clear_auth", label = _("清除代理认证信息") },
     }
     local dlg = view.modal_sheet.showChoiceDialog({
-        title = "配置网络代理", choices = choices, items = choices, text_scale = view.text_scale,
+        title = _("配置网络代理"), choices = choices, items = choices, text_scale = view.text_scale,
         ui_manager = options.ui_manager or view.ui_manager,
         screen = options.screen or view.screen, auto_show = options.auto_show,
         on_select = function(action_id)
@@ -1150,6 +1185,25 @@ function Util.openProxyConfigDialog(view, opts)
     return dlg
 end
 
+function Util.translateInspectorStatus(inspector_text)
+    if type(inspector_text) ~= "string" or inspector_text == "" then
+        return ""
+    end
+    local tr_text = _(inspector_text)
+    if tr_text ~= inspector_text then
+        return tr_text
+    end
+    local port_run = inspector_text:match("^运行中（端口 (%d+)，仅限受信任局域网）$")
+    if port_run then
+        return string.format(_("运行中（端口 %d，仅限受信任局域网）"), tonumber(port_run))
+    end
+    local port_stop = inspector_text:match("^未启动（端口 (%d+)）$")
+    if port_stop then
+        return string.format(_("未启动（端口 %d）"), tonumber(port_stop))
+    end
+    return inspector_text
+end
+
 function Util.formatProxyTestResult(arg1, arg2, auth, diag)
     local res
     if type(arg1) == "table" then
@@ -1163,28 +1217,28 @@ function Util.formatProxyTestResult(arg1, arg2, auth, diag)
     local ok_probe = (res.ok == true)
     local route_label
     if res.route == "direct" or res.via_proxy == false then
-        route_label = "直连"
+        route_label = _("直连")
     elseif res.route == "proxy" or res.via_proxy == true then
-        route_label = "代理"
+        route_label = _("代理")
     else
-        route_label = (auth and auth.proxy_mode == "off") and "直连" or "代理"
+        route_label = (auth and auth.proxy_mode == "off") and _("直连") or _("代理")
     end
     local svc_label
     if res.service == "mangaalpha" then
-        svc_label = "service=mangaalpha（校验通过）"
+        svc_label = _("service=mangaalpha（校验通过）")
     elseif type(res.service) == "string" and res.service ~= "" then
-        svc_label = "service=" .. Util.sanitizeUiText(res.service, diag, auth) .. "（不匹配）"
+        svc_label = "service=" .. Util.sanitizeUiText(res.service, diag, auth) .. _("（不匹配）")
     else
-        svc_label = ok_probe and "service=mangaalpha（校验通过）" or "未通过 mangaalpha 校验"
+        svc_label = ok_probe and _("service=mangaalpha（校验通过）") or _("未通过 mangaalpha 校验")
     end
     local ms_num = tonumber(res.elapsed_ms)
     local ms_label = ms_num and string.format("%d ms", math.max(0, math.floor(ms_num + 0.5))) or "-- ms"
     local summary
     if ok_probe then
-        summary = string.format("连接成功 · 路由：%s · %s · 耗时 %s", route_label, svc_label, ms_label)
+        summary = string.format(_("连接成功 · 路由：%s · %s · 耗时 %s"), route_label, svc_label, ms_label)
     else
-        local safe_err = Util.sanitizeUiText(res.error or res.reason or "连接失败", diag, auth)
-        summary = string.format("连接失败 · 路由：%s · %s · 耗时 %s（%s）", route_label, svc_label, ms_label, safe_err)
+        local safe_err = Util.sanitizeUiText(res.error or res.reason or _("连接失败"), diag, auth)
+        summary = string.format(_("连接失败 · 路由：%s · %s · 耗时 %s（%s）"), route_label, svc_label, ms_label, safe_err)
     end
     return ok_probe, res, summary
 end
@@ -1194,10 +1248,12 @@ end
 -- ============================================================================
 
 local function addInfoBlock(blocks, view, id, label, value, content_w)
-    view:_recordText(label .. "：" .. value)
+    local tr_label = _(label)
+    local sep = (type(I18n) == "table" and I18n.getEffectiveLanguage() == "en") and ": " or "："
+    view:_recordText(tr_label .. sep .. value)
     blocks[#blocks + 1] = {
         id = id,
-        widget = Util.makeInfoRowWidget(label, value, content_w, view.theme, view.text_scale, view.screen),
+        widget = Util.makeInfoRowWidget(tr_label, value, content_w, view.theme, view.text_scale, view.screen),
         estimated_h = math.floor(72 * view.text_scale),
         focus_rows = {},
     }
@@ -1205,10 +1261,11 @@ end
 
 local function addButtonBlock(blocks, view, id, label, content_w, cb, opts)
     local o = type(opts) == "table" and opts or {}
-    view:_recordText(label)
+    local tr_label = o.raw_label == true and label or _(label)
+    view:_recordText(tr_label)
     local enabled = (o.enabled ~= false)
     local btn = view.theme.MonoButton:new{
-        text = label,
+        text = tr_label,
         width = content_w,
         enabled = enabled,
         bordersize = o.bordersize or view.theme.BORDER_THIN,
@@ -1231,12 +1288,14 @@ end
 local function addToggleBlock(blocks, view, id, label, checked, content_w, cb, opts)
     local o = type(opts) == "table" and opts or {}
     local enabled = (o.enabled ~= false)
-    view:_recordText(label)
-    if type(o.subtitle) == "string" and o.subtitle ~= "" then
-        view:_recordText(o.subtitle)
+    local tr_label = _(label)
+    local tr_sub = (type(o.subtitle) == "string" and o.subtitle ~= "") and _(o.subtitle) or nil
+    view:_recordText(tr_label)
+    if tr_sub then
+        view:_recordText(tr_sub)
     end
     local row = view.theme.MonoToggleRow:new{
-        label = label, title = label, subtitle = o.subtitle, text = label,
+        label = tr_label, title = tr_label, subtitle = tr_sub, text = tr_label,
         checked = checked == true, value = checked == true, enabled = enabled,
         width = content_w, screen = view.screen, text_scale = view.text_scale, show_parent = view,
         callback = cb,
@@ -1244,7 +1303,7 @@ local function addToggleBlock(blocks, view, id, label, checked, content_w, cb, o
     blocks[#blocks + 1] = {
         id = id,
         widget = row,
-        estimated_h = math.floor((o.base_h or (o.subtitle and 84 or 66)) * view.text_scale),
+        estimated_h = math.floor((o.base_h or (tr_sub and 84 or 66)) * view.text_scale),
         focus_rows = enabled and { { row } } or {},
     }
     return row
@@ -1253,16 +1312,18 @@ end
 local function addChipGroupBlock(blocks, view, id, title, options, is_active_fn, content_w, on_select, opts)
     local o = type(opts) == "table" and opts or {}
     local enabled = (o.enabled ~= false)
-    local pad = o.pad or 36
+    local pad = o.pad or (20 + math.max(0, #options - 1) * 8)
     local chip_w = math.floor((content_w - pad) / #options)
     local chips = {}
-    view:_recordText(title)
+    local tr_title = _(title)
+    view:_recordText(tr_title)
     for i = 1, #options do
         local opt = options[i]
         local active = is_active_fn(opt) == true
-        view:_recordText(opt.label)
+        local tr_lbl = _(opt.label)
+        view:_recordText(tr_lbl)
         chips[i] = view.theme.MonoChip:new{
-            text = opt.label,
+            text = tr_lbl,
             selected = active and enabled,
             active = active and enabled,
             enabled = enabled,
@@ -1275,7 +1336,7 @@ local function addChipGroupBlock(blocks, view, id, title, options, is_active_fn,
     end
     blocks[#blocks + 1] = {
         id = id,
-        widget = Util.makeChipGroupWidget(title, chips, content_w, view.theme, view.text_scale, view.screen),
+        widget = Util.makeChipGroupWidget(tr_title, chips, content_w, view.theme, view.text_scale, view.screen),
         estimated_h = math.floor(96 * view.text_scale),
         focus_rows = enabled and { chips } or {},
     }
@@ -1288,7 +1349,9 @@ local function buildAccountBlocks(view, content_w)
 
     addInfoBlock(blocks, view, "account_server", "服务器地址", Util.formatSafeServerUrl(auth.server_url), content_w)
     addInfoBlock(blocks, view, "account_user", "当前账号", view:_formatAccountDisplay(), content_w)
-    addInfoBlock(blocks, view, "account_version", "插件版本", view.PLUGIN_VERSION, content_w)
+    local version_str = type(view._formatPluginVersion) == "function"
+        and view:_formatPluginVersion() or view.PLUGIN_VERSION
+    addInfoBlock(blocks, view, "account_version", "插件版本", version_str, content_w)
 
     view._tls_toggle = addToggleBlock(blocks, view, "account_insecure_tls", "允许内网自签 HTTPS",
         auth.insecure_tls == true, content_w, function(next_val)
@@ -1301,9 +1364,9 @@ local function buildAccountBlocks(view, content_w)
         view.PROXY_MODE_OPTIONS, function(opt) return proxy_mode == opt.key end, content_w,
         function(opt) view:setProxyMode(opt.key) end)
 
-    local proxy_ep_label = "代理服务器地址与认证：" .. Util.formatMaskedProxyEndpoint(auth)
+    local proxy_ep_label = _("代理服务器地址与认证：") .. Util.formatMaskedProxyEndpoint(auth)
     view._proxy_config_button = addButtonBlock(blocks, view, "account_proxy_endpoint", proxy_ep_label, content_w,
-        function() view:openProxyConfigDialog() end)
+        function() view:openProxyConfigDialog() end, { raw_label = true })
     view._proxy_test_button = addButtonBlock(blocks, view, "account_proxy_test", "测试连接 / 代理探活", content_w,
         function() view:testProxyConnection() end)
     view._usb_import_button = addButtonBlock(blocks, view, "account_usb_import", "扫描导入 mangaalpha.txt", content_w,
@@ -1320,11 +1383,13 @@ local function buildDisplayBlocks(view, content_w)
     local blocks = {}
     local prefs = view.device_prefs
 
+    -- D-1: UI Theme
     local cur_theme = view.theme.normalizeThemeMode(prefs.theme_mode)
     view._theme_mode_chips = addChipGroupBlock(blocks, view, "display_theme_mode", "界面主题",
         view.THEME_MODE_OPTIONS, function(opt) return cur_theme == opt.key end, content_w,
         function(opt) view:setThemeMode(opt.key) end)
 
+    -- D-2: Server Offload status + Offload Preset
     local offload_caps = view:getOffloadCapabilities()
     local offload_supported = offload_caps and offload_caps.offload_enabled == true
     local offload_cfg = view:getServerOffloadConfig()
@@ -1335,28 +1400,65 @@ local function buildDisplayBlocks(view, content_w)
         view.OFFLOAD_MODE_OPTIONS, function(opt) return offload_cfg.mode == opt.key end, content_w,
         function(opt) view:setServerOffload(opt.key) end, { enabled = offload_supported, pad = 52 })
 
+    -- D-3 / D-4 / D-5: 4D offload fine controls (Anti-Moire, Server Dither, Line Sharpen + Color Anti-Rainbow)
+    local offload_active = offload_supported and (offload_cfg.mode ~= "off")
+    local is_color = view:_hasColorScreen()
+    local is_gray = (not is_color) or (type(view._isGrayscaleMode) == "function" and view:_isGrayscaleMode())
+
+    view._offload_anti_moire_chips = nil
+    view._offload_dither_chips = nil
+    view._offload_sharpen_chips = nil
+    if offload_active then
+        view._offload_anti_moire_chips = addChipGroupBlock(blocks, view, "display_offload_anti_moire", "抗摩尔纹",
+            view.OFFLOAD_ANTI_MOIRE_OPTIONS, function(opt) return offload_cfg.anti_moire == opt.key end, content_w,
+            function(opt) view:setOffloadAntiMoire(opt.key) end, { pad = 44 })
+        if is_gray then
+            view._offload_dither_chips = addChipGroupBlock(blocks, view, "display_offload_dither", "服务端抖动",
+                view.OFFLOAD_DITHER_OPTIONS, function(opt) return offload_cfg.dither == opt.key end, content_w,
+                function(opt) view:setOffloadDither(opt.key) end, { pad = 44 })
+        end
+        view._offload_sharpen_chips = addChipGroupBlock(blocks, view, "display_offload_sharpen", "线条锐化",
+            view.OFFLOAD_SHARPEN_OPTIONS, function(opt) return offload_cfg.sharpen == opt.key end, content_w,
+            function(opt) view:setOffloadSharpen(opt.key) end, { pad = 44 })
+    end
+
     view._offload_anti_rainbow_toggle = nil
-    if view:_hasColorScreen() then
-        local ar_enabled = offload_supported and (offload_cfg.mode ~= "off")
+    if is_color then
         view._offload_anti_rainbow_toggle = addToggleBlock(blocks, view, "display_offload_anti_rainbow",
             "彩墨去彩虹纹", offload_cfg.anti_rainbow == true, content_w, function(next_val)
                 local target = (type(next_val) == "boolean") and next_val
                     or (view:getServerOffloadConfig().anti_rainbow ~= true)
                 view:setOffloadAntiRainbow(target)
-            end, { subtitle = "在彩墨屏启用服务端卸载时抑制网点彩虹纹", enabled = ar_enabled })
+            end, { subtitle = "在彩墨屏启用服务端卸载时抑制网点彩虹纹", enabled = offload_active })
     end
 
+    -- D-6: Grid Density
     addChipGroupBlock(blocks, view, "display_grid_density", "书架网格密度", view.DENSITY_OPTIONS,
         function(opt) return prefs.grid_density == opt.key end, content_w,
         function(opt) view:setDevicePref("grid_density", opt.key) end)
 
+    -- D-7: Text Scale
     addChipGroupBlock(blocks, view, "display_text_scale", "界面字号缩放", view.TEXT_SCALE_OPTIONS,
         function(opt) return Util.isApproxEqual(prefs.text_scale, opt.value) end, content_w,
         function(opt) view:setDevicePref("text_scale", opt.value) end)
 
+    -- D-8: Shelf Full Refresh
     addChipGroupBlock(blocks, view, "display_refresh_interval", "书架自动全刷间隔", view.REFRESH_OPTIONS,
         function(opt) return tonumber(prefs.auto_full_refresh_pages) == opt.value end, content_w,
         function(opt) view:setDevicePref("auto_full_refresh_pages", opt.value) end, { pad = 44 })
+
+    -- D-9: Full Refresh Now & Clear Temp Cache
+    view._full_refresh_button = addButtonBlock(blocks, view, "display_full_refresh", "立即全刷清残影", content_w,
+        function() view:triggerFullRefresh() end)
+    view._display_clear_cache_button = addButtonBlock(blocks, view, "display_clear_cache", "清理临时缓存", content_w,
+        function() view:clearTempCache() end)
+
+    -- Platform-specific tail: Autonym Language Switcher + Sleep Cover Lockscreen
+    local cur_lang = (type(I18n) == "table" and type(I18n.getLanguageMode) == "function")
+        and I18n.getLanguageMode() or (prefs.language or "auto")
+    view._language_chips = addChipGroupBlock(blocks, view, "display_language", "语言 / Language",
+        view.LANGUAGE_OPTIONS, function(opt) return cur_lang == opt.key end, content_w,
+        function(opt) view:setLanguage(opt.key) end)
 
     view._lockscreen_cover_toggle = addToggleBlock(blocks, view, "display_lockscreen_cover",
         "休眠锁屏显示当前漫画封面", prefs.lockscreen_manga_cover ~= false, content_w, function(next_val)
@@ -1364,11 +1466,6 @@ local function buildDisplayBlocks(view, content_w)
                 or (view.device_prefs.lockscreen_manga_cover == false)
             view:setDevicePref("lockscreen_manga_cover", target)
         end, { subtitle = "合盖自动展示当前在看漫画封面，退出插件无痕还原" })
-
-    view._full_refresh_button = addButtonBlock(blocks, view, "display_full_refresh", "立即全刷清残影", content_w,
-        function() view:triggerFullRefresh() end)
-    view._display_clear_cache_button = addButtonBlock(blocks, view, "display_clear_cache", "清理临时缓存", content_w,
-        function() view:clearTempCache() end)
 
     return blocks
 end
@@ -1392,15 +1489,16 @@ local function buildPluginBlocks(view, content_w)
     if nm_supported then
         local nm_installed = type(view.launcher.isNickelMenuInstalled) == "function"
             and view.launcher.isNickelMenuInstalled(launcher_opts) == true
+        local nm_title = _("Kobo NickelMenu 直达入口")
         local status_str = nm_installed
-            and "当前状态：已安装 NickelMenu 直达入口"
-            or "当前状态：未安装 NickelMenu 直达入口"
-        view:_recordText("Kobo NickelMenu 直达入口")
+            and _("当前状态：已安装 NickelMenu 直达入口")
+            or _("当前状态：未安装 NickelMenu 直达入口")
+        view:_recordText(nm_title)
         view:_recordText(status_str)
         blocks[#blocks + 1] = {
             id = "plugin_nickelmenu_header",
             widget = Util.makeSectionTitleWidget(
-                "Kobo NickelMenu 直达入口", status_str, content_w, view.theme, ts, view.screen
+                nm_title, status_str, content_w, view.theme, ts, view.screen
             ),
             estimated_h = math.floor(64 * ts),
             focus_rows = {},
@@ -1443,14 +1541,15 @@ local function buildPluginBlocks(view, content_w)
 
     local inspector_status, inspector_text = view:getInspectorStatus()
     addInfoBlock(blocks, view, "plugin_inspector_status",
-        "KOReader 8080 远程服务（仅限受信任局域网）", inspector_text, content_w)
+        "KOReader 8080 远程服务（仅限受信任局域网）", Util.translateInspectorStatus(inspector_text), content_w)
 
     local insp_port = (type(inspector_status) == "table" and tonumber(inspector_status.port)) or 8080
     local insp_running = type(inspector_status) == "table" and inspector_status.running == true
     local insp_available = type(inspector_status) == "table" and inspector_status.available == true
-    local insp_btn_label = string.format("%s %d 远程服务", insp_running and "停止" or "启动", insp_port)
+    local insp_btn_label = string.format(_("%s %d 远程服务"), insp_running and _("停止") or _("启动"), insp_port)
     view._inspector_toggle_button = addButtonBlock(blocks, view, "plugin_inspector_toggle", insp_btn_label, content_w,
         function() view:toggleInspectorServer() end, {
+            raw_label = true,
             enabled = insp_available,
             bordersize = insp_running and view.theme.BORDER_THICK or view.theme.BORDER_THIN,
             bold = insp_running,
@@ -1458,9 +1557,9 @@ local function buildPluginBlocks(view, content_w)
         })
 
     local usage = view.storage_usage or view:computeStorageUsage()
-    local cache_summary = string.format("%s（封面 %s · EPUB临时 %s）",
+    local cache_summary = string.format(_("%s（封面 %s · EPUB临时 %s）"),
         Util.formatBytes(usage.cache_bytes), Util.formatBytes(usage.covers_bytes), Util.formatBytes(usage.epub_temp_bytes))
-    local downloads_summary = string.format("%s（独立保留，不受清缓存影响）", Util.formatBytes(usage.downloads_bytes))
+    local downloads_summary = string.format(_("%s（独立保留，不受清缓存影响）"), Util.formatBytes(usage.downloads_bytes))
     addInfoBlock(blocks, view, "plugin_storage_cache", "临时缓存 (cache)", cache_summary, content_w)
     addInfoBlock(blocks, view, "plugin_storage_downloads", "离线下载 (downloads)", downloads_summary, content_w)
 
