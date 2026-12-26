@@ -46,8 +46,17 @@ class TestDualContractParityVerifier(unittest.TestCase):
         local_repo = self.root / "local_repo"
         peer_repo = self.root / "peer_repo"
         for suite, src in (("eink_offload", EINK_FIXTURES), ("koplugin_api", KOPLUGIN_API_FIXTURES)):
-            shutil.copytree(src, local_repo / "spec" / "fixtures" / "contracts" / suite)
-            shutil.copytree(src, peer_repo / "tests" / "contracts" / suite)
+            local_dst = local_repo / "spec" / "fixtures" / "contracts" / suite
+            peer_dst = peer_repo / "tests" / "contracts" / suite
+            shutil.copytree(src, local_dst)
+            shutil.copytree(src, peer_dst)
+            for base in (local_dst, peer_dst):
+                base.chmod(base.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+                for p in base.rglob("*"):
+                    if p.is_dir():
+                        p.chmod(p.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+                    else:
+                        p.chmod(p.stat().st_mode | stat.S_IWUSR)
         return local_repo, peer_repo
 
     def test_real_repo_passes_both_eink_offload_and_koplugin_api(self) -> None:
