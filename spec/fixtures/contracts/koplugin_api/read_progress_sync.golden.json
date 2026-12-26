@@ -1,0 +1,158 @@
+{
+  "endpoints": {
+    "getReadProgress": "/api/v1/books/{bookId}/read-progress",
+    "patchReadProgress": "/api/v1/books/{bookId}/read-progress",
+    "deleteReadProgress": "/api/v1/books/{bookId}/read-progress",
+    "nextBook": "/api/v1/books/{bookId}/next",
+    "previousBook": "/api/v1/books/{bookId}/previous"
+  },
+  "headers": {
+    "orderHeader": "X-FK115-Progress-Order",
+    "orderPattern": "^[0-9a-f]{32}:[1-9][0-9]*$",
+    "baselineUpdatedAtHeader": "X-FK115-Progress-Baseline-Updated-At",
+    "clientUpdatedAtHeader": "X-FK115-Progress-Client-Updated-At",
+    "updatedAtResponseHeader": "X-FK115-Progress-Updated-At",
+    "staleResponseHeader": "X-FK115-Progress-Stale"
+  },
+  "errorEnvelope": {
+    "codeField": "error",
+    "messageField": "message"
+  },
+  "progressDtoSample": {
+    "completed": false,
+    "page": 1,
+    "readDate": "2026-01-01T00:00:00Z",
+    "created": "2026-01-01T00:00:00Z",
+    "lastModified": "2026-01-01T00:00:00Z",
+    "deviceId": "",
+    "deviceName": ""
+  },
+  "cases": [
+    {
+      "name": "unread_initial",
+      "method": "GET",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "expectedStatus": 200,
+      "expectNullBody": true,
+      "requiredHeaders": {
+        "Cache-Control": "private, no-store"
+      }
+    },
+    {
+      "name": "patch_in_progress",
+      "method": "PATCH",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "requestHeaders": {
+        "X-FK115-Progress-Order": "0123456789abcdef0123456789abcdef:1"
+      },
+      "requestBody": {
+        "page": 1,
+        "completed": false
+      },
+      "expectedStatus": 204,
+      "expectUpdatedAtHeader": true,
+      "expectStaleHeader": false
+    },
+    {
+      "name": "get_in_progress",
+      "method": "GET",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "expectedStatus": 200,
+      "expectedPage": 1,
+      "expectedCompleted": false,
+      "expectProgressDtoShape": true
+    },
+    {
+      "name": "patch_completed",
+      "method": "PATCH",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "requestHeaders": {
+        "X-FK115-Progress-Order": "0123456789abcdef0123456789abcdef:2"
+      },
+      "requestBody": {
+        "page": 2,
+        "completed": true
+      },
+      "expectedStatus": 204,
+      "expectUpdatedAtHeader": true,
+      "expectStaleHeader": false
+    },
+    {
+      "name": "patch_stale_order_ignored",
+      "method": "PATCH",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "requestHeaders": {
+        "X-FK115-Progress-Order": "0123456789abcdef0123456789abcdef:1"
+      },
+      "requestBody": {
+        "page": 1,
+        "completed": false
+      },
+      "expectedStatus": 204,
+      "expectUpdatedAtHeader": false,
+      "expectStaleHeader": true
+    },
+    {
+      "name": "get_preserved_after_stale_write",
+      "method": "GET",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "expectedStatus": 200,
+      "expectedPage": 2,
+      "expectedCompleted": true,
+      "expectProgressDtoShape": true
+    },
+    {
+      "name": "patch_invalid_page_zero",
+      "method": "PATCH",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "requestBody": {
+        "page": 0
+      },
+      "expectedStatus": 400,
+      "expectedErrorCode": "INVALID_PROGRESS"
+    },
+    {
+      "name": "patch_unknown_field_rejected",
+      "method": "PATCH",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "requestBody": {
+        "page": 1,
+        "unexpectedField": true
+      },
+      "expectedStatus": 400,
+      "expectedErrorCode": "INVALID_REQUEST"
+    },
+    {
+      "name": "delete_progress",
+      "method": "DELETE",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "requestHeaders": {
+        "X-FK115-Progress-Order": "0123456789abcdef0123456789abcdef:3"
+      },
+      "expectedStatus": 204,
+      "expectStaleHeader": false
+    },
+    {
+      "name": "get_cleared_after_delete",
+      "method": "GET",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "expectedStatus": 200,
+      "expectNullBody": true
+    },
+    {
+      "name": "patch_stale_after_delete_blocked",
+      "method": "PATCH",
+      "path": "/api/v1/books/{book1}/read-progress",
+      "requestHeaders": {
+        "X-FK115-Progress-Order": "0123456789abcdef0123456789abcdef:2"
+      },
+      "requestBody": {
+        "page": 2,
+        "completed": true
+      },
+      "expectedStatus": 204,
+      "expectUpdatedAtHeader": false,
+      "expectStaleHeader": true
+    }
+  ]
+}

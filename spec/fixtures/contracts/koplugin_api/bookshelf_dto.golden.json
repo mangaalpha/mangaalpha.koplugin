@@ -1,0 +1,243 @@
+{
+  "authHeader": "X-API-Key",
+  "commonHeaders": {
+    "cacheControl": "private, no-store",
+    "catalogRevisionHeader": "X-FK115-Catalog-Revision",
+    "catalogRevisionPattern": "^[0-9]+$",
+    "readingDirectionExplicitHeader": "X-FK115-Reading-Direction-Explicit"
+  },
+  "libraries": {
+    "endpoint": "/api/v1/libraries",
+    "method": "GET",
+    "requiresCatalogRevisionHeader": true,
+    "itemSample": {
+      "id": "0A1B2C3D4E5F6",
+      "name": "Contract Local Library",
+      "root": "",
+      "unavailable": false,
+      "providerType": "local",
+      "requiresRemoteTrafficPrompt": false,
+      "scanCbx": true,
+      "scanPdf": true,
+      "scanEpub": true
+    }
+  },
+  "seriesPage": {
+    "endpoint": "/api/v1/series",
+    "method": "GET",
+    "requiresCatalogRevisionHeader": true,
+    "pageEnvelopeSample": {
+      "content": [],
+      "pageable": {
+        "sort": {
+          "empty": true,
+          "sorted": false,
+          "unsorted": true
+        },
+        "offset": 0,
+        "pageNumber": 0,
+        "pageSize": 20,
+        "paged": true,
+        "unpaged": false
+      },
+      "totalElements": 1,
+      "totalPages": 1,
+      "last": true,
+      "size": 20,
+      "number": 0,
+      "sort": {
+        "empty": true,
+        "sorted": false,
+        "unsorted": true
+      },
+      "numberOfElements": 1,
+      "first": true,
+      "empty": false
+    },
+    "contentSample": {
+      "id": "0S1B2C3D4E5F6",
+      "libraryId": "0A1B2C3D4E5F6",
+      "name": "Contract Series",
+      "url": "",
+      "created": "2026-01-01T00:00:00Z",
+      "lastModified": "2026-01-01T00:00:00Z",
+      "fileLastModified": "2026-01-01T00:00:00Z",
+      "booksCount": 2,
+      "booksReadCount": 0,
+      "booksUnreadCount": 2,
+      "booksInProgressCount": 0,
+      "scrapeStatus": "",
+      "scrapeCandidates": [],
+      "coverSource": "",
+      "isNsfw": false,
+      "metadata": {
+        "status": "ONGOING",
+        "statusLock": false,
+        "created": "2026-01-01T00:00:00Z",
+        "lastModified": "2026-01-01T00:00:00Z",
+        "title": "Contract Series",
+        "titleLock": false,
+        "titleSort": "Contract Series",
+        "titleSortLock": false,
+        "summary": "",
+        "summaryLock": false,
+        "readingDirection": "",
+        "readingDirectionLock": false,
+        "publisher": "",
+        "publisherLock": false,
+        "language": "",
+        "languageLock": false,
+        "genres": [],
+        "genresLock": false,
+        "tags": [],
+        "tagsLock": false,
+        "sharingLabels": [],
+        "sharingLabelsLock": false,
+        "links": [],
+        "linksLock": false,
+        "alternateTitles": [],
+        "alternateTitlesLock": false,
+        "isNsfw": false,
+        "nsfwLock": false
+      },
+      "booksMetadata": {
+        "authors": [],
+        "tags": [],
+        "summary": "",
+        "summaryNumber": "",
+        "created": "2026-01-01T00:00:00Z",
+        "lastModified": "2026-01-01T00:00:00Z"
+      },
+      "deleted": false,
+      "oneshot": false
+    }
+  },
+  "seriesDetail": {
+    "endpoint": "/api/v1/series/{seriesId}",
+    "method": "GET",
+    "requiresCatalogRevisionHeader": true,
+    "requiredHeaders": {
+      "X-FK115-Reading-Direction-Explicit": "1"
+    }
+  },
+  "booksPage": {
+    "endpoint": "/api/v1/series/{seriesId}/books",
+    "method": "GET",
+    "requiresCatalogRevisionHeader": true,
+    "contentSample": {
+      "id": "0B1B2C3D4E5F6",
+      "seriesId": "0S1B2C3D4E5F6",
+      "seriesTitle": "Contract Series",
+      "libraryId": "0A1B2C3D4E5F6",
+      "name": "Vol.01.cbz",
+      "url": "",
+      "number": 1,
+      "created": "2026-01-01T00:00:00Z",
+      "lastModified": "2026-01-01T00:00:00Z",
+      "fileLastModified": "2026-01-01T00:00:00Z",
+      "sizeBytes": 1024,
+      "size": "1.0 KB",
+      "fileHash": "",
+      "media": {
+        "status": "READY",
+        "mediaType": "application/zip",
+        "pagesCount": 2,
+        "comment": "",
+        "mediaProfile": "DIVINA",
+        "epubDivinaCompatible": false,
+        "epubIsKepub": false
+      },
+      "metadata": {
+        "title": "Vol.01.cbz",
+        "titleLock": false,
+        "summary": "",
+        "summaryLock": false,
+        "number": "1",
+        "numberLock": false,
+        "numberSort": 1,
+        "numberSortLock": false,
+        "authors": [],
+        "authorsLock": false,
+        "tags": [],
+        "tagsLock": false,
+        "isbn": "",
+        "isbnLock": false,
+        "links": [],
+        "linksLock": false,
+        "created": "2026-01-01T00:00:00Z",
+        "lastModified": "2026-01-01T00:00:00Z"
+      },
+      "deleted": false,
+      "oneshot": false,
+      "epubLayout": "",
+      "epubModeOverride": "",
+      "readingDirectionHint": "",
+      "fileDownloadUrl": ""
+    },
+    "nullableFields": [
+      "readProgress",
+      "metadata.releaseDate"
+    ]
+  },
+  "bookPages": {
+    "endpoint": "/api/v1/books/{bookId}/pages",
+    "method": "GET",
+    "itemSample": {
+      "number": 1,
+      "fileName": "001.png",
+      "mediaType": "image/png",
+      "sizeBytes": 256,
+      "size": "256 B"
+    },
+    "nullableFields": [
+      "width",
+      "height"
+    ]
+  },
+  "collectionsPage": {
+    "endpoint": "/api/v1/collections",
+    "method": "GET",
+    "requiresCatalogRevisionHeader": true,
+    "contentSample": {
+      "id": "0C1B2C3D4E5F6",
+      "name": "Contract Collection",
+      "ordered": false,
+      "seriesIds": [],
+      "createdDate": "2026-01-01T00:00:00Z",
+      "lastModifiedDate": "2026-01-01T00:00:00Z",
+      "filtered": false,
+      "koboSync": false
+    }
+  },
+  "readlistsPage": {
+    "endpoint": "/api/v1/readlists",
+    "method": "GET",
+    "requiresCatalogRevisionHeader": true,
+    "contentSample": {
+      "id": "0R1B2C3D4E5F6",
+      "name": "Contract ReadList",
+      "summary": "",
+      "ordered": true,
+      "bookIds": [],
+      "createdDate": "2026-01-01T00:00:00Z",
+      "lastModifiedDate": "2026-01-01T00:00:00Z",
+      "filtered": false,
+      "koboSync": false
+    }
+  },
+  "continueReading": {
+    "endpoint": "/admin/api/bookshelf/continue-reading",
+    "method": "GET",
+    "requiresCatalogRevisionHeader": true,
+    "responseSample": {
+      "content": [],
+      "totalElements": 1
+    },
+    "itemSample": {
+      "groupKey": "series:0S1B2C3D4E5F6",
+      "mergedByBangumi": false,
+      "otherInProgressCount": 0,
+      "others": []
+    }
+  }
+}

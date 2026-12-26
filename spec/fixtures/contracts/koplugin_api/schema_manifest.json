@@ -1,0 +1,82 @@
+{
+  "contractVersion": "v1.0",
+  "schemaVersion": "1.0",
+  "kopluginAPI": {
+    "authMethods": [
+      "X-API-Key",
+      "X-Auth-Token",
+      "Cookie",
+      "Basic"
+    ],
+    "allowUnauthenticated": false,
+    "endpoints": [
+      "/api/v1/libraries",
+      "/api/v1/series",
+      "/api/v1/series/{seriesId}",
+      "/api/v1/series/{seriesId}/books",
+      "/api/v1/books/{bookId}",
+      "/api/v1/books/{bookId}/pages",
+      "/api/v1/books/{bookId}/next",
+      "/api/v1/books/{bookId}/previous",
+      "/api/v1/books/{bookId}/read-progress",
+      "/api/v1/collections",
+      "/api/v1/readlists",
+      "/admin/api/bookshelf/continue-reading"
+    ],
+    "catalogRevisionHeader": "X-FK115-Catalog-Revision",
+    "readingDirectionExplicitHeader": "X-FK115-Reading-Direction-Explicit",
+    "progressHeaders": [
+      "X-FK115-Progress-Order",
+      "X-FK115-Progress-Baseline-Updated-At",
+      "X-FK115-Progress-Client-Updated-At",
+      "X-FK115-Progress-Updated-At",
+      "X-FK115-Progress-Stale"
+    ]
+  },
+  "requiredFields": {
+    "bookshelf_dto.golden.json": [
+      "authHeader",
+      "commonHeaders.cacheControl",
+      "commonHeaders.catalogRevisionHeader",
+      "commonHeaders.catalogRevisionPattern",
+      "commonHeaders.readingDirectionExplicitHeader",
+      "libraries.endpoint",
+      "libraries.itemSample",
+      "seriesPage.endpoint",
+      "seriesPage.pageEnvelopeSample",
+      "seriesPage.contentSample",
+      "seriesDetail.endpoint",
+      "seriesDetail.requiredHeaders",
+      "booksPage.endpoint",
+      "booksPage.contentSample",
+      "bookPages.endpoint",
+      "bookPages.itemSample",
+      "collectionsPage.endpoint",
+      "collectionsPage.contentSample",
+      "readlistsPage.endpoint",
+      "readlistsPage.contentSample",
+      "continueReading.endpoint",
+      "continueReading.responseSample",
+      "continueReading.itemSample"
+    ],
+    "read_progress_sync.golden.json": [
+      "endpoints.getReadProgress",
+      "endpoints.patchReadProgress",
+      "endpoints.deleteReadProgress",
+      "endpoints.nextBook",
+      "endpoints.previousBook",
+      "headers.orderHeader",
+      "headers.orderPattern",
+      "headers.updatedAtResponseHeader",
+      "headers.staleResponseHeader",
+      "errorEnvelope.codeField",
+      "errorEnvelope.messageField",
+      "progressDtoSample",
+      "cases"
+    ]
+  },
+  "files": {
+    "bookshelf_dto.golden.json": "e04c97f749aa8c75c4d626c870c5cd211686b325efd27b4bde3f8b0622d3fcac",
+    "read_progress_sync.golden.json": "22097997d598583ed93722847ea0eb599de85b9028ca035083a8dae0f52d9878"
+  }
+}
