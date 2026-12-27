@@ -448,6 +448,7 @@ function MangaReader:init()
     self._page_favorites_book_id = nil
     self._page_favorites_supported = nil
     self._page_favorites_pending = {}
+    self._page_favorites_local_epoch = {}
     self._page_favorites_req_gen = 0
     self._orig_rotation_mode = nil
     self._orig_rotation_captured = false

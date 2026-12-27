@@ -274,6 +274,9 @@ describe("net/page_favorites_api.lua REST contract", function()
         assert.is_false(ok_d); assert.are.equal("unsupported_server_version", err_d); assert.is_true(meta_d.unsupported)
 
         mode = "biz_404"
+        local ok_ba, err_ba, meta_ba
+        PageFavoritesApi.addPageFavorite(api, "b1", 2, function(ok, err, m) ok_ba, err_ba, meta_ba = ok, err, m end)
+        assert.is_false(ok_ba); assert.are.equal("favorite_missing", err_ba); assert.is_nil(meta_ba.unsupported)
         local ok_nf, res_nf, meta_nf
         PageFavoritesApi.removePageFavorite(api, "b1", 2, { known_supported = true }, function(ok, res, m)
             ok_nf, res_nf, meta_nf = ok, res, m
@@ -347,6 +350,7 @@ describe("MangaReader & ReaderChrome single-page favorites", function()
         reader.chrome.page_favorite_button.callback()
         assert.is_false(reader:isPageFavorited(1))
         assert.are.equal("DELETE", fx.pool.calls[3].req.method)
+        assert.is_truthy(fx.pool.calls[3].req.url:find("/api/v1/page%-favorites/fav1$", 1, false))
         assert.are.equal("☆ 收藏本页", reader.chrome.page_favorite_button.text)
         assert.is_false(reader.chrome.page_favorite_button.selected)
         assert.are.equal("已取消收藏第 1 页", fx.toasts[#fx.toasts])
@@ -405,14 +409,14 @@ describe("MangaReader & ReaderChrome single-page favorites", function()
         assert.are.equal("已收藏第 3 页", fx.toasts[#fx.toasts])
         assert.are.equal(3, ApiClient._builtinJson.decode(fx.pool.calls[#fx.pool.calls].req.body).pageNumber)
 
-        -- Reopen in RTL -> left page offers unsave -> DELETE .../3
+        -- Reopen in RTL -> left page offers unsave -> DELETE /api/v1/page-favorites/f3 (by stored id)
         dlg = reader.chrome:_handlePageFavoriteAction({ auto_show = false })
         assert.are.equal("★ 取消收藏左页（第 3 页）", dlg.menu_items[1].label)
         assert.are.equal("☆ 收藏右页（第 2 页）", dlg.menu_items[2].label)
         dlg:getCurrentPageChoices()[1].callback()
         assert.is_false(reader:isPageFavorited(3))
         assert.are.equal("DELETE", fx.pool.calls[#fx.pool.calls].req.method)
-        assert.is_truthy(fx.pool.calls[#fx.pool.calls].req.url:find("/page%-favorites/3$"))
+        assert.is_truthy(fx.pool.calls[#fx.pool.calls].req.url:find("/page%-favorites/f3$"))
 
         -- Switch to LTR: left=2, right=3
         reader.reader_settings:setSetting("global", nil, "reading_mode", "ltr")
@@ -476,58 +480,54 @@ describe("MangaReader & ReaderChrome single-page favorites", function()
         local fx = makeReaderFixture({ http_handler = function() return "DEFER" end })
         local reader = fx.reader
 
+        -- P1 race: slow initial GET returns AFTER a local POST & DELETE already completed -> local wins
         reader:open({ auto_show = false })
         local b1_get = fx.pool:findLastPending("GET", "/books/b1/page%-favorites$")
         assert.is_table(b1_get)
-        b1_get.cb({ ok = true, status = 200, body = '{"bookId":"b1","items":[]}' })
-        assert.is_true(reader._page_favorites_supported)
-
-        -- Optimistic ★ + duplicate pending guard
         assert.is_true((reader:togglePageFavorite(1)))
+        local early_post = fx.pool:findLastPending("POST", "/books/b1/page%-favorites$")
+        early_post.cb({ ok = true, status = 201, body = '{"id":"f_early","pageNumber":1}' })
         assert.is_true(reader:isPageFavorited(1))
-        assert.are.equal("★ 已收藏本页", reader.chrome.page_favorite_button.text)
-        local dup_ok, dup_err = reader:togglePageFavorite(1)
-        assert.is_false(dup_ok)
-        assert.are.equal("pending", dup_err)
-        assert.are.equal(2, #fx.pool.calls)
-
-        -- Fail POST with 500 -> rolls back ★ -> ☆
+        b1_get.cb({ ok = true, status = 200, body = '{"bookId":"b1","items":[{"id":"f2","pageNumber":2}]}' })
+        assert.is_true(reader:isPageFavorited(1))
+        assert.is_true(reader:isPageFavorited(2))
+        assert.is_true(reader._page_favorites_supported)
+        -- Business JSON 404 on add never downgrades supported=true to false
+        assert.is_true((reader:togglePageFavorite(3)))
+        local biz_post = fx.pool:findLastPending("POST", "/books/b1/page%-favorites$")
+        biz_post.cb({ ok = false, status = 404, body = '{"code":"NOT_FOUND","error":"book_not_found"}' })
+        assert.is_false(reader:isPageFavorited(3))
+        assert.is_true(reader._page_favorites_supported)
+        assert.are.equal("收藏操作失败，请稍后重试", fx.toasts[#fx.toasts])
+        -- Optimistic + duplicate pending guard + 500 rollback on page 3
+        assert.is_true((reader:togglePageFavorite(3)))
+        local dup_ok, dup_err = reader:togglePageFavorite(3)
+        assert.is_false(dup_ok); assert.are.equal("pending", dup_err)
         local post_fail = fx.pool:findLastPending("POST", "/books/b1/page%-favorites$")
         post_fail.cb({ ok = false, status = 500, body = '{"error":"db_locked"}', error = "HTTP 500" })
-        assert.is_false(reader:isPageFavorited(1))
-        assert.are.equal("☆ 收藏本页", reader.chrome.page_favorite_button.text)
-        assert.are.equal("收藏操作失败，请稍后重试", fx.toasts[#fx.toasts])
-
+        assert.is_false(reader:isPageFavorited(3))
         -- Start POST on b1, switchVolume to b2 before b1 resolves -> stale b1 reply discarded
-        assert.is_true((reader:togglePageFavorite(1)))
+        assert.is_true((reader:togglePageFavorite(3)))
         local b1_post = fx.pool:findLastPending("POST", "/books/b1/page%-favorites$")
         assert.is_true(reader:switchVolume(reader.books[2], 2))
-        assert.is_false(reader:isPageFavorited(1))
-        assert.are.equal("b2", reader:getBookId())
-
+        assert.is_false(reader:isPageFavorited(1)); assert.are.equal("b2", reader:getBookId())
         local toast_cnt = #fx.toasts
-        b1_post.cb({ ok = true, status = 201, body = '{"id":"stale","pageNumber":1}' })
-        assert.is_false(reader:isPageFavorited(1))
-        assert.are.equal(toast_cnt, #fx.toasts)
-
-        -- Resolve b2 GET cleanly
+        b1_post.cb({ ok = true, status = 201, body = '{"id":"stale","pageNumber":3}' })
+        assert.is_false(reader:isPageFavorited(3)); assert.are.equal(toast_cnt, #fx.toasts)
+        -- Resolve b2 GET cleanly; DELETE prefers stored id /api/v1/page-favorites/b2p1
         local b2_get = fx.pool:findLastPending("GET", "/books/b2/page%-favorites$")
-        assert.is_table(b2_get)
         b2_get.cb({ ok = true, status = 200, body = '{"bookId":"b2","items":[{"id":"b2p1","pageNumber":1}]}' })
         assert.is_true(reader:isPageFavorited(1))
-        assert.are.equal("★ 已收藏本页", reader.chrome.page_favorite_button.text)
-
-        -- Fail DELETE with network timeout -> rolls back ☆ -> ★
         assert.is_true((reader:togglePageFavorite(1)))
-        assert.is_false(reader:isPageFavorited(1))
-        local del_fail = fx.pool:findLastPending("DELETE", "/books/b2/page%-favorites/1$")
+        local del_fail = fx.pool:findLastPending("DELETE", "/page%-favorites/b2p1$")
+        assert.is_table(del_fail)
         del_fail.cb({ ok = false, status = 0, error = "timeout" })
         assert.is_true(reader:isPageFavorited(1))
-        assert.are.equal("★ 已收藏本页", reader.chrome.page_favorite_button.text)
-
-        -- Close reader while DELETE is pending -> late reply safely discarded
+        -- Without stored id, DELETE falls back to /books/{id}/page-favorites/{page}
+        reader._page_favorites[1] = true
         assert.is_true((reader:togglePageFavorite(1)))
         local close_del = fx.pool:findLastPending("DELETE", "/books/b2/page%-favorites/1$")
+        assert.is_table(close_del)
         reader:onCloseWidget()
         local toast_before = #fx.toasts
         close_del.cb({ ok = true, status = 204, body = "" })

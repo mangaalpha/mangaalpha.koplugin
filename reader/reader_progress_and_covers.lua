@@ -491,6 +491,7 @@ function Methods:_resetPageFavoritesState()
     self._page_favorites_book_id = nil
     self._page_favorites_supported = nil
     self._page_favorites_pending = {}
+    self._page_favorites_local_epoch = {}
 end
 
 function Methods:_syncFavoriteChromeUi()
@@ -518,6 +519,8 @@ function Methods:_loadBookPageFavorites(book_id)
 
     self._page_favorites = type(self._page_favorites) == "table" and self._page_favorites or {}
     self._page_favorites_pending = type(self._page_favorites_pending) == "table" and self._page_favorites_pending or {}
+    self._page_favorites_local_epoch = type(self._page_favorites_local_epoch) == "table"
+        and self._page_favorites_local_epoch or {}
     self._page_favorites_req_gen = self._page_favorites_req_gen or 0
     self._page_favorites_list_gen = (self._page_favorites_list_gen or 0) + 1
     local req_gen = self._page_favorites_req_gen
@@ -534,11 +537,20 @@ function Methods:_loadBookPageFavorites(book_id)
         if not ok or type(res) ~= "table" then
             return
         end
+        local local_epoch = self._page_favorites_local_epoch or {}
         if res.supported == false then
+            if self._page_favorites_supported == true then
+                return
+            end
             self._page_favorites_supported = false
             local next_map = {}
             for pno in pairs(self._page_favorites_pending) do
                 next_map[pno] = self._page_favorites[pno]
+            end
+            for pno, ep in pairs(local_epoch) do
+                if ep >= list_gen then
+                    next_map[pno] = self._page_favorites[pno]
+                end
             end
             self._page_favorites = next_map
             return
@@ -555,6 +567,11 @@ function Methods:_loadBookPageFavorites(book_id)
                 if flag then
                     next_map[pno] = true
                 end
+            end
+        end
+        for pno, ep in pairs(local_epoch) do
+            if ep >= list_gen then
+                next_map[pno] = self._page_favorites[pno]
             end
         end
         for pno in pairs(self._page_favorites_pending) do
@@ -667,6 +684,8 @@ function Methods:togglePageFavorite(page_number, cb)
 
     self._page_favorites = type(self._page_favorites) == "table" and self._page_favorites or {}
     self._page_favorites_pending = type(self._page_favorites_pending) == "table" and self._page_favorites_pending or {}
+    self._page_favorites_local_epoch = type(self._page_favorites_local_epoch) == "table"
+        and self._page_favorites_local_epoch or {}
     if self._page_favorites_pending[pno] then
         if type(cb) == "function" then
             cb(false, "pending")
@@ -681,10 +700,14 @@ function Methods:togglePageFavorite(page_number, cb)
     end
 
     local prev_val = self._page_favorites[pno]
+    local prev_epoch = self._page_favorites_local_epoch[pno]
     local was_fav = prev_val ~= nil
     local gen = self._page_favorites_req_gen or 0
+    local fav_id = (type(prev_val) == "table" and type(prev_val.id) == "string" and prev_val.id ~= "")
+        and prev_val.id or nil
     self._page_favorites_pending[pno] = true
     self._page_favorites[pno] = (not was_fav) and true or nil
+    self._page_favorites_local_epoch[pno] = self._page_favorites_list_gen or 0
     self:_syncFavoriteChromeUi()
 
     local function on_done(ok, res_or_err, meta)
@@ -695,6 +718,7 @@ function Methods:togglePageFavorite(page_number, cb)
         local treated_ok = ok or (was_fav and type(meta) == "table" and meta.not_found == true)
         if treated_ok then
             self._page_favorites_supported = true
+            self._page_favorites_local_epoch[pno] = self._page_favorites_list_gen or 0
             if not was_fav then
                 self._page_favorites[pno] = (type(res_or_err) == "table" and res_or_err.item) or true
                 self:_showPageFavoriteToast(string.format(_("已收藏第 %d 页"), pno))
@@ -710,9 +734,10 @@ function Methods:togglePageFavorite(page_number, cb)
         end
 
         self._page_favorites[pno] = prev_val
+        self._page_favorites_local_epoch[pno] = prev_epoch
         local is_unsupported = (res_or_err == "unsupported_server_version")
             or (type(meta) == "table" and meta.unsupported == true)
-        if is_unsupported then
+        if is_unsupported and self._page_favorites_supported ~= true then
             self._page_favorites_supported = false
             self:_showPageFavoriteToast(_("当前服务端版本暂不支持单页收藏（需 v4.11.0+）"))
         else
@@ -726,6 +751,11 @@ function Methods:togglePageFavorite(page_number, cb)
 
     if not was_fav then
         PageFavoritesApi.addPageFavorite(self.api_client, bid, pno, nil, on_done)
+    elseif fav_id then
+        PageFavoritesApi.removePageFavorite(self.api_client, bid, fav_id, {
+            by_id = true,
+            known_supported = (self._page_favorites_supported == true),
+        }, on_done)
     else
         PageFavoritesApi.removePageFavorite(self.api_client, bid, pno, {
             known_supported = (self._page_favorites_supported == true),

@@ -116,7 +116,7 @@ function PageFavoritesApi.listBookPageFavorites(client, book_id, opts, cb)
     local path = "/api/v1/books/" .. urlEncodePath(bid) .. "/page-favorites"
     return client:_requestJson("GET", path, { lane = lane }, function(ok, data, meta)
         if not ok then
-            if type(meta) == "table" and tonumber(meta.status) == 404 then
+            if PageFavoritesApi.isUnsupported404(meta) then
                 invokeCb(cb, true, { bookId = bid, supported = false, pages = {}, by_page = {}, items = {} }, meta)
                 return
             end
@@ -181,7 +181,7 @@ function PageFavoritesApi.addPageFavorite(client, book_id, page_number, opts, cb
     local path = "/api/v1/books/" .. urlEncodePath(bid) .. "/page-favorites"
     return client:_requestJson("POST", path, { body = body, lane = lane }, function(ok, data, meta)
         if not ok then
-            if type(meta) == "table" and tonumber(meta.status) == 404 then
+            if PageFavoritesApi.isUnsupported404(meta) then
                 invokeCb(cb, false, "unsupported_server_version", unsupported404Meta(data, meta))
                 return
             end
