@@ -619,6 +619,36 @@ function Util.generateBoundary(payload)
     return candidate
 end
 
+local progress_writer_fallback_seq = 0
+
+--- Generate a 32-character lowercase hex progress-writer session ID (`^[0-9a-f]{32}$`).
+function Util.generateProgressWriterId()
+    local fh = io.open("/dev/urandom", "rb")
+    if fh then
+        local bytes = fh:read(16)
+        fh:close()
+        if type(bytes) == "string" and #bytes == 16 then
+            local hex = {}
+            for i = 1, 16 do
+                hex[i] = string.format("%02x", bytes:byte(i))
+            end
+            return table.concat(hex)
+        end
+    end
+    progress_writer_fallback_seq = progress_writer_fallback_seq + 1
+    local seed_str = tostring(os.time()) .. ":" .. tostring(os.clock())
+        .. ":" .. tostring({}) .. ":" .. tostring(progress_writer_fallback_seq)
+    local h1, h2, h3, h4 = 2166136261, 3735928559, 1779033703, 3144134277
+    for i = 1, #seed_str do
+        local b = seed_str:byte(i)
+        h1 = ((h1 * 16777619) + b) % 4294967296
+        h2 = ((h2 * 1103515245) + b + 12345) % 4294967296
+        h3 = ((h3 * 2246822519) + b + 3266489917) % 4294967296
+        h4 = ((h4 * 668265263) + b + 374761393) % 4294967296
+    end
+    return string.format("%08x%08x%08x%08x", h1, h2, h3, h4)
+end
+
 -- ============================================================================
 -- Read Progress Sanitizer (Strict Anti-400 Guard)
 -- ============================================================================
@@ -667,6 +697,14 @@ function ApiClient.new(opts)
         owns_pool = true
     end
     local server_url = type(opts.server_url) == "string" and opts.server_url:gsub("/+$", "") or ""
+    local writer_id
+    if type(opts.progress_writer_id) == "string"
+        and #opts.progress_writer_id == 32
+        and opts.progress_writer_id:match("^[0-9a-f]+$") then
+        writer_id = opts.progress_writer_id
+    else
+        writer_id = Util.generateProgressWriterId()
+    end
     local client = setmetatable({
         server_url = server_url,
         api_key = opts.api_key,
@@ -683,6 +721,8 @@ function ApiClient.new(opts)
         parsed_capabilities = OffloadClient.parseCapabilities(nil),
         cloud_settings_supported = true,
         proxy_config = nil,
+        _progress_writer_id = writer_id,
+        _progress_order_seq = 0,
     }, ApiClient)
     if type(opts.proxy_config) == "table" then
         client:setProxyConfig(opts.proxy_config)
@@ -1237,6 +1277,17 @@ end
 -- 4. Progress Sync, Conflict-Aware Outbox Flush, Cover Upload & EPUB Download
 -- ============================================================================
 
+function ApiClient:_nextProgressOrder()
+    if type(self._progress_writer_id) ~= "string"
+        or #self._progress_writer_id ~= 32
+        or not self._progress_writer_id:match("^[0-9a-f]+$") then
+        self._progress_writer_id = Util.generateProgressWriterId()
+    end
+    local next_seq = (tonumber(self._progress_order_seq) or 0) + 1
+    self._progress_order_seq = next_seq
+    return self._progress_writer_id .. ":" .. string.format("%.0f", next_seq)
+end
+
 function ApiClient:patchReadProgress(book_id, payload, cb)
     local clean, err = ApiClient.sanitizeReadProgressPayload(payload)
     if not clean then
@@ -1246,7 +1297,13 @@ function ApiClient:patchReadProgress(book_id, payload, cb)
         return nil, err
     end
     local path = "/api/v1/books/" .. Util.urlEncodePath(book_id) .. "/read-progress"
-    return self:_requestJson("PATCH", path, { body = clean }, cb)
+    local headers = {
+        ["X-FK115-Progress-Order"] = self:_nextProgressOrder(),
+    }
+    return self:_requestJson("PATCH", path, {
+        body = clean,
+        headers = headers,
+    }, cb)
 end
 
 local function normalizeOutboxEntries(raw)

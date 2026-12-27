@@ -418,8 +418,21 @@ describe("koplugin_api golden DTO & read-progress contract parity", function()
             progress = nil,
             last_seq = 0,
         }
+        local hold_next_patch = false
+        local held_patches = {}
 
-        local client, reqs = makeMockApiClient(function(req)
+        local function parseOrderHeader(raw_order)
+            if type(raw_order) ~= "string" then
+                return nil, nil
+            end
+            local writer_hex, s_str = raw_order:match("^(" .. string.rep("[0-9a-f]", 32) .. "):([1-9]%d*)$")
+            if not writer_hex or not s_str then
+                return nil, nil
+            end
+            return writer_hex, tonumber(s_str)
+        end
+
+        local function deliverToServer(req)
             if req.url:find("/api/v1/books/" .. book_id .. "/next$", 1, false) then
                 local nxt = deepCopy(bookshelf.booksPage.contentSample)
                 nxt.id = "0B2B2C3D4E5F6"
@@ -432,12 +445,9 @@ describe("koplugin_api golden DTO & read-progress contract parity", function()
                 return { ok = true, status = 200, headers = {}, body = ApiClient._builtinJson.encode(prev) }
             end
 
-            local seq_val = 0
             local raw_order = req.headers[order_hdr]
-            if type(raw_order) == "string" then
-                local s_str = raw_order:match("^[0-9a-f]+:(%d+)$")
-                seq_val = tonumber(s_str) or 0
-            end
+            local _, parsed_seq = parseOrderHeader(raw_order)
+            local seq_val = parsed_seq or 0
 
             if req.method == "GET" then
                 local body_str = state.progress and ApiClient._builtinJson.encode(state.progress) or "null"
@@ -467,12 +477,18 @@ describe("koplugin_api golden DTO & read-progress contract parity", function()
                         }),
                     }
                 end
-                if seq_val > 0 and seq_val <= state.last_seq then
+                if not parsed_seq then
+                    return {
+                        ok = false, status = 400, headers = {},
+                        body = ApiClient._builtinJson.encode({
+                            error = "INVALID_PROGRESS", message = "missing or invalid X-FK115-Progress-Order",
+                        }),
+                    }
+                end
+                if seq_val <= state.last_seq then
                     return { ok = true, status = 204, headers = { [stale_hdr] = "1" }, body = "" }
                 end
-                if seq_val > state.last_seq then
-                    state.last_seq = seq_val
-                end
+                state.last_seq = seq_val
                 local dto = deepCopy(progress_golden.progressDtoSample)
                 dto.page = decoded.page or 1
                 dto.completed = decoded.completed == true
@@ -490,27 +506,123 @@ describe("koplugin_api golden DTO & read-progress contract parity", function()
                 return { ok = true, status = 204, headers = {}, body = "" }
             end
             return { ok = false, status = 404, headers = {}, body = "" }
+        end
+
+        local client, reqs = makeMockApiClient(function(req, _next_id, on_done)
+            if hold_next_patch and req.method == "PATCH" then
+                hold_next_patch = false
+                held_patches[#held_patches + 1] = { req = req, on_done = on_done }
+                return nil
+            end
+            return deliverToServer(req)
         end)
+
+        local observed_writer_id = nil
+        local expected_patch_seq = 0
+        local function assertClientPatchOrderHeader(req, label)
+            local raw_hdr = req.headers[order_hdr]
+            assert.is_string(raw_hdr, label .. ": public patchReadProgress must send " .. order_hdr)
+            local w_hex, seq_num = parseOrderHeader(raw_hdr)
+            assert.is_string(w_hex, label .. ": invalid " .. order_hdr .. " format: " .. tostring(raw_hdr))
+            expected_patch_seq = expected_patch_seq + 1
+            assert.are.equal(expected_patch_seq, seq_num, label .. ": monotonic sequence mismatch")
+            if observed_writer_id == nil then
+                observed_writer_id = w_hex
+            else
+                assert.are.equal(observed_writer_id, w_hex, label .. ": writer_id must stay constant per ApiClient")
+            end
+        end
+
+        local deferred_results = {}
 
         for i = 1, #progress_golden.cases do
             local tc = progress_golden.cases[i]
             local path = tc.path:gsub("{book1}", book_id)
-            local req_cfg = {}
-            if type(tc.requestHeaders) == "table" then
-                req_cfg.headers = deepCopy(tc.requestHeaders)
-                local ord = tc.requestHeaders[order_hdr]
-                if ord ~= nil then
-                    assert.is_truthy(ord:match("^" .. string.rep("[0-9a-f]", 32) .. ":[1-9]%d*$"), tc.name)
-                end
-            end
-            if type(tc.requestBody) == "table" then
-                req_cfg.body = deepCopy(tc.requestBody)
+            if type(tc.requestHeaders) == "table" and tc.requestHeaders[order_hdr] ~= nil then
+                assert.is_truthy(
+                    tc.requestHeaders[order_hdr]:match("^" .. string.rep("[0-9a-f]", 32) .. ":[1-9]%d*$"),
+                    tc.name
+                )
             end
 
             local got_ok, got_data, got_meta
-            client:_requestJson(tc.method, path, req_cfg, function(ok, d, m)
-                got_ok, got_data, got_meta = ok, d, m
-            end)
+            if tc.name == "patch_in_progress" then
+                client:patchReadProgress(book_id, deepCopy(tc.requestBody), function(ok, d, m)
+                    got_ok, got_data, got_meta = ok, d, m
+                end)
+                assertClientPatchOrderHeader(reqs[#reqs], tc.name)
+            elseif tc.name == "patch_completed" then
+                -- Enqueue an earlier public patchReadProgress on a delayed worker first (seq 2),
+                -- then complete patch_completed immediately on a faster worker (seq 3).
+                hold_next_patch = true
+                client:patchReadProgress(book_id, { page = 1, completed = false }, function(ok, d, m)
+                    deferred_results.patch_stale_order_ignored = { ok = ok, data = d, meta = m }
+                end)
+                assertClientPatchOrderHeader(reqs[#reqs], "patch_stale_order_ignored(enqueued)")
+
+                client:patchReadProgress(book_id, deepCopy(tc.requestBody), function(ok, d, m)
+                    got_ok, got_data, got_meta = ok, d, m
+                end)
+                assertClientPatchOrderHeader(reqs[#reqs], tc.name)
+            elseif tc.name == "patch_stale_order_ignored" then
+                local held = table.remove(held_patches, 1)
+                assert.is_table(held, tc.name .. ": expected held in-flight patchReadProgress request")
+                held.on_done(deliverToServer(held.req))
+                local res = deferred_results.patch_stale_order_ignored
+                got_ok, got_data, got_meta = res.ok, res.data, res.meta
+            elseif tc.name == "patch_invalid_page_zero" then
+                -- Public patchReadProgress blocks invalid page=0 client-side without burning a sequence slot.
+                local req_count_before = #reqs
+                local local_ok, local_err, local_meta
+                client:patchReadProgress(book_id, deepCopy(tc.requestBody), function(ok, d, m)
+                    local_ok, local_err, local_meta = ok, d, m
+                end)
+                assert.is_false(local_ok, tc.name)
+                assert.is_string(local_err, tc.name)
+                assert.is_true(local_meta.validation_error, tc.name)
+                assert.are.equal(req_count_before, #reqs, tc.name)
+                -- Also verify raw server 400 INVALID_PROGRESS golden error envelope decoding.
+                client:_requestJson(tc.method, path, { body = deepCopy(tc.requestBody) }, function(ok, d, m)
+                    got_ok, got_data, got_meta = ok, d, m
+                end)
+            elseif tc.name == "patch_unknown_field_rejected" then
+                local sanitized = ApiClient.sanitizeReadProgressPayload(tc.requestBody)
+                assert.are.same({ page = 1 }, sanitized, tc.name)
+                client:_requestJson(tc.method, path, { body = deepCopy(tc.requestBody) }, function(ok, d, m)
+                    got_ok, got_data, got_meta = ok, d, m
+                end)
+            elseif tc.name == "delete_progress" then
+                -- Enqueue a slow in-flight public patchReadProgress (seq 4) before DELETE (seq 5).
+                hold_next_patch = true
+                client:patchReadProgress(book_id, { page = 2, completed = true }, function(ok, d, m)
+                    deferred_results.patch_stale_after_delete_blocked = { ok = ok, data = d, meta = m }
+                end)
+                assertClientPatchOrderHeader(reqs[#reqs], "patch_stale_after_delete_blocked(enqueued)")
+
+                local del_seq = expected_patch_seq + 1
+                client:_requestJson("DELETE", path, {
+                    headers = { [order_hdr] = observed_writer_id .. ":" .. tostring(del_seq) },
+                }, function(ok, d, m)
+                    got_ok, got_data, got_meta = ok, d, m
+                end)
+            elseif tc.name == "patch_stale_after_delete_blocked" then
+                local held = table.remove(held_patches, 1)
+                assert.is_table(held, tc.name .. ": expected held in-flight patchReadProgress request")
+                held.on_done(deliverToServer(held.req))
+                local res = deferred_results.patch_stale_after_delete_blocked
+                got_ok, got_data, got_meta = res.ok, res.data, res.meta
+            else
+                local req_cfg = {}
+                if type(tc.requestHeaders) == "table" then
+                    req_cfg.headers = deepCopy(tc.requestHeaders)
+                end
+                if type(tc.requestBody) == "table" then
+                    req_cfg.body = deepCopy(tc.requestBody)
+                end
+                client:_requestJson(tc.method, path, req_cfg, function(ok, d, m)
+                    got_ok, got_data, got_meta = ok, d, m
+                end)
+            end
             assert.are.equal(tc.expectedStatus, got_meta.status, tc.name)
 
             if tc.expectedStatus >= 400 then
@@ -1029,9 +1141,21 @@ describe("outbound request strict-out contract enforcement", function()
         assert.are.equal(1, #reqs)
         assert.are.equal("PATCH", reqs[1].method)
         assert.are.equal("https://manga.example.com/api/v1/books/0B1B2C3D4E5F6/read-progress", reqs[1].url)
+        local order_hdr_1 = reqs[1].headers["X-FK115-Progress-Order"]
+        assert.is_string(order_hdr_1)
+        local writer_id_1 = order_hdr_1:match("^(" .. string.rep("[0-9a-f]", 32) .. "):1$")
+        assert.is_string(writer_id_1)
         local sent_body = ApiClient._builtinJson.decode(reqs[1].body)
         assert.are.equal(2, countTableKeys(sent_body))
         assert.are.same({ page = 3, completed = false }, sent_body)
+
+        local send2_ok
+        client:patchReadProgress("0B1B2C3D4E5F6", { page = 5, completed = true }, function(ok)
+            send2_ok = ok
+        end)
+        assert.is_true(send2_ok)
+        assert.are.equal(2, #reqs)
+        assert.are.equal(writer_id_1 .. ":2", reqs[2].headers["X-FK115-Progress-Order"])
     end)
 
     it("whitelists bookshelf query params and enforces koplugin_api headers with zero forbidden headers", function()
