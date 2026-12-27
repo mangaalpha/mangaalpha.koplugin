@@ -510,16 +510,78 @@ function Chrome:_buildTopBar(metrics)
         end,
     }
 
-    -- Strict UD-06 parity: ZERO web reader button on top bar (right_buttons = {}).
+    local fav_info = (self.reader and type(self.reader.getCurrentSlotFavoriteInfo) == "function")
+        and self.reader:getCurrentSlotFavoriteInfo() or nil
+    local is_fav = type(fav_info) == "table" and fav_info.favorited == true
+    local fav_btn = Theme.MonoButton:new{
+        id = "page_favorite",
+        text = is_fav and ("★ " .. _("已收藏本页")) or ("☆ " .. _("收藏本页")),
+        selected = is_fav,
+        font_size = 15,
+        screen = self:_getScreen(),
+        text_scale = self.text_scale,
+        callback = function() this:_handlePageFavoriteAction() end,
+    }
+
+    -- Strict UD-06 parity: ZERO web reader button on top bar; compact page-favorite toggle only.
     self.top_bar = Theme.MonoHeader:new{
         title = header_title,
         left_button = back_btn,
-        right_buttons = {},
+        right_buttons = { fav_btn },
         width = metrics.w,
         screen = self:_getScreen(),
         text_scale = self.text_scale,
     }
     self.back_button = back_btn
+    self.page_favorite_button = fav_btn
+end
+
+function Chrome:_handlePageFavoriteAction(opts)
+    local reader = self.reader
+    if not reader or type(reader.getCurrentSlotFavoriteInfo) ~= "function"
+        or type(reader.togglePageFavorite) ~= "function" then
+        return false
+    end
+    local info = reader:getCurrentSlotFavoriteInfo()
+    if type(info) ~= "table" then
+        return false
+    end
+    if not (info.is_dual and info.left_page and info.right_page and info.left_page ~= info.right_page) then
+        return info.page and reader:togglePageFavorite(info.page) or false
+    end
+
+    local options = type(opts) == "table" and opts or {}
+    if self.active_choice_dialog and not self.active_choice_dialog._closed then
+        self.active_choice_dialog:close()
+    end
+    local left_fmt = info.left_favorited and _("★ 取消收藏左页（第 %d 页）") or _("☆ 收藏左页（第 %d 页）")
+    local right_fmt = info.right_favorited and _("★ 取消收藏右页（第 %d 页）") or _("☆ 收藏右页（第 %d 页）")
+    local items = {
+        { id = "fav_left", value = info.left_page, selected = info.left_favorited == true,
+            label = string.format(left_fmt, info.left_page) },
+        { id = "fav_right", value = info.right_page, selected = info.right_favorited == true,
+            label = string.format(right_fmt, info.right_page) },
+    }
+    local this, dlg = self, nil
+    dlg = ModalSheet.showChoiceDialog({
+        title = _("收藏当前双页"),
+        choices = items,
+        text_scale = self.text_scale,
+        ui_manager = options.ui_manager or self.ui_manager,
+        screen = options.screen or self:_getScreen(),
+        is_remote_enabled = self:_resolveRemoteEnabled(options.is_remote_enabled),
+        auto_show = options.auto_show,
+        on_select = function(page_num)
+            this.active_choice_dialog = nil
+            reader:togglePageFavorite(page_num)
+        end,
+        on_close = function()
+            if this.active_choice_dialog == dlg then this.active_choice_dialog = nil end
+        end,
+    })
+    dlg.menu_items = items
+    self.active_choice_dialog = dlg
+    return dlg
 end
 
 function Chrome:_computeBottomBarMetrics()

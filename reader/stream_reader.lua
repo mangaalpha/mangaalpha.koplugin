@@ -444,6 +444,11 @@ function MangaReader:init()
     self._wifi_keepalive = nil
     self._wifi_keepalive_active = false
     self._screensaver_synced_book_id = nil
+    self._page_favorites = {}
+    self._page_favorites_book_id = nil
+    self._page_favorites_supported = nil
+    self._page_favorites_pending = {}
+    self._page_favorites_req_gen = 0
     self._orig_rotation_mode = nil
     self._orig_rotation_captured = false
     self._applied_rotation_mode = nil
@@ -582,6 +587,7 @@ function MangaReader:open(opts)
     end
     self:_startWifiKeepalive()
     self:loadManifest(opts)
+    self:_loadBookPageFavorites()
     local eff = self:getEffectiveSettings()
     if (eff.show_tap_zone_guide == true or eff.show_tap_guide == true)
         and self.chrome and type(self.chrome.showTapZoneGuide) == "function" then
@@ -873,6 +879,7 @@ function MangaReader:switchVolume(target_book, target_index, opts)
     self._pending_progress_completed = false
     self._progress_dirty = false
     self._screensaver_synced_book_id = nil
+    self:_resetPageFavoritesState()
 
     self:_syncScreensaverCover()
 
@@ -885,6 +892,7 @@ function MangaReader:switchVolume(target_book, target_index, opts)
     end
 
     self:loadManifest(opts)
+    self:_loadBookPageFavorites()
     return true
 end
 
@@ -1445,6 +1453,8 @@ function MangaReader:onCloseWidget()
     end
 
     self._closed = true
+    self._page_favorites_req_gen = (self._page_favorites_req_gen or 0) + 1
+    self._page_favorites_pending = {}
 
     -- 2. Cancel in-flight page prefetch and swipe animation strips.
     if self.page_source then

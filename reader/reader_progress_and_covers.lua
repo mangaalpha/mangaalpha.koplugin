@@ -24,6 +24,7 @@ local Theme = require("ui.theme")
 local Storage = require("storage")
 local RenderSlots = require("reader.render_slots")
 local OffloadClient = require("reader.offload_client")
+local PageFavoritesApi = require("net.page_favorites_api")
 
 local ok_i18n, I18nMod = pcall(require, "ui.i18n")
 local function _(s)
@@ -477,6 +478,260 @@ function Methods:setCurrentPageAsCover(cb)
         cb(false, "cover_bytes_unavailable")
     end
     return false, "cover_bytes_unavailable"
+end
+
+-- ----------------------------------------------------------------------------
+-- Single-Page Favorites State Machine & Dual-Page RTL/LTR Mapping
+-- ----------------------------------------------------------------------------
+
+function Methods:_resetPageFavoritesState()
+    self._page_favorites_req_gen = (self._page_favorites_req_gen or 0) + 1
+    self._page_favorites_list_gen = (self._page_favorites_list_gen or 0) + 1
+    self._page_favorites = {}
+    self._page_favorites_book_id = nil
+    self._page_favorites_supported = nil
+    self._page_favorites_pending = {}
+end
+
+function Methods:_syncFavoriteChromeUi()
+    if self.chrome and type(self.chrome.syncFromReader) == "function" then
+        self.chrome:syncFromReader()
+        local visible = (type(self.chrome.isBarsVisible) == "function" and self.chrome:isBarsVisible())
+            or (self.chrome._bars_visible == true)
+        if visible and type(self._setDirty) == "function" then
+            self:_setDirty("ui")
+        end
+    end
+end
+
+function Methods:_loadBookPageFavorites(book_id)
+    if self._closed then
+        return false
+    end
+    local bid = book_id or self:getBookId()
+    if type(bid) ~= "string" or bid == "" then
+        return false
+    end
+    if type(self.api_client) ~= "table" or type(self.api_client._requestJson) ~= "function" then
+        return false
+    end
+
+    self._page_favorites = type(self._page_favorites) == "table" and self._page_favorites or {}
+    self._page_favorites_pending = type(self._page_favorites_pending) == "table" and self._page_favorites_pending or {}
+    self._page_favorites_req_gen = self._page_favorites_req_gen or 0
+    self._page_favorites_list_gen = (self._page_favorites_list_gen or 0) + 1
+    local req_gen = self._page_favorites_req_gen
+    local list_gen = self._page_favorites_list_gen
+    self._page_favorites_book_id = bid
+
+    PageFavoritesApi.listBookPageFavorites(self.api_client, bid, nil, function(ok, res)
+        if self._closed
+            or req_gen ~= self._page_favorites_req_gen
+            or list_gen ~= self._page_favorites_list_gen
+            or self:getBookId() ~= bid then
+            return
+        end
+        if not ok or type(res) ~= "table" then
+            return
+        end
+        if res.supported == false then
+            self._page_favorites_supported = false
+            local next_map = {}
+            for pno in pairs(self._page_favorites_pending) do
+                next_map[pno] = self._page_favorites[pno]
+            end
+            self._page_favorites = next_map
+            return
+        end
+
+        self._page_favorites_supported = true
+        local next_map = {}
+        if type(res.by_page) == "table" then
+            for pno, item in pairs(res.by_page) do
+                next_map[pno] = item
+            end
+        elseif type(res.pages) == "table" then
+            for pno, flag in pairs(res.pages) do
+                if flag then
+                    next_map[pno] = true
+                end
+            end
+        end
+        for pno in pairs(self._page_favorites_pending) do
+            next_map[pno] = self._page_favorites[pno]
+        end
+        self._page_favorites = next_map
+        self:_syncFavoriteChromeUi()
+    end)
+    return true
+end
+
+function Methods:isPageFavorited(page_number)
+    local p = tonumber(page_number)
+    if not p or math.floor(p) ~= p or p < 1 then
+        return false
+    end
+    return type(self._page_favorites) == "table" and self._page_favorites[p] ~= nil
+end
+
+function Methods:getCurrentSlotFavoriteInfo()
+    local slot = self:getCurrentSlot()
+    local eff = self:getEffectiveSettings()
+    if type(slot) == "table" and slot.kind == "dual" and type(slot.items) == "table" then
+        local item1 = slot.items[1]
+        local item2 = slot.items[2]
+        local p1 = type(item1) == "table" and tonumber(item1.page) or nil
+        local p2 = type(item2) == "table" and tonumber(item2.page) or nil
+        if p1 and math.floor(p1) == p1 and p1 >= 1
+            and p2 and math.floor(p2) == p2 and p2 >= 1
+            and p1 ~= p2 then
+            local is_rtl = RenderSlots.isRtl(eff)
+            local left_page = is_rtl and p2 or p1
+            local right_page = is_rtl and p1 or p2
+            local left_fav = self:isPageFavorited(left_page)
+            local right_fav = self:isPageFavorited(right_page)
+            return {
+                is_dual = true,
+                is_rtl = is_rtl,
+                left_page = left_page,
+                right_page = right_page,
+                left_favorited = left_fav,
+                right_favorited = right_fav,
+                favorited = left_fav or right_fav,
+            }
+        end
+    end
+
+    local p = nil
+    if type(slot) == "table" then
+        if type(slot.items) == "table" and type(slot.items[1]) == "table" then
+            p = tonumber(slot.items[1].page)
+        end
+        if not p then
+            p = tonumber(slot.progress_page)
+        end
+    end
+    if not p or math.floor(p) ~= p or p < 1 then
+        p = nil
+    end
+    return {
+        is_dual = false,
+        page = p,
+        favorited = (p ~= nil and self:isPageFavorited(p)) or false,
+    }
+end
+
+function Methods:_showPageFavoriteToast(text)
+    local msg = tostring(text or "")
+    if msg == "" then
+        return false
+    end
+    if type(self.on_page_favorite_toast) == "function" then
+        pcall(self.on_page_favorite_toast, msg, self)
+    end
+    local ui = PC.getUIManager(self)
+    local InfoMessage = Theme.safeRequire("ui/widget/infomessage")
+    if type(ui) == "table" and type(ui.show) == "function"
+        and type(InfoMessage) == "table" and type(InfoMessage.new) == "function" then
+        ui:show(InfoMessage:new{
+            text = msg,
+            timeout = 2,
+        })
+        return true
+    end
+    return false
+end
+
+function Methods:togglePageFavorite(page_number, cb)
+    local pno = tonumber(page_number)
+    if not pno or math.floor(pno) ~= pno or pno < 1 then
+        if type(cb) == "function" then
+            cb(false, "invalid_page_number")
+        end
+        return false, "invalid_page_number"
+    end
+    local bid = self:getBookId()
+    if type(bid) ~= "string" or bid == "" then
+        if type(cb) == "function" then
+            cb(false, "invalid_book_id")
+        end
+        return false, "invalid_book_id"
+    end
+    if self._page_favorites_supported == false then
+        self:_showPageFavoriteToast(_("当前服务端版本暂不支持单页收藏（需 v4.11.0+）"))
+        if type(cb) == "function" then
+            cb(false, "unsupported_server_version")
+        end
+        return false, "unsupported_server_version"
+    end
+
+    self._page_favorites = type(self._page_favorites) == "table" and self._page_favorites or {}
+    self._page_favorites_pending = type(self._page_favorites_pending) == "table" and self._page_favorites_pending or {}
+    if self._page_favorites_pending[pno] then
+        if type(cb) == "function" then
+            cb(false, "pending")
+        end
+        return false, "pending"
+    end
+    if type(self.api_client) ~= "table" or type(self.api_client._requestJson) ~= "function" then
+        if type(cb) == "function" then
+            cb(false, "api_client_unavailable")
+        end
+        return false, "api_client_unavailable"
+    end
+
+    local prev_val = self._page_favorites[pno]
+    local was_fav = prev_val ~= nil
+    local gen = self._page_favorites_req_gen or 0
+    self._page_favorites_pending[pno] = true
+    self._page_favorites[pno] = (not was_fav) and true or nil
+    self:_syncFavoriteChromeUi()
+
+    local function on_done(ok, res_or_err, meta)
+        if self._closed or gen ~= self._page_favorites_req_gen or self:getBookId() ~= bid then
+            return
+        end
+        self._page_favorites_pending[pno] = nil
+        local treated_ok = ok or (was_fav and type(meta) == "table" and meta.not_found == true)
+        if treated_ok then
+            self._page_favorites_supported = true
+            if not was_fav then
+                self._page_favorites[pno] = (type(res_or_err) == "table" and res_or_err.item) or true
+                self:_showPageFavoriteToast(string.format(_("已收藏第 %d 页"), pno))
+            else
+                self._page_favorites[pno] = nil
+                self:_showPageFavoriteToast(string.format(_("已取消收藏第 %d 页"), pno))
+            end
+            self:_syncFavoriteChromeUi()
+            if type(cb) == "function" then
+                cb(true, res_or_err, meta)
+            end
+            return
+        end
+
+        self._page_favorites[pno] = prev_val
+        local is_unsupported = (res_or_err == "unsupported_server_version")
+            or (type(meta) == "table" and meta.unsupported == true)
+        if is_unsupported then
+            self._page_favorites_supported = false
+            self:_showPageFavoriteToast(_("当前服务端版本暂不支持单页收藏（需 v4.11.0+）"))
+        else
+            self:_showPageFavoriteToast(_("收藏操作失败，请稍后重试"))
+        end
+        self:_syncFavoriteChromeUi()
+        if type(cb) == "function" then
+            cb(false, res_or_err, meta)
+        end
+    end
+
+    if not was_fav then
+        PageFavoritesApi.addPageFavorite(self.api_client, bid, pno, nil, on_done)
+    else
+        PageFavoritesApi.removePageFavorite(self.api_client, bid, pno, {
+            known_supported = (self._page_favorites_supported == true),
+        }, on_done)
+    end
+    return true
 end
 
 -- ============================================================================

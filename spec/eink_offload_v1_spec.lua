@@ -789,6 +789,8 @@ describe("ApiClient capable-server 400 guard & ReaderSessionIO offload integrati
                 return { ok = true, status = 200, headers = {}, body = "[{\"number\":1,\"width\":2400,\"height\":1600}]" }
             elseif req.url:find("/api/v1/books/bk%-lazy/pages$", 1, false) then
                 return { ok = true, status = 200, headers = {}, body = "[{\"number\":1,\"width\":0,\"height\":0}]" }
+            elseif req.url:find("/page%-favorites$", 1, false) then
+                return { ok = true, status = 200, headers = {}, body = "{\"items\":[]}" }
             end
             fetched_urls[#fetched_urls + 1] = req.url
             if req.url:find("part=right", 1, true) then
@@ -928,6 +930,8 @@ describe("ApiClient capable-server 400 guard & ReaderSessionIO offload integrati
                         body = ApiClient._builtinJson.encode(auth_golden.authenticatedApiKey) }
                 elseif req.url:find("/api/v1/books/bk%-cold%-rot/pages$", 1, false) then
                     return { ok = true, status = 200, headers = {}, body = "[{\"number\":1,\"width\":0,\"height\":0}]" }
+                elseif req.url:find("/page%-favorites$", 1, false) then
+                    return { ok = true, status = 200, headers = {}, body = "{\"items\":[]}" }
                 end
                 fetched_urls[#fetched_urls + 1] = req.url
                 if req.url:find("rotate=90", 1, true) or req.url:find("rotate=270", 1, true) then

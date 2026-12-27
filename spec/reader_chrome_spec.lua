@@ -678,9 +678,11 @@ describe("ReaderChrome bars, menus, tap guide, overlays & 3-Tab zero-scroll sett
         reader:open()
         local chrome = reader.chrome
 
-        -- Top bar: "SeriesA · Vol 1" and ZERO web reader button
+        -- Top bar: "SeriesA · Vol 1", compact page-favorite toggle, and ZERO web reader button
         assert.are.equal("SeriesA · Vol 1", chrome.top_bar.title)
-        assert.are.equal(0, #chrome.top_bar.right_buttons)
+        assert.are.equal(1, #chrome.top_bar.right_buttons)
+        assert.are.equal("page_favorite", chrome.top_bar.right_buttons[1].id)
+        assert.is_nil(tostring(chrome.top_bar.right_buttons[1].text or ""):lower():find("web", 1, true))
 
         -- LTR jump bar order: [上一卷] [-1] [第 X / Y 页] [+1] [下一卷]
         local ltr_btns = chrome:getJumpBarButtons()

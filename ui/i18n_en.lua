@@ -486,4 +486,17 @@ return {
     ["预设抖动"] = "Preset Dither",
     ["服务端卸载"] = "Server Offload",
     ["%s：%s"] = "%s: %s",
+
+    -- Reader single-page favorites
+    ["收藏本页"] = "Save Page",
+    ["已收藏本页"] = "Saved",
+    ["收藏当前双页"] = "Save Spread Page",
+    ["☆ 收藏左页（第 %d 页）"] = "☆ Save Left (Page %d)",
+    ["★ 取消收藏左页（第 %d 页）"] = "★ Unsave Left (Page %d)",
+    ["☆ 收藏右页（第 %d 页）"] = "☆ Save Right (Page %d)",
+    ["★ 取消收藏右页（第 %d 页）"] = "★ Unsave Right (Page %d)",
+    ["已收藏第 %d 页"] = "Saved page %d",
+    ["已取消收藏第 %d 页"] = "Removed page %d",
+    ["当前服务端版本暂不支持单页收藏（需 v4.11.0+）"] = "Server v4.11.0+ required for page favorites",
+    ["收藏操作失败，请稍后重试"] = "Favorite update failed, please retry",
 }
