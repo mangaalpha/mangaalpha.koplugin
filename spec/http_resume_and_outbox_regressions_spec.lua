@@ -2,6 +2,7 @@
 -- Storage.pruneOrphanTempFiles, main.lua startup sweep, and same-second outbox write_seq CAS.
 
 local lfs = require("lfs")
+local ApiClient = require("api_client")
 local HttpWorker = require("http_worker")
 local Storage = require("storage")
 local DiagLogger = require("diag_logger")
@@ -267,6 +268,120 @@ describe("HTTP 206 resume Fail-Closed and temp lifecycle regressions", function(
         assert.is_false(fileExists(det_part))
     end)
 
+    it("fails closed on invalid, mismatched, partial-slice, length-mismatch, or wildcard 206 Content-Range", function()
+        local prefix, suffix, full_payload = buildDistinct200KiBPayload()
+        local cases = {
+            {
+                name = "missing_header",
+                headers = {},
+                body = suffix,
+                err_substr = "Content-Range",
+            },
+            {
+                name = "wrong_start_offset",
+                headers = { ["Content-Range"] = string.format("bytes 0-%d/%d", #suffix - 1, #suffix) },
+                body = suffix,
+                err_substr = "start offset",
+            },
+            {
+                name = "bounded_mid_slice",
+                headers = { ["Content-Range"] = "bytes 65536-131071/204800" },
+                body = suffix:sub(1, 65536),
+                err_substr = "incomplete 206 Content-Range response",
+            },
+            {
+                name = "body_length_mismatch",
+                headers = { ["content-range"] = string.format("bytes %d-%d/%d", #prefix, #full_payload - 1, #full_payload) },
+                body = suffix:sub(1, #suffix - 10),
+                err_substr = "mismatches Content-Range",
+            },
+            {
+                name = "wildcard_total",
+                headers = { ["CONTENT-RANGE"] = string.format("BYTES %d-%d/*", #prefix, #full_payload - 1) },
+                body = suffix,
+                err_substr = "incomplete 206 Content-Range response",
+            },
+        }
+
+        for idx, tc in ipairs(cases) do
+            local sink_path = tmp_dir .. "/bad_206_" .. tc.name .. ".epub"
+            local part_path = sink_path .. ".part"
+            local pid = 5300 + idx
+            local resume_tmp = part_path .. "." .. tostring(pid) .. ".resume"
+            writeAllFile(part_path, prefix)
+
+            local res = HttpWorker.requestSync({
+                url = "http://192.168.1.100:8080/api/v1/books/b_206_" .. tc.name .. "/file",
+                sink_path = sink_path,
+                resume_from_bytes = #prefix,
+                _posix = { getpid = function() return pid end },
+                _http = {
+                    request = function(req)
+                        req.sink(tc.body)
+                        req.sink(nil)
+                        return 1, 206, tc.headers
+                    end,
+                },
+            })
+
+            assert.is_false(res.ok, tc.name .. " must fail closed")
+            assert.are.equal(206, res.status, tc.name)
+            assert.is_truthy(res.error and res.error:find(tc.err_substr, 1, true), tc.name .. ": " .. tostring(res.error))
+            assert.is_false(fileExists(sink_path), tc.name .. " must not promote sink_path")
+            assert.is_false(fileExists(resume_tmp), tc.name .. " must clean target_tmp")
+            assert.is_true(fileExists(part_path), tc.name .. " must keep existing .part")
+            assert.are.equal(prefix, readAllFile(part_path), tc.name .. " must not corrupt existing .part")
+        end
+    end)
+
+    it("never overwrites a longer existing .part on shorter interrupted stream or non-200 header hints", function()
+        local prefix = buildDistinct200KiBPayload()
+        local sink_path = tmp_dir .. "/keep_longer_part.epub"
+        local part_path = sink_path .. ".part"
+        local pid_tmp = sink_path .. ".5401.tmp"
+        writeAllFile(part_path, prefix)
+
+        -- Interrupted resume_from == 0 delivering only 1 KiB (e.g. truncated error body) must NOT clobber 64 KiB .part.
+        local res_short = HttpWorker.requestSync({
+            url = "http://192.168.1.100:8080/api/v1/books/b_longer/file",
+            sink_path = sink_path,
+            resume_from_bytes = 0,
+            _posix = { getpid = function() return 5401 end },
+            _http = {
+                request = function(req)
+                    req.sink(string.rep("E", 1024))
+                    req.sink(nil, "closed")
+                    return nil, "closed"
+                end,
+            },
+        })
+
+        assert.is_false(res_short.ok)
+        assert.is_false(fileExists(sink_path))
+        assert.is_false(fileExists(pid_tmp))
+        assert.are.equal(prefix, readAllFile(part_path))
+
+        -- Non-200 header hint (e.g. proxy redirect/auth/status header) must never promote to .part even when absent.
+        local sink_hint = tmp_dir .. "/non200_hint.epub"
+        local res_hint = HttpWorker.requestSync({
+            url = "http://192.168.1.100:8080/api/v1/books/b_hint/file",
+            sink_path = sink_hint,
+            resume_from_bytes = 0,
+            _posix = { getpid = function() return 5402 end },
+            _http = {
+                request = function(req)
+                    req.sink("<html>502 Bad Gateway</html>")
+                    return nil, "closed", { [":status"] = "502" }
+                end,
+            },
+        })
+
+        assert.is_false(res_hint.ok)
+        assert.is_false(fileExists(sink_hint))
+        assert.is_false(fileExists(sink_hint .. ".5402.tmp"))
+        assert.is_false(fileExists(sink_hint .. ".part"))
+    end)
+
     it("cleans stale .part after a full HTTP 200 download with resume_from == 0", function()
         local sink_path = tmp_dir .. "/clean_stale_part.epub"
         local det_part = sink_path .. ".part"
@@ -374,6 +489,96 @@ describe("HTTP 206 resume Fail-Closed and temp lifecycle regressions", function(
         assert.are.equal(4321, kills[2].pid)
         assert.are.equal(-4322, kills[3].pid)
         assert.are.equal(4322, kills[4].pid)
+    end)
+
+    it("re-cleans late-created worker .<pid>.tmp after delayed zombie reap in pollOnce and closeAll", function()
+        local next_fd = 200
+        local fork_pids = { 6101, 6102 }
+        local fork_idx = 0
+        local reap_ready = { [6101] = false, [6102] = false }
+        local blocking_reaped = {}
+
+        local fake_posix = {
+            pipe = function()
+                local r, w = next_fd, next_fd + 1
+                next_fd = next_fd + 2
+                return r, w
+            end,
+            fork = function()
+                fork_idx = fork_idx + 1
+                return fork_pids[fork_idx]
+            end,
+            getpid = function() return 1000 end,
+            setNonBlocking = function() end,
+            close = function() return 0 end,
+            kill = function() return 0 end,
+            waitpidNoHang = function(pid)
+                return reap_ready[pid] and pid or 0
+            end,
+            waitpidBlocking = function(pid)
+                blocking_reaped[#blocking_reaped + 1] = pid
+                reap_ready[pid] = true
+                return pid
+            end,
+            readNonBlocking = function() return "", false end,
+        }
+
+        local pool = HttpWorker.Pool.new({
+            max_workers = 2,
+            max_download_workers = 2,
+            _posix = fake_posix,
+            scheduler = {
+                scheduleIn = function() end,
+                unschedule = function() end,
+                preventStandby = function() end,
+                allowStandby = function() end,
+            },
+        })
+
+        -- Path A: _reapZombies via pollOnce cleans late-created .6101.tmp while keeping deterministic .part.
+        local sink_poll = tmp_dir .. "/zombie_poll.epub"
+        local part_poll = sink_poll .. ".part"
+        local late_tmp_poll = sink_poll .. ".6101.tmp"
+        local late_resume_poll = part_poll .. ".6101.resume"
+        writeAllFile(part_poll, "KEEP_ME_PREFIX")
+
+        local id1 = pool:enqueue({
+            url = "http://192.168.1.100:8080/api/v1/books/z1/file",
+            lane = HttpWorker.LANE_DOWNLOAD,
+            sink_path = sink_poll,
+        })
+        assert.is_true(pool:cancel(id1))
+        assert.is_table(pool._zombie_pids[6101])
+        -- Simulate multi-core race: child created temp files between kill() and exit.
+        writeAllFile(late_tmp_poll, "late-orphan-tmp")
+        writeAllFile(late_resume_poll, "late-orphan-resume")
+        assert.is_true(fileExists(late_tmp_poll))
+        assert.is_true(fileExists(late_resume_poll))
+
+        reap_ready[6101] = true
+        pool:pollOnce()
+        assert.is_nil(pool._zombie_pids[6101])
+        assert.is_false(fileExists(late_tmp_poll))
+        assert.is_false(fileExists(late_resume_poll))
+        assert.are.equal("KEEP_ME_PREFIX", readAllFile(part_poll))
+
+        -- Path B: _reapZombiesFinal via closeAll (waitpidBlocking) cleans late-created .6102.tmp.
+        local sink_close = tmp_dir .. "/zombie_close.epub"
+        local late_tmp_close = sink_close .. ".6102.tmp"
+        local id2 = pool:enqueue({
+            url = "http://192.168.1.100:8080/api/v1/books/z2/file",
+            lane = HttpWorker.LANE_DOWNLOAD,
+            sink_path = sink_close,
+        })
+        assert.is_true(pool:cancel(id2))
+        assert.is_table(pool._zombie_pids[6102])
+        writeAllFile(late_tmp_close, "late-close-tmp")
+        assert.is_true(fileExists(late_tmp_close))
+
+        pool:closeAll()
+        assert.are.same({ 6102 }, blocking_reaped)
+        assert.is_nil(next(pool._zombie_pids))
+        assert.is_false(fileExists(late_tmp_close))
     end)
 end)
 
@@ -696,5 +901,152 @@ describe("Storage progress outbox same-second backward jump write_seq CAS", func
         assert.is_true(ok_fresh)
         assert.is_nil(reason_fresh)
         assert.is_nil(Storage.loadProgressOutbox(opts)["book_jump"])
+    end)
+
+    it("protects same-second backward jump during background ApiClient:flushProgressOutbox and handles 3-step ABA", function()
+        local opts = { data_dir = tmp_dir .. "/data_bg", ffi_util = false }
+        local same_ts = 1700030500
+
+        -- Scenario 1: Background flushProgressOutbox flushes old page=15 (write_seq=1) while user rewinds to page=5 (write_seq=2).
+        local ok_init, err_init, saved_p15 = Storage.enqueueProgress({
+            book_id = "book_bg",
+            page = 15,
+            completed = false,
+            client_ts = same_ts,
+        }, opts)
+        assert.is_true(ok_init)
+        assert.is_nil(err_init)
+        assert.are.equal(1, saved_p15.write_seq)
+
+        local queued = {}
+        local mock_pool = {
+            enqueue = function(_self, req, on_done)
+                queued[#queued + 1] = { req = req, on_done = on_done }
+                return #queued
+            end,
+            cancelAll = function() end,
+            closeAll = function() end,
+        }
+
+        local remove_records = {}
+        local spy_storage = setmetatable({}, { __index = Storage })
+        function spy_storage.removeProgressOutbox(book_id, rm_opts)
+            local ok_rm, status_rm = Storage.removeProgressOutbox(book_id, rm_opts)
+            remove_records[#remove_records + 1] = { book_id = book_id, opts = rm_opts, ok = ok_rm, status = status_rm }
+            return ok_rm, status_rm
+        end
+
+        local client = ApiClient.new({
+            server_url = "http://192.168.1.100:8080",
+            api_key = "fk115_test_key",
+            pool = mock_pool,
+            storage = spy_storage,
+            storage_opts = opts,
+        })
+
+        local flush_done_ok = nil
+        client:flushProgressOutbox(spy_storage, opts, function(ok)
+            flush_done_ok = ok
+        end)
+
+        -- Step 1a: Resolve GET /api/v1/books/book_bg with older cloud progress so PATCH proceeds.
+        assert.are.equal(1, #queued)
+        assert.are.equal("GET", queued[1].req.method)
+        queued[1].on_done({
+            ok = true,
+            status = 200,
+            headers = { ["content-type"] = "application/json" },
+            body = '{"id":"book_bg","readProgress":{"page":10,"completed":false}}',
+        })
+
+        -- Step 1b: PATCH for page=15 is now in-flight; user rewinds to page=5 (force=true, same_ts -> write_seq=2).
+        assert.are.equal(2, #queued)
+        assert.are.equal("PATCH", queued[2].req.method)
+        local ok_bw, _, saved_p5 = Storage.enqueueProgress({
+            book_id = "book_bg",
+            page = 5,
+            completed = false,
+            force = true,
+            client_ts = same_ts,
+        }, opts)
+        assert.is_true(ok_bw)
+        assert.are.equal(2, saved_p5.write_seq)
+
+        -- Step 1c: Slow background PATCH for page=15 finishes ok=true -> MUST NOT evict page=5!
+        queued[2].on_done({ ok = true, status = 204, headers = {}, body = "" })
+        assert.is_true(flush_done_ok)
+        assert.are.equal(1, #remove_records)
+        assert.are.equal(1, remove_records[1].opts.expected_write_seq)
+        assert.are.equal(15, remove_records[1].opts.expected_page)
+        assert.are.equal("stale_skipped", remove_records[1].status)
+
+        local after_bg = Storage.loadProgressOutbox(opts)
+        assert.is_table(after_bg["book_bg"])
+        assert.are.equal(5, after_bg["book_bg"].page)
+        assert.are.equal(2, after_bg["book_bg"].write_seq)
+
+        -- Scenario 2: Same-second 3-step ABA (p15 seq=1 slow -> p5 seq=2 removed -> p3 re-enqueued with seq=1).
+        local ok_rm_p5, reason_rm_p5 = Storage.removeProgressOutbox("book_bg", {
+            data_dir = opts.data_dir,
+            ffi_util = false,
+            expected_client_ts = same_ts,
+            expected_page = 5,
+            expected_completed = false,
+            expected_write_seq = 2,
+        })
+        assert.is_true(ok_rm_p5)
+        assert.is_nil(reason_rm_p5)
+        assert.is_nil(Storage.loadProgressOutbox(opts)["book_bg"])
+
+        -- Re-enqueue page=3 in the same second -> key was absent so write_seq resets to 1 (ABA!).
+        local ok_p3, _, saved_p3 = Storage.enqueueProgress({
+            book_id = "book_bg",
+            page = 3,
+            completed = false,
+            force = true,
+            client_ts = same_ts,
+        }, opts)
+        assert.is_true(ok_p3)
+        assert.are.equal(1, saved_p3.write_seq)
+
+        -- Late p15(exp_seq=1, exp_page=15) matches write_seq=1 AND client_ts, but exact cur_page ~= exp_page catches it!
+        local ok_aba, reason_aba = Storage.removeProgressOutbox("book_bg", {
+            data_dir = opts.data_dir,
+            ffi_util = false,
+            expected_client_ts = same_ts,
+            expected_page = 15,
+            expected_completed = false,
+            expected_write_seq = 1,
+        })
+        assert.is_true(ok_aba)
+        assert.are.equal("stale_skipped", reason_aba)
+        assert.are.equal(3, Storage.loadProgressOutbox(opts)["book_bg"].page)
+
+        -- Also verify bidirectional completed CAS guard: true -> false force re-read cannot be evicted by expected_completed=true.
+        local ok_reread_done = Storage.enqueueProgress({
+            book_id = "book_cmp",
+            page = 20,
+            completed = true,
+            client_ts = same_ts,
+        }, opts)
+        assert.is_true(ok_reread_done)
+        local ok_reread_reset = Storage.enqueueProgress({
+            book_id = "book_cmp",
+            page = 20,
+            completed = false,
+            force = true,
+            client_ts = same_ts,
+        }, opts)
+        assert.is_true(ok_reread_reset)
+        local ok_cmp_stale, reason_cmp_stale = Storage.removeProgressOutbox("book_cmp", {
+            data_dir = opts.data_dir,
+            ffi_util = false,
+            expected_client_ts = same_ts,
+            expected_page = 20,
+            expected_completed = true,
+        })
+        assert.is_true(ok_cmp_stale)
+        assert.are.equal("stale_skipped", reason_cmp_stale)
+        assert.is_false(Storage.loadProgressOutbox(opts)["book_cmp"].completed)
     end)
 end)

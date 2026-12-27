@@ -12,6 +12,8 @@ local Storage = {}
 
 -- Locked by docs/DECISIONS.md (AT-06): bounded disk cover LRU cache ceiling.
 Storage.COVER_DISK_CACHE_MAX_BYTES = 33554432
+-- Locked by docs/DECISIONS.md (AT-16): default expiry age (seconds) for orphan .part files.
+Storage.ORPHAN_PART_MAX_AGE_SEC = 3600
 
 local LUA_KEYWORDS = {
     ["and"] = true, ["break"] = true, ["do"] = true, ["else"] = true,
@@ -1083,7 +1085,8 @@ function Storage.pruneOrphanTempFiles(opts)
     end
 
     local keep_paths = (type(opts) == "table" and type(opts.keep_paths) == "table") and opts.keep_paths or nil
-    local part_max_age = (type(opts) == "table" and tonumber(opts.part_max_age_sec)) or 3600
+    local part_max_age = (type(opts) == "table" and tonumber(opts.part_max_age_sec))
+        or Storage.ORPHAN_PART_MAX_AGE_SEC
     if part_max_age < 0 then
         part_max_age = 0
     end
@@ -1310,15 +1313,17 @@ function Storage.removeProgressOutbox(book_id, opts)
         end
         local exp_page = tonumber(opts.expected_page)
         local cur_page = tonumber(current.page)
-        if exp_page ~= nil and cur_page ~= nil and cur_page > exp_page then
+        if exp_page ~= nil and cur_page ~= nil and cur_page ~= exp_page then
             return true, "stale_skipped"
         end
-        if opts.expected_completed == false and current.completed == true then
+        if type(opts.expected_completed) == "boolean"
+            and (current.completed == true) ~= opts.expected_completed
+        then
             return true, "stale_skipped"
         end
         local exp_seq = tonumber(opts.expected_write_seq)
         local cur_seq = tonumber(current.write_seq)
-        if exp_seq ~= nil and cur_seq ~= nil and cur_seq > exp_seq then
+        if exp_seq ~= nil and cur_seq ~= nil and cur_seq ~= exp_seq then
             return true, "stale_skipped"
         end
     end

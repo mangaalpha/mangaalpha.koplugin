@@ -1231,7 +1231,14 @@ function MangaAlpha:init()
                     prune_opts[k] = v
                 end
             end
-            prune_opts.part_max_age_sec = 3600
+            local part_max_age = storage.ORPHAN_PART_MAX_AGE_SEC
+            if part_max_age == nil then
+                local StorageMod = safeRequire("storage")
+                if type(StorageMod) == "table" then
+                    part_max_age = StorageMod.ORPHAN_PART_MAX_AGE_SEC
+                end
+            end
+            prune_opts.part_max_age_sec = part_max_age
             prune_opts.tmp_max_age_sec = 0
             diag:xpcall("storage.prune_orphan_temps", function()
                 storage.pruneOrphanTempFiles(prune_opts)

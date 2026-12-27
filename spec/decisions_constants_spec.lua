@@ -1,4 +1,4 @@
--- Verify Day-0 plugin metadata and all AT-01 ~ AT-15 constants (47 bindings) defined in docs/DECISIONS.md.
+-- Verify Day-0 plugin metadata and all AT-01 ~ AT-16 constants (48 bindings) defined in docs/DECISIONS.md.
 
 package.preload["gettext"] = function()
     return function(s)
@@ -115,5 +115,10 @@ describe("Day-0 plugin metadata and DECISIONS.md AT-* constants", function()
     it("matches AT-15 constant in remote_control.lua", function()
         local RemoteControl = require("remote_control")
         assert.are.equal(50, RemoteControl.REMOTE_MAX_REL_STEP)
+    end)
+
+    it("matches AT-16 constant in storage.lua", function()
+        local Storage = require("storage")
+        assert.are.equal(3600, Storage.ORPHAN_PART_MAX_AGE_SEC)
     end)
 end)

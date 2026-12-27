@@ -29,6 +29,7 @@ the Free Software Foundation, either version 3 of the License, or
 local Theme = require("ui.theme")
 local ModalSheet = require("ui.modal_sheet")
 local DrawerBlocks = require("reader.reader_drawer_blocks")
+local RenderSlots = Theme.safeRequire("reader.render_slots")
 
 local ok_i18n, I18nMod = pcall(require, "ui.i18n")
 local function _(s)
@@ -171,6 +172,10 @@ function H.nextOptionValue(options, current_value)
 end
 
 function H.isRtl(settings)
+    local rs = (type(RenderSlots) == "table" and RenderSlots) or Theme.safeRequire("reader.render_slots")
+    if type(rs) == "table" and type(rs.isRtl) == "function" then
+        return rs.isRtl(settings)
+    end
     if type(settings) ~= "table" then
         return true
     end
@@ -178,8 +183,11 @@ function H.isRtl(settings)
     if mode == "ltr" or mode == "vertical" or mode == "vertical_paged" then
         return false
     end
-    if mode == "default_rtl" and settings.series_reading_direction == "LEFT_TO_RIGHT" then
-        return false
+    if mode == "default_rtl" then
+        local dir = settings.series_reading_direction
+        if type(dir) == "string" and string.upper(dir:match("^%s*(.-)%s*$")) == "LEFT_TO_RIGHT" then
+            return false
+        end
     end
     return true
 end

@@ -1361,6 +1361,7 @@ local function buildCasRemoveOpts(storage_opts, entry)
         if entry.completed ~= nil then
             remove_opts.expected_completed = entry.completed == true
         end
+        if entry.write_seq ~= nil then remove_opts.expected_write_seq = entry.write_seq end
     end
     return remove_opts
 end

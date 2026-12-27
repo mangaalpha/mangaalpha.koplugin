@@ -934,6 +934,7 @@ function NativeEpubBridge:_flushProgressNow(session, on_done)
                 remove_opts.expected_client_ts = outbox_entry.client_ts
                 remove_opts.expected_page = outbox_entry.page
                 remove_opts.expected_completed = outbox_entry.completed == true
+                remove_opts.expected_write_seq = outbox_entry.write_seq
                 storage.removeProgressOutbox(session.book_id, remove_opts)
             end
             if type(on_done) == "function" then
@@ -1195,7 +1196,9 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
     -- Sweep stale orphan temp/part artifacts before checking partition margin so
     -- leftover failed downloads never starve the 32 MiB AT-11 safety margin.
     if can_prune then
-        pcall(storage.pruneOrphanTempFiles, buildPruneOpts(3600))
+        pcall(storage.pruneOrphanTempFiles, buildPruneOpts(
+            storage.ORPHAN_PART_MAX_AGE_SEC or Storage.ORPHAN_PART_MAX_AGE_SEC
+        ))
     end
 
     -- Check partition free-space safety margin (>= 32 MiB) before downloading EPUB.
@@ -1223,7 +1226,19 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         return false, "api_client_missing_downloadEpub"
     end
 
-    return dl_client:downloadEpub(book_id, epub_path, ctx.download_opts, function(ok, dl_res, dl_meta)
+    local effective_dl_opts = dl_opts
+    local top_resume = tonumber(ctx.resume_from_bytes)
+    if top_resume and top_resume > 0 and (not dl_opts or dl_opts.resume_from_bytes == nil) then
+        effective_dl_opts = {}
+        if dl_opts then
+            for k, v in pairs(dl_opts) do
+                effective_dl_opts[k] = v
+            end
+        end
+        effective_dl_opts.resume_from_bytes = top_resume
+    end
+
+    return dl_client:downloadEpub(book_id, epub_path, effective_dl_opts, function(ok, dl_res, dl_meta)
         if not ok then
             self:_closeSessionApiClient(session)
             if type(cb) == "function" then

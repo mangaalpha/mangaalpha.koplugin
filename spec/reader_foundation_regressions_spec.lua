@@ -30,6 +30,7 @@ local ApiClient = require("api_client")
 local Launcher = require("launcher")
 local Storage = require("storage")
 local RenderSlots = require("reader.render_slots")
+local ReaderChrome = require("reader.reader_chrome")
 local ReaderSettings = require("reader.reader_settings")
 local StreamReader = require("reader.stream_reader")
 local NativeEpubBridge = require("reader.native_epub_bridge")
@@ -349,6 +350,110 @@ describe("[S18-F02] MangaReader server readingDirection injection & RenderSlots.
         assert.is_false(StreamReader.isRtl(eff))
         reader:onCloseWidget()
     end)
+
+    it("unwraps DetailView .raw volumes across switchVolume and keeps ReaderChrome RTL parity on messy direction strings", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({ reading_mode = "default_rtl" })
+        local src = makeMockPageSource({
+            ["b1"] = { book_id = "b1", total_pages = 4, pages = makePages(4) },
+            ["b2"] = { book_id = "b2", total_pages = 4, pages = makePages(4) },
+        })
+
+        local wrapped_books = {
+            { id = "b1", title = "Vol 1", raw = { id = "b1", title = "Vol 1", readingDirectionHint = "LEFT_TO_RIGHT" } },
+            { id = "b2", title = "Vol 2", raw = { id = "b2", title = "Vol 2", readingDirectionHint = "LEFT_TO_RIGHT" } },
+        }
+
+        local reader = StreamReader.new({
+            series = { id = "s-wrap" },
+            book = wrapped_books[1],
+            books = wrapped_books,
+            book_index = 1,
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1000, h = 1400, dpi = 300 },
+            chrome = false,
+        })
+        reader:open()
+        -- Even when initial self.book is a wrapped DetailView item, resolveServerReadingDirection unwraps book.raw.
+        assert.are.equal("LEFT_TO_RIGHT", reader:getEffectiveSettings().series_reading_direction)
+        assert.is_false(StreamReader.isRtl(reader:getEffectiveSettings()))
+
+        -- Switching to wrapped volume 2 unwraps self.book to target_book.raw and preserves readingDirectionHint.
+        assert.is_true(reader:switchVolume(wrapped_books[2], 2))
+        assert.are.equal(wrapped_books[2].raw, reader.book)
+        local eff_v2 = reader:getEffectiveSettings()
+        assert.are.equal("LEFT_TO_RIGHT", eff_v2.series_reading_direction)
+        assert.is_false(StreamReader.isRtl(eff_v2))
+        reader:onTapReader(nil, { pos = { x = 880, y = 700 } })
+        assert.are.equal(2, reader.current_slot_index)
+        reader:onCloseWidget()
+
+        -- Wrapped series.raw.metadata.readingDirection is also resolved cleanly.
+        local reader_sraw = StreamReader.new({
+            series = { id = "s-raw", raw = { metadata = { readingDirection = " left_to_right " } } },
+            book = { id = "b1", seriesId = "s-raw" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1000, h = 1400, dpi = 300 },
+            chrome = false,
+        })
+        assert.are.equal("LEFT_TO_RIGHT", reader_sraw:getEffectiveSettings().series_reading_direction)
+        assert.is_false(StreamReader.isRtl(reader_sraw:getEffectiveSettings()))
+        reader_sraw:onCloseWidget()
+
+        -- Existing lowercase/whitespace series_reading_direction is normalized by getEffectiveSettings(),
+        -- and ReaderChrome's jump-bar RTL logic stays 100% aligned with RenderSlots.isRtl.
+        local rs_messy = makeMockReaderSettings({
+            reading_mode = "default_rtl",
+            series_reading_direction = " left_to_right ",
+        })
+        local reader_messy = StreamReader.new({
+            series = { id = "s-messy" },
+            book = { id = "b1", seriesId = "s-messy" },
+            page_source = src,
+            image_pipeline = makeMockImagePipeline(),
+            reader_settings = rs_messy,
+            ui_manager = ui,
+            screen = { w = 1000, h = 1400, dpi = 300 },
+            chrome = false,
+        })
+        local eff_messy = reader_messy:getEffectiveSettings()
+        assert.are.equal("LEFT_TO_RIGHT", eff_messy.series_reading_direction)
+        assert.is_false(StreamReader.isRtl(eff_messy))
+
+        local chrome = ReaderChrome.new({
+            reader = reader_messy,
+            reader_settings = rs_messy,
+            screen = { w = 1000, h = 1400, dpi = 300 },
+            ui_manager = ui,
+        })
+        local parity_cases = {
+            { reading_mode = "default_rtl", series_reading_direction = " left_to_right " },
+            { reading_mode = "default_rtl", series_reading_direction = "LEFT_TO_RIGHT" },
+            { reading_mode = "default_rtl", series_reading_direction = "right_to_left" },
+            { reading_mode = "rtl", series_reading_direction = " left_to_right " },
+            { reading_mode = "ltr", series_reading_direction = "RIGHT_TO_LEFT" },
+        }
+        for i = 1, #parity_cases do
+            local cfg = parity_cases[i]
+            local expected_rtl = RenderSlots.isRtl(cfg)
+            chrome:_buildJumpBar(cfg)
+            assert.are.equal(expected_rtl, chrome._jump_bar_is_rtl)
+            if expected_rtl then
+                assert.are.equal("next_vol", chrome.jump_bar_buttons[1].id)
+                assert.are.equal("prev_vol", chrome.jump_bar_buttons[5].id)
+            else
+                assert.are.equal("prev_vol", chrome.jump_bar_buttons[1].id)
+                assert.are.equal("next_vol", chrome.jump_bar_buttons[5].id)
+            end
+        end
+        reader_messy:onCloseWidget()
+    end)
 end)
 
 -- ============================================================================
@@ -611,6 +716,109 @@ describe("[S18-F03] NativeEpubBridge proxy forwarding and pre-download orphan te
         assert.are.equal("insufficient_disk_space", rej_err)
         assert.are.equal(2, #low_events)
         assert.are.equal(1, #downloads)
+    end)
+
+    it("forwards top-level ctx.resume_from_bytes into downloadEpub opts and forwards expected_write_seq in _flushProgressNow", function()
+        local s_opts = { data_dir = tmp_dir, settings_dir = tmp_dir .. "/settings", ffi_util = false }
+        local downloads = {}
+        local mock_client = {
+            downloadEpub = function(_self, book_id, sink_path, dl_opts, cb)
+                downloads[#downloads + 1] = { book_id = book_id, sink_path = sink_path, dl_opts = dl_opts }
+                if cb then
+                    cb(true, { sink_path = sink_path, bytes_written = 8192 })
+                end
+                return true
+            end,
+        }
+
+        local bridge = NativeEpubBridge.new({
+            storage = Storage,
+            storage_opts = s_opts,
+            launcher = Launcher,
+            api_client = mock_client,
+            reader_ui = { showReader = function() end },
+            free_bytes_fn = function() return 100 * 1024 * 1024 end,
+            file_exists_fn = function() return false end,
+        })
+
+        -- 1. Top-level ctx.resume_from_bytes forwarded when ctx.download_opts is nil.
+        assert.is_true(bridge:openEpub(
+            { id = "epub-res-1", mediaProfile = "EPUB" },
+            { resume_from_bytes = 65536 }
+        ))
+        assert.are.equal(1, #downloads)
+        assert.is_table(downloads[1].dl_opts)
+        assert.are.equal(65536, downloads[1].dl_opts.resume_from_bytes)
+
+        -- 2. Top-level ctx.resume_from_bytes shallow-merged into ctx.download_opts without mutating caller table.
+        local caller_dl_opts = { total_timeout = 120 }
+        assert.is_true(bridge:openEpub(
+            { id = "epub-res-2", mediaProfile = "EPUB" },
+            { resume_from_bytes = 12288, download_opts = caller_dl_opts }
+        ))
+        assert.are.equal(2, #downloads)
+        assert.are.equal(12288, downloads[2].dl_opts.resume_from_bytes)
+        assert.are.equal(120, downloads[2].dl_opts.total_timeout)
+        assert.is_nil(caller_dl_opts.resume_from_bytes)
+
+        -- 3. Explicit download_opts.resume_from_bytes takes precedence over top-level ctx.resume_from_bytes.
+        assert.is_true(bridge:openEpub(
+            { id = "epub-res-3", mediaProfile = "EPUB" },
+            { resume_from_bytes = 12288, download_opts = { resume_from_bytes = 4096 } }
+        ))
+        assert.are.equal(3, #downloads)
+        assert.are.equal(4096, downloads[3].dl_opts.resume_from_bytes)
+
+        -- 4. NativeEpubBridge:_flushProgressNow passes expected_write_seq to Storage.removeProgressOutbox.
+        local fixed_ts = 1700040000
+        local remove_records = {}
+        local spy_storage = setmetatable({}, { __index = Storage })
+        function spy_storage.removeProgressOutbox(book_id, rm_opts)
+            local ok_rm, status_rm = Storage.removeProgressOutbox(book_id, rm_opts)
+            remove_records[#remove_records + 1] = { book_id = book_id, opts = rm_opts, ok = ok_rm, status = status_rm }
+            return ok_rm, status_rm
+        end
+
+        local pending_patch_cbs = {}
+        local deferred_client = {
+            patchReadProgress = function(_self, book_id, payload, cb)
+                pending_patch_cbs[#pending_patch_cbs + 1] = { book_id = book_id, payload = payload, cb = cb }
+            end,
+        }
+        local flush_bridge = NativeEpubBridge.new({
+            storage = spy_storage,
+            storage_opts = s_opts,
+            launcher = Launcher,
+            api_client = deferred_client,
+            now_fn = function() return fixed_ts end,
+        })
+        local session = {
+            book_id = "epub-seq-1",
+            remote_pages = 100,
+            last_percent = 0.50,
+            last_completed = false,
+            api_client = deferred_client,
+            storage = spy_storage,
+            storage_opts = s_opts,
+        }
+        local ok_fl = flush_bridge:_flushProgressNow(session)
+        assert.is_true(ok_fl)
+        assert.are.equal(1, #pending_patch_cbs)
+
+        -- Same second newer write bumps write_seq to 2 (e.g. user jumped back with force=true).
+        assert.is_true(Storage.enqueueProgress({
+            book_id = "epub-seq-1",
+            page = 20,
+            completed = false,
+            force = true,
+            client_ts = fixed_ts,
+        }, s_opts))
+
+        pending_patch_cbs[1].cb(true)
+        assert.are.equal(1, #remove_records)
+        assert.are.equal(1, remove_records[1].opts.expected_write_seq)
+        assert.are.equal("stale_skipped", remove_records[1].status)
+        assert.are.equal(20, Storage.loadProgressOutbox(s_opts)["epub-seq-1"].page)
     end)
 end)
 

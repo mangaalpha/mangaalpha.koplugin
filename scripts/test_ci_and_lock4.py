@@ -531,10 +531,17 @@ class TestWorkflowContracts(unittest.TestCase):
             shutil.copy2(CONTRACT_PARITY_SCRIPT, repo / "scripts" / "verify-contract-parity.py")
             (repo / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
             shutil.copy2(INSTALL_CI_DEPS_SCRIPT, repo / "scripts" / "ci" / "install-ci-deps.sh")
+            contract_dst = repo / "spec" / "fixtures" / "contracts" / "eink_offload"
             shutil.copytree(
                 REPO_ROOT / "spec" / "fixtures" / "contracts" / "eink_offload",
-                repo / "spec" / "fixtures" / "contracts" / "eink_offload",
+                contract_dst,
             )
+            contract_dst.chmod(contract_dst.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+            for p in contract_dst.rglob("*"):
+                if p.is_dir():
+                    p.chmod(p.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+                else:
+                    p.chmod(p.stat().st_mode | stat.S_IWUSR)
             _write(
                 repo / "scripts" / "test_gates_and_privacy.py",
                 "import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
@@ -692,8 +699,17 @@ class TestVerifyContractParity(unittest.TestCase):
     def _make_pair(self) -> tuple[Path, Path]:
         local_repo = self.root / "local_repo"
         peer_repo = self.root / "peer_repo"
-        shutil.copytree(self.src_contracts, local_repo / "spec" / "fixtures" / "contracts" / "eink_offload")
-        shutil.copytree(self.src_contracts, peer_repo / "tests" / "contracts" / "eink_offload")
+        local_dst = local_repo / "spec" / "fixtures" / "contracts" / "eink_offload"
+        peer_dst = peer_repo / "tests" / "contracts" / "eink_offload"
+        shutil.copytree(self.src_contracts, local_dst)
+        shutil.copytree(self.src_contracts, peer_dst)
+        for base in (local_dst, peer_dst):
+            base.chmod(base.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+            for p in base.rglob("*"):
+                if p.is_dir():
+                    p.chmod(p.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+                else:
+                    p.chmod(p.stat().st_mode | stat.S_IWUSR)
         return local_repo, peer_repo
 
     def test_real_repo_contracts_pass_self_check(self) -> None:

@@ -374,19 +374,39 @@ function Pool:_removeActiveJob(job)
     return true
 end
 
+local function cleanupInflightSinkTemps(req_opts, pid)
+    local sink_path = type(req_opts) == "table" and req_opts.sink_path or nil
+    if type(sink_path) ~= "string" or sink_path == "" then
+        return
+    end
+    if pid ~= nil then
+        local pid_str = tostring(pid)
+        pcall(os.remove, sink_path .. "." .. pid_str .. ".tmp")
+        pcall(os.remove, sink_path .. ".part." .. pid_str .. ".resume")
+        pcall(os.remove, sink_path .. "." .. pid_str .. ".part")
+    end
+    -- Preserve deterministic <sink_path>.part on cancel so resumed downloads retain their verified prefix.
+    pcall(os.remove, sink_path .. ".part.resume")
+    pcall(os.remove, sink_path .. ".part.merged")
+end
+
 function Pool:_reapZombies(posix)
     if not posix or not posix.waitpidNoHang then
         return
     end
     local to_clear = {}
-    for pid in pairs(self._zombie_pids) do
+    for pid, entry in pairs(self._zombie_pids) do
         local reaped = posix.waitpidNoHang(pid)
         if reaped ~= 0 then
-            to_clear[#to_clear + 1] = pid
+            to_clear[#to_clear + 1] = { pid = pid, entry = entry }
         end
     end
     for i = 1, #to_clear do
-        self._zombie_pids[to_clear[i]] = nil
+        local item = to_clear[i]
+        self._zombie_pids[item.pid] = nil
+        if type(item.entry) == "table" and item.entry.req_opts ~= nil then
+            cleanupInflightSinkTemps(item.entry.req_opts, item.pid)
+        end
     end
 end
 
@@ -688,22 +708,6 @@ function Pool:enqueue(req_opts, on_done, on_progress)
     return self._proxy_router:enqueue(lane, req_opts, on_done, on_progress or req_opts.on_progress)
 end
 
-local function cleanupInflightSinkTemps(req_opts, pid)
-    local sink_path = type(req_opts) == "table" and req_opts.sink_path or nil
-    if type(sink_path) ~= "string" or sink_path == "" then
-        return
-    end
-    if pid ~= nil then
-        local pid_str = tostring(pid)
-        pcall(os.remove, sink_path .. "." .. pid_str .. ".tmp")
-        pcall(os.remove, sink_path .. ".part." .. pid_str .. ".resume")
-        pcall(os.remove, sink_path .. "." .. pid_str .. ".part")
-    end
-    -- Preserve deterministic <sink_path>.part on cancel so resumed downloads retain their verified prefix.
-    pcall(os.remove, sink_path .. ".part.resume")
-    pcall(os.remove, sink_path .. ".part.merged")
-end
-
 --- Round-Robin pipe drain loop sharing a single `PIPE_POLL_BUDGET_SEC` (2ms) budget across all active workers.
 function Pool:pollOnce()
     local posix = self._posix or Posix.getCached()
@@ -828,7 +832,9 @@ function Pool:_cancelActiveJob(job)
         if posix.waitpidNoHang then
             local reaped = posix.waitpidNoHang(pid)
             if reaped == 0 then
-                self._zombie_pids[pid] = true
+                self._zombie_pids[pid] = (type(job.req_opts) == "table")
+                    and { req_opts = job.req_opts }
+                    or true
             end
         end
     end
@@ -976,15 +982,18 @@ function Pool:_reapZombiesFinal(posix)
         return
     end
     local remaining = {}
-    for pid in pairs(self._zombie_pids) do
-        remaining[#remaining + 1] = pid
+    for pid, entry in pairs(self._zombie_pids) do
+        remaining[#remaining + 1] = { pid = pid, entry = entry }
     end
     if type(posix.waitpidBlocking) == "function" then
         for i = 1, #remaining do
-            local pid = remaining[i]
-            local ok_w, reaped = pcall(posix.waitpidBlocking, pid)
+            local item = remaining[i]
+            local ok_w, reaped = pcall(posix.waitpidBlocking, item.pid)
             if ok_w and reaped ~= 0 then
-                self._zombie_pids[pid] = nil
+                self._zombie_pids[item.pid] = nil
+                if type(item.entry) == "table" and item.entry.req_opts ~= nil then
+                    cleanupInflightSinkTemps(item.entry.req_opts, item.pid)
+                end
             end
         end
     elseif type(posix.waitpidNoHang) == "function" then

@@ -105,14 +105,20 @@ local function normalizeServerReadingDirection(raw)
 end
 
 function H.resolveServerReadingDirection(series, book, manifest)
+    local s_raw = (type(series) == "table" and type(series.raw) == "table") and series.raw or nil
+    local b_raw = (type(book) == "table" and type(book.raw) == "table") and book.raw or nil
     local candidates = {
         (type(series) == "table" and type(series.metadata) == "table") and series.metadata.readingDirection or nil,
         type(series) == "table" and series.readingDirection or nil,
+        (s_raw and type(s_raw.metadata) == "table") and s_raw.metadata.readingDirection or nil,
+        s_raw and s_raw.readingDirection or nil,
         type(book) == "table" and book.readingDirectionHint or nil,
         (type(book) == "table" and type(book.metadata) == "table") and book.metadata.readingDirection or nil,
+        b_raw and b_raw.readingDirectionHint or nil,
+        (b_raw and type(b_raw.metadata) == "table") and b_raw.metadata.readingDirection or nil,
         type(manifest) == "table" and manifest.readingDirection or nil,
     }
-    for i = 1, 5 do
+    for i = 1, 9 do
         local norm = normalizeServerReadingDirection(candidates[i])
         if norm then
             return norm
@@ -641,8 +647,10 @@ function MangaReader:getEffectiveSettings()
     if not merged then
         merged = H.mergeDefaults(self._fallback_settings)
     end
-    local existing_dir = merged.series_reading_direction
-    if type(existing_dir) ~= "string" or existing_dir:match("^%s*(.-)%s*$") == "" then
+    local norm_existing = normalizeServerReadingDirection(merged.series_reading_direction)
+    if norm_existing then
+        merged.series_reading_direction = norm_existing
+    else
         local server_dir = H.resolveServerReadingDirection(self.series, self.book, self.manifest)
         if server_dir then
             merged.series_reading_direction = server_dir
@@ -840,7 +848,9 @@ function MangaReader:switchVolume(target_book, target_index, opts)
     end
 
     -- 4. Hot-swap volume state in place (zero UIManager:close flash!).
-    self.book = target_book
+    local resolved_book = (type(target_book.raw) == "table" and target_book.raw.id ~= nil)
+        and target_book.raw or target_book
+    self.book = resolved_book
     if type(target_index) == "number" then
         self.book_index = target_index
     else
@@ -871,7 +881,7 @@ function MangaReader:switchVolume(target_book, target_index, opts)
     end
 
     if type(self.on_volume_changed) == "function" then
-        pcall(self.on_volume_changed, target_book, self.book_index, self)
+        pcall(self.on_volume_changed, resolved_book, self.book_index, self)
     end
 
     self:loadManifest(opts)

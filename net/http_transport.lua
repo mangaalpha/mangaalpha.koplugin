@@ -161,13 +161,46 @@ function Util.fileSize(path)
     return sz
 end
 
-function Util.parseTotalBytesFromHeaders(resp_headers)
-    local content_range = Util.getHeaderCI(resp_headers, "content-range")
-    if type(content_range) == "string" then
-        local total_str = content_range:match("bytes%s+%d+%-%d+/(%d+)")
-        if total_str then
-            return tonumber(total_str)
+function Util.parseContentRange(headers_tbl)
+    local raw = Util.getHeaderCI(headers_tbl, "content-range")
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local trimmed = raw:match("^%s*(.-)%s*$")
+    if not trimmed or trimmed == "" then
+        return nil
+    end
+    local unit, start_str, end_str, total_str = trimmed:match("^([A-Za-z]+)%s+(%d+)%-(%d+)/([%d%*]+)$")
+    if not unit or string.lower(unit) ~= "bytes" then
+        return nil
+    end
+    local range_start = tonumber(start_str)
+    local range_end = tonumber(end_str)
+    if not range_start or not range_end or range_start < 0 or range_end < range_start then
+        return nil
+    end
+    local total_num = nil
+    if total_str ~= "*" then
+        if not total_str:match("^%d+$") then
+            return nil
         end
+        total_num = tonumber(total_str)
+        if not total_num or total_num <= 0 or range_end >= total_num then
+            return nil
+        end
+    end
+    return {
+        start_byte = range_start,
+        end_byte = range_end,
+        total_str = total_str,
+        total_bytes = total_num,
+    }
+end
+
+function Util.parseTotalBytesFromHeaders(resp_headers)
+    local cr = Util.parseContentRange(resp_headers)
+    if cr and cr.total_bytes ~= nil then
+        return cr.total_bytes
     end
     local content_length = Util.getHeaderCI(resp_headers, "content-length")
     if content_length ~= nil then
@@ -1186,6 +1219,29 @@ local function getCurrentPid(posix_opt)
     return "0"
 end
 
+local function hasNon200HeaderHint(headers_tbl)
+    if type(headers_tbl) ~= "table" or next(headers_tbl) == nil then
+        return false
+    end
+    local status_hdr = Util.getHeaderCI(headers_tbl, "status")
+        or Util.getHeaderCI(headers_tbl, ":status")
+    if status_hdr ~= nil then
+        local parsed_status = tonumber(tostring(status_hdr):match("^%s*(%d%d%d)"))
+        if parsed_status and parsed_status ~= 200 then
+            return true
+        end
+    end
+    if Util.getHeaderCI(headers_tbl, "location") ~= nil
+        or Util.getHeaderCI(headers_tbl, "www-authenticate") ~= nil
+        or Util.getHeaderCI(headers_tbl, "proxy-authenticate") ~= nil
+        or Util.getHeaderCI(headers_tbl, "retry-after") ~= nil
+        or Util.getHeaderCI(headers_tbl, "content-range") ~= nil
+    then
+        return true
+    end
+    return false
+end
+
 local function buildErrorResult(status_num, headers_tbl, err_msg)
     return {
         ok = false,
@@ -1369,10 +1425,14 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
                     or (status_num and ("HTTP " .. tostring(status_num)))
                     or stream_state.source_err
                     or tostring(status_or_err or "request failed")
+                local new_size = stream_state.streamed_bytes + stream_state.buf_len
+                local existing_part_size = Util.fileSize(part_path)
                 local can_promote = (resume_from == 0)
                     and (status_num == nil)
+                    and (not hasNon200HeaderHint(headers_tbl))
                     and (not stream_state.write_err)
-                    and ((stream_state.streamed_bytes + stream_state.buf_len) > 0)
+                    and (new_size > 0)
+                    and (existing_part_size == nil or existing_part_size < new_size)
                 if can_promote then
                     promoteInterruptedPartial(stream_state, flush_remainder, target_tmp, part_path, ffi_util)
                 else
@@ -1396,6 +1456,24 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
 
             local final_bytes = stream_state.streamed_bytes
             if is_206 and resume_from > 0 then
+                local cr = Util.parseContentRange(headers_tbl)
+                local cr_err = nil
+                if not cr then
+                    cr_err = "invalid or missing 206 Content-Range header"
+                elseif cr.start_byte ~= resume_from then
+                    cr_err = "mismatched 206 Content-Range start offset"
+                elseif stream_state.streamed_bytes ~= (cr.end_byte - cr.start_byte + 1) then
+                    cr_err = "206 response body length mismatches Content-Range"
+                elseif cr.total_bytes == nil or (cr.end_byte + 1) ~= cr.total_bytes then
+                    cr_err = "incomplete 206 Content-Range response"
+                end
+                if cr_err then
+                    pcall(stream_state.fh.close, stream_state.fh)
+                    stream_state.fh = nil
+                    pcall(os.remove, target_tmp)
+                    return buildErrorResult(status_num, headers_tbl, cr_err)
+                end
+
                 local ok_fl, fl_err = stream_state.fh:flush()
                 if ffi_util and ffi_util.fsyncOpenedFile then
                     pcall(ffi_util.fsyncOpenedFile, stream_state.fh, true)
@@ -1416,6 +1494,9 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
                 if not merged_bytes then
                     pcall(os.remove, target_tmp)
                     return buildErrorResult(status_num, headers_tbl, tostring(merge_err))
+                end
+                if merged_bytes ~= cr.total_bytes then
+                    return buildErrorResult(status_num, headers_tbl, "incomplete 206 Content-Range response")
                 end
                 local ok_ren, ren_err = os.rename(part_path, sink_path)
                 if not ok_ren then
