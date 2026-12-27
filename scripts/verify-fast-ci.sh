@@ -111,6 +111,9 @@ UNITTEST_TARGETS=("scripts/test_gates_and_privacy.py")
 if [[ -f "${REPO_ROOT}/scripts/test_ci_and_lock4.py" ]]; then
   UNITTEST_TARGETS+=("scripts/test_ci_and_lock4.py")
 fi
+if [[ -f "${REPO_ROOT}/scripts/test_verify_contract_parity.py" ]]; then
+  UNITTEST_TARGETS+=("scripts/test_verify_contract_parity.py")
+fi
 (cd "${REPO_ROOT}" && python3 -m unittest "${UNITTEST_TARGETS[@]}")
 
 if [[ "$NO_RECEIPT" -eq 0 ]]; then

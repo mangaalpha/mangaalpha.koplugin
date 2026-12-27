@@ -662,8 +662,11 @@ function RenderSlots.isRtl(settings)
     if mode == "ltr" or mode == "vertical" or mode == "vertical_paged" then
         return false
     end
-    if mode == "default_rtl" and settings.series_reading_direction == "LEFT_TO_RIGHT" then
-        return false
+    if mode == "default_rtl" then
+        local dir = settings.series_reading_direction
+        if type(dir) == "string" and string.upper(dir:match("^%s*(.-)%s*$")) == "LEFT_TO_RIGHT" then
+            return false
+        end
     end
     return true
 end

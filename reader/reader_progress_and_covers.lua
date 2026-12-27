@@ -321,12 +321,15 @@ function Methods:flushProgressNow(opts)
     self._last_reported_book_id = book_id
 
     -- Step 1: True atomic write into persistent progress outbox FIRST.
+    -- Explicit in-reader navigation (including backward jumps / re-reads) represents
+    -- authoritative latest user intent and must force-overwrite stale higher outbox entries.
     local saved_entry = nil
     if self.storage and type(self.storage.enqueueProgress) == "function" then
         local call_ok, enq_ok, enq_err, saved = pcall(self.storage.enqueueProgress, {
             book_id = book_id,
             page = page,
             completed = completed,
+            force = true,
         }, self.storage_opts)
         if call_ok and enq_ok and enq_err == nil and type(saved) == "table" then
             saved_entry = saved
@@ -334,8 +337,8 @@ function Methods:flushProgressNow(opts)
     end
 
     -- Step 2: Patch server with strictly `{ page, completed }` (zero unknown fields).
-    -- Pass expected_client_ts + expected_page CAS guards to removeProgressOutbox so slow
-    -- in-flight requests can never evict newer progress written by subsequent page turns.
+    -- Pass expected_client_ts + expected_page + expected_completed (+ optional expected_write_seq)
+    -- CAS guards to removeProgressOutbox so slow in-flight requests can never evict newer progress.
     local payload = {
         page = page,
         completed = completed,
@@ -349,6 +352,8 @@ function Methods:flushProgressNow(opts)
         end
         rm_opts.expected_client_ts = saved_entry and saved_entry.client_ts or nil
         rm_opts.expected_page = page
+        rm_opts.expected_completed = completed
+        rm_opts.expected_write_seq = saved_entry and saved_entry.write_seq or nil
 
         self.api_client:patchReadProgress(book_id, payload, function(ok)
             if ok and self.storage and type(self.storage.removeProgressOutbox) == "function" then

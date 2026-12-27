@@ -93,6 +93,34 @@ H.extractSeriesTitle = RenderSlots.extractSeriesTitle
 H.extractBookResumePage = RenderSlots.extractBookResumePage
 H.slotItemCacheKey = RenderSlots.slotItemCacheKey
 
+local function normalizeServerReadingDirection(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local trimmed = raw:match("^%s*(.-)%s*$")
+    if trimmed == nil or trimmed == "" then
+        return nil
+    end
+    return string.upper(trimmed)
+end
+
+function H.resolveServerReadingDirection(series, book, manifest)
+    local candidates = {
+        (type(series) == "table" and type(series.metadata) == "table") and series.metadata.readingDirection or nil,
+        type(series) == "table" and series.readingDirection or nil,
+        type(book) == "table" and book.readingDirectionHint or nil,
+        (type(book) == "table" and type(book.metadata) == "table") and book.metadata.readingDirection or nil,
+        type(manifest) == "table" and manifest.readingDirection or nil,
+    }
+    for i = 1, 5 do
+        local norm = normalizeServerReadingDirection(candidates[i])
+        if norm then
+            return norm
+        end
+    end
+    return nil
+end
+
 function H.safeInvoke(obj, method_name, ...)
     local fn = Theme.getMethod(obj, method_name)
     if not fn then
@@ -601,13 +629,26 @@ function MangaReader:getCurrentSlot()
 end
 
 function MangaReader:getEffectiveSettings()
+    local merged
+    local overrides = {}
     if self.reader_settings and type(self.reader_settings.getEffective) == "function" then
-        local ok, eff, overrides = pcall(self.reader_settings.getEffective, self.reader_settings, self:getSeriesId())
+        local ok, eff, ov = pcall(self.reader_settings.getEffective, self.reader_settings, self:getSeriesId())
         if ok and type(eff) == "table" then
-            return H.mergeDefaults(eff), overrides or {}
+            merged = H.mergeDefaults(eff)
+            overrides = ov or {}
         end
     end
-    return H.mergeDefaults(self._fallback_settings), {}
+    if not merged then
+        merged = H.mergeDefaults(self._fallback_settings)
+    end
+    local existing_dir = merged.series_reading_direction
+    if type(existing_dir) ~= "string" or existing_dir:match("^%s*(.-)%s*$") == "" then
+        local server_dir = H.resolveServerReadingDirection(self.series, self.book, self.manifest)
+        if server_dir then
+            merged.series_reading_direction = server_dir
+        end
+    end
+    return merged, overrides
 end
 
 function MangaReader:getRenderProfileGen()

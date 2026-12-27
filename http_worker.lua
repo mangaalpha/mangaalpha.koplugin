@@ -688,6 +688,22 @@ function Pool:enqueue(req_opts, on_done, on_progress)
     return self._proxy_router:enqueue(lane, req_opts, on_done, on_progress or req_opts.on_progress)
 end
 
+local function cleanupInflightSinkTemps(req_opts, pid)
+    local sink_path = type(req_opts) == "table" and req_opts.sink_path or nil
+    if type(sink_path) ~= "string" or sink_path == "" then
+        return
+    end
+    if pid ~= nil then
+        local pid_str = tostring(pid)
+        pcall(os.remove, sink_path .. "." .. pid_str .. ".tmp")
+        pcall(os.remove, sink_path .. ".part." .. pid_str .. ".resume")
+        pcall(os.remove, sink_path .. "." .. pid_str .. ".part")
+    end
+    -- Preserve deterministic <sink_path>.part on cancel so resumed downloads retain their verified prefix.
+    pcall(os.remove, sink_path .. ".part.resume")
+    pcall(os.remove, sink_path .. ".part.merged")
+end
+
 --- Round-Robin pipe drain loop sharing a single `PIPE_POLL_BUDGET_SEC` (2ms) budget across all active workers.
 function Pool:pollOnce()
     local posix = self._posix or Posix.getCached()
@@ -734,12 +750,14 @@ function Pool:pollOnce()
                         any_activity = true
                         if not job.done then
                             local err_msg = read_err or "worker exited unexpectedly"
+                            local eof_pid = job.pid
                             if job.in_result and job.result_len > 0 then
                                 local payload = table.concat(job.result_chunks)
                                 local decoded = Codec.decodeResultPayload(payload)
                                 if decoded then
                                     self:_finishJob(job, decoded)
                                 else
+                                    cleanupInflightSinkTemps(job.req_opts, eof_pid)
                                     self:_finishJob(job, {
                                         ok = false,
                                         status = nil,
@@ -751,6 +769,7 @@ function Pool:pollOnce()
                                     })
                                 end
                             else
+                                cleanupInflightSinkTemps(job.req_opts, eof_pid)
                                 self:_finishJob(job, {
                                     ok = false,
                                     status = nil,
@@ -798,10 +817,10 @@ function Pool:_cancelActiveJob(job)
         self:_unregisterAndCloseFd(job.read_fd, posix)
         job.read_fd = nil
     end
-    if job.pid ~= nil and posix then
+    local pid = job.pid
+    job.pid = nil
+    if pid ~= nil and posix then
         -- Dual-kill process group (-pid) then pid with SIGKILL, then waitpid reap.
-        local pid = job.pid
-        job.pid = nil
         if posix.kill then
             pcall(posix.kill, -pid, SIGKILL)
             pcall(posix.kill, pid, SIGKILL)
@@ -813,6 +832,7 @@ function Pool:_cancelActiveJob(job)
             end
         end
     end
+    cleanupInflightSinkTemps(job.req_opts, pid)
     return true
 end
 

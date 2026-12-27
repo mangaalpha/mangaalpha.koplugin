@@ -1221,6 +1221,24 @@ function MangaAlpha:init()
     self:_applySavedThemeMode()
     self:_applySavedLanguageMode()
 
+    -- 0c. Sweep leftover crashed/killed EPUB temp files on FileManager startup (non-blocking).
+    if not (self.ui and self.ui.document) then
+        local storage = self:_getStorage()
+        if type(storage) == "table" and type(storage.pruneOrphanTempFiles) == "function" then
+            local prune_opts = {}
+            if type(self.storage_opts) == "table" then
+                for k, v in pairs(self.storage_opts) do
+                    prune_opts[k] = v
+                end
+            end
+            prune_opts.part_max_age_sec = 3600
+            prune_opts.tmp_max_age_sec = 0
+            diag:xpcall("storage.prune_orphan_temps", function()
+                storage.pruneOrphanTempFiles(prune_opts)
+            end)
+        end
+    end
+
     -- 1. Register Dispatcher hotkey/gesture action.
     self:onDispatcherRegisterActions()
 

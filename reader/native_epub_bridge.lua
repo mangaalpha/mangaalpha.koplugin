@@ -565,6 +565,71 @@ function NativeEpubBridge:_resolveDeviceId(session, fallback_client, auth_hint)
     return clean_id
 end
 
+local function resolveDedicatedProxyFields(auth, fallback_client)
+    local fb_cfg = (type(fallback_client) == "table" and type(fallback_client.proxy_config) == "table")
+        and fallback_client.proxy_config or nil
+    local fb_mode = (fb_cfg and (fb_cfg.mode ~= nil and fb_cfg.mode or fb_cfg.proxy_mode))
+        or (type(fallback_client) == "table" and fallback_client.proxy_mode)
+        or nil
+    local fb_url = (fb_cfg and (fb_cfg.url ~= nil and fb_cfg.url or fb_cfg.proxy_url))
+        or (type(fallback_client) == "table" and fallback_client.proxy_url)
+        or nil
+    local fb_user = (fb_cfg and (fb_cfg.username ~= nil and fb_cfg.username or fb_cfg.proxy_username))
+        or (type(fallback_client) == "table" and fallback_client.proxy_username)
+        or nil
+    local fb_pass = (fb_cfg and (fb_cfg.password ~= nil and fb_cfg.password or fb_cfg.proxy_password))
+        or (type(fallback_client) == "table" and fallback_client.proxy_password)
+        or nil
+
+    local raw_mode = type(auth) == "table" and rawget(auth, "proxy_mode") or nil
+    local raw_url = type(auth) == "table" and rawget(auth, "proxy_url") or nil
+    local raw_user = type(auth) == "table" and rawget(auth, "proxy_username") or nil
+    local raw_pass = type(auth) == "table" and rawget(auth, "proxy_password") or nil
+
+    -- When auth explicitly persisted a non-empty proxy_mode, cfg.auth is authoritative
+    -- and must not be overwritten by a stale fallback_client.
+    if type(raw_mode) == "string" and raw_mode ~= "" then
+        return raw_mode,
+            raw_url ~= nil and raw_url or auth.proxy_url,
+            raw_user ~= nil and raw_user or auth.proxy_username,
+            raw_pass ~= nil and raw_pass or auth.proxy_password
+    end
+
+    local proxy_mode = raw_mode
+    if proxy_mode == nil then
+        proxy_mode = fb_mode
+    end
+    if proxy_mode == nil and type(auth) == "table" then
+        proxy_mode = auth.proxy_mode
+    end
+
+    local proxy_url = raw_url
+    if proxy_url == nil then
+        proxy_url = fb_url
+    end
+    if proxy_url == nil and type(auth) == "table" then
+        proxy_url = auth.proxy_url
+    end
+
+    local proxy_username = raw_user
+    if proxy_username == nil then
+        proxy_username = fb_user
+    end
+    if proxy_username == nil and type(auth) == "table" then
+        proxy_username = auth.proxy_username
+    end
+
+    local proxy_password = raw_pass
+    if proxy_password == nil then
+        proxy_password = fb_pass
+    end
+    if proxy_password == nil and type(auth) == "table" then
+        proxy_password = auth.proxy_password
+    end
+
+    return proxy_mode, proxy_url, proxy_username, proxy_password
+end
+
 function NativeEpubBridge:_createDedicatedApiClient(session, fallback_client)
     local storage = (type(session) == "table" and session.storage) or self.storage
     local storage_opts = (type(session) == "table" and session.storage_opts) or self.storage_opts
@@ -591,12 +656,18 @@ function NativeEpubBridge:_createDedicatedApiClient(session, fallback_client)
     local diag_logger = (type(session) == "table" and session.diag)
         or (type(fallback_client) == "table" and fallback_client.diag_logger)
         or nil
+    local proxy_mode, proxy_url, proxy_username, proxy_password =
+        resolveDedicatedProxyFields(auth, fallback_client)
 
     local client_opts = {
         server_url = server_url,
         api_key = api_key,
         insecure_tls = insecure_tls,
         custom_cafile = custom_cafile,
+        proxy_mode = proxy_mode,
+        proxy_url = proxy_url,
+        proxy_username = proxy_username,
+        proxy_password = proxy_password,
         device_id = self:_resolveDeviceId(session, fallback_client, auth),
         storage = storage,
         storage_opts = storage_opts,
@@ -1096,9 +1167,44 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         return self:_handoffToReaderUI(session, cb)
     end
 
+    local dl_opts = type(ctx.download_opts) == "table" and ctx.download_opts or nil
+    local resume_from_bytes = tonumber((dl_opts and dl_opts.resume_from_bytes) or ctx.resume_from_bytes) or 0
+    local keep_paths = nil
+    if resume_from_bytes > 0 then
+        keep_paths = {
+            [epub_path .. ".part"] = true,
+        }
+    end
+
+    local can_prune = type(storage) == "table" and type(storage.pruneOrphanTempFiles) == "function"
+    local function buildPruneOpts(part_max_age_sec)
+        local prune_opts = {}
+        if type(storage_opts) == "table" then
+            for k, v in pairs(storage_opts) do
+                prune_opts[k] = v
+            end
+        end
+        prune_opts.part_max_age_sec = part_max_age_sec
+        prune_opts.tmp_max_age_sec = 0
+        if keep_paths then
+            prune_opts.keep_paths = keep_paths
+        end
+        return prune_opts
+    end
+
+    -- Sweep stale orphan temp/part artifacts before checking partition margin so
+    -- leftover failed downloads never starve the 32 MiB AT-11 safety margin.
+    if can_prune then
+        pcall(storage.pruneOrphanTempFiles, buildPruneOpts(3600))
+    end
+
     -- Check partition free-space safety margin (>= 32 MiB) before downloading EPUB.
     local zones = storage.getZones(storage_opts)
     local free_bytes = probeFreeBytes(zones.epub_temp, free_bytes_fn)
+    if free_bytes ~= nil and free_bytes < self.min_free_margin_bytes and can_prune then
+        pcall(storage.pruneOrphanTempFiles, buildPruneOpts(0))
+        free_bytes = probeFreeBytes(zones.epub_temp, free_bytes_fn)
+    end
     if free_bytes ~= nil and free_bytes < self.min_free_margin_bytes then
         if type(cb) == "function" then
             cb(false, "insufficient_disk_space", {

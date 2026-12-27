@@ -1646,10 +1646,10 @@ describe("HttpWorker foreground Wi-Fi keepalive controller (AT-12)", function()
     end)
 
     it("isolates resume_from=0 streaming temp files per PID and reaps residual zombies on Pool:closeAll()", function()
-        -- 1. PID-isolated .<pid>.part temp file when resume_from == 0
+        -- 1. PID-isolated .<pid>.tmp temp file when resume_from == 0
         local sink_path = makeTempFilePath("_pid_iso.img")
-        local observed_part_exists = false
-        local expected_pid_part = sink_path .. ".4242.part"
+        local observed_tmp_exists = false
+        local expected_pid_tmp = sink_path .. ".4242.tmp"
         local res = HttpWorker.requestSync({
             url = "http://192.168.1.100:8080/cover",
             sink_path = sink_path,
@@ -1658,9 +1658,9 @@ describe("HttpWorker foreground Wi-Fi keepalive controller (AT-12)", function()
                 request = function(req)
                     req.sink("IMAGE_BYTES")
                     req.sink(nil)
-                    local fh = io.open(expected_pid_part, "rb")
+                    local fh = io.open(expected_pid_tmp, "rb")
                     if fh then
-                        observed_part_exists = true
+                        observed_tmp_exists = true
                         fh:close()
                     end
                     return 1, 200, { ["content-length"] = "11" }
@@ -1668,13 +1668,13 @@ describe("HttpWorker foreground Wi-Fi keepalive controller (AT-12)", function()
             },
         })
         local final_content = readAllFile(sink_path)
-        local leftover_pid_part = readAllFile(expected_pid_part)
+        local leftover_pid_tmp = readAllFile(expected_pid_tmp)
         os.remove(sink_path)
-        os.remove(expected_pid_part)
+        os.remove(expected_pid_tmp)
         assert.is_true(res.ok)
-        assert.is_true(observed_part_exists)
+        assert.is_true(observed_tmp_exists)
         assert.are.equal("IMAGE_BYTES", final_content)
-        assert.is_nil(leftover_pid_part)
+        assert.is_nil(leftover_pid_tmp)
 
         -- 2. Pool:closeAll() reaps residual _zombie_pids via waitpidBlocking
         local blocking_reaped = {}

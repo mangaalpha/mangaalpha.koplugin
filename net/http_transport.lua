@@ -1020,7 +1020,9 @@ local function makeStreamSink(stream_state, chunk_limit, on_progress, clock_fn, 
     local function sink(chunk, sink_err)
         if chunk == nil then
             if sink_err then
-                stream_state.write_err = tostring(sink_err)
+                -- Distinguish ltn12 source errors (e.g. socket "closed"/"timeout") from disk write_err
+                -- so interrupted initial streams can still promote verified prefixes to <sink_path>.part.
+                stream_state.source_err = tostring(sink_err)
                 return nil, sink_err
             end
             return flush_remainder()
@@ -1056,34 +1058,29 @@ end
 
 local function commitResume206(part_path, resume_tmp, resume_from, chunk_limit, ffi_util)
     local existing_size = Util.fileSize(part_path)
-    if existing_size == nil then
-        local ok_ren, err_ren = os.rename(resume_tmp, part_path)
-        if not ok_ren then
-            return nil, err_ren
-        end
-        return Util.fileSize(part_path) or 0
-    end
-    if existing_size < resume_from then
-        os.remove(resume_tmp)
-        return nil, "resume offset exceeds existing partial file size"
+    -- Fail closed if deterministic .part is missing or shorter than resume_from so a 206 tail
+    -- can never be promoted as a headerless complete file.
+    if existing_size == nil or existing_size < resume_from then
+        pcall(os.remove, resume_tmp)
+        return nil, "missing or truncated partial file for 206 resume"
     end
     if existing_size == resume_from then
         local dst_fh, open_err = io.open(part_path, "ab")
         if not dst_fh then
-            os.remove(resume_tmp)
+            pcall(os.remove, resume_tmp)
             return nil, open_err
         end
         local src_fh, src_err = io.open(resume_tmp, "rb")
         if not src_fh then
             dst_fh:close()
-            os.remove(resume_tmp)
+            pcall(os.remove, resume_tmp)
             return nil, src_err
         end
         local copied, copy_err = streamCopyChunks(src_fh, dst_fh, chunk_limit, nil)
         src_fh:close()
         if not copied then
             dst_fh:close()
-            os.remove(resume_tmp)
+            pcall(os.remove, resume_tmp)
             return nil, copy_err
         end
         local ok_fl, fl_err = dst_fh:flush()
@@ -1091,7 +1088,7 @@ local function commitResume206(part_path, resume_tmp, resume_from, chunk_limit, 
             pcall(ffi_util.fsyncOpenedFile, dst_fh, true)
         end
         dst_fh:close()
-        os.remove(resume_tmp)
+        pcall(os.remove, resume_tmp)
         if not ok_fl then
             return nil, fl_err
         end
@@ -1101,46 +1098,77 @@ local function commitResume206(part_path, resume_tmp, resume_from, chunk_limit, 
     local merged_path = part_path .. ".merged"
     local dst_fh, open_err = io.open(merged_path, "wb")
     if not dst_fh then
-        os.remove(resume_tmp)
+        pcall(os.remove, resume_tmp)
         return nil, open_err
     end
     local old_fh, old_err = io.open(part_path, "rb")
     if not old_fh then
         dst_fh:close()
-        os.remove(merged_path)
-        os.remove(resume_tmp)
+        pcall(os.remove, merged_path)
+        pcall(os.remove, resume_tmp)
         return nil, old_err
     end
     local copied_old, err_old = streamCopyChunks(old_fh, dst_fh, chunk_limit, resume_from)
     old_fh:close()
-    if not copied_old then
+    if not copied_old or copied_old < resume_from then
         dst_fh:close()
-        os.remove(merged_path)
-        os.remove(resume_tmp)
-        return nil, err_old
+        pcall(os.remove, merged_path)
+        pcall(os.remove, resume_tmp)
+        return nil, err_old or "missing or truncated partial file for 206 resume"
     end
     local src_fh, src_err = io.open(resume_tmp, "rb")
     if not src_fh then
         dst_fh:close()
-        os.remove(merged_path)
-        os.remove(resume_tmp)
+        pcall(os.remove, merged_path)
+        pcall(os.remove, resume_tmp)
         return nil, src_err
     end
     local copied_new, err_new = streamCopyChunks(src_fh, dst_fh, chunk_limit, nil)
     src_fh:close()
     if not copied_new then
         dst_fh:close()
-        os.remove(merged_path)
-        os.remove(resume_tmp)
+        pcall(os.remove, merged_path)
+        pcall(os.remove, resume_tmp)
         return nil, err_new
     end
     local ok_fin, fin_err = finalizeAtomicFile(dst_fh, merged_path, part_path, ffi_util)
-    os.remove(resume_tmp)
+    pcall(os.remove, resume_tmp)
     if not ok_fin then
-        os.remove(merged_path)
+        pcall(os.remove, merged_path)
         return nil, fin_err
     end
     return copied_old + copied_new
+end
+
+-- Flush buffered bytes, fsync, close, and atomically promote an interrupted initial stream
+-- from PID-isolated `.<pid>.tmp` into deterministic `<sink_path>.part` for later Range resume.
+local function promoteInterruptedPartial(stream_state, flush_remainder, target_tmp, part_path, ffi_util)
+    local ok_rem = flush_remainder()
+    if ok_rem and not stream_state.write_err and stream_state.streamed_bytes > 0 and stream_state.fh then
+        local ok_fl = stream_state.fh:flush()
+        if ok_fl then
+            if ffi_util and ffi_util.fsyncOpenedFile then
+                pcall(ffi_util.fsyncOpenedFile, stream_state.fh, true)
+            end
+            local ok_cl = stream_state.fh:close()
+            stream_state.fh = nil
+            if ok_cl then
+                local ok_ren = os.rename(target_tmp, part_path)
+                if ok_ren then
+                    if ffi_util and ffi_util.fsyncDirectory then
+                        pcall(ffi_util.fsyncDirectory, Util.parentDir(part_path))
+                    end
+                    return true
+                end
+            end
+        end
+    end
+    if stream_state.fh then
+        pcall(stream_state.fh.close, stream_state.fh)
+        stream_state.fh = nil
+    end
+    pcall(os.remove, target_tmp)
+    return false
 end
 
 -- ============================================================================
@@ -1260,12 +1288,12 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
         local resp_chunks = nil
         local flush_remainder = nil
         if sink_path then
+            local pid_str = getCurrentPid(opts._posix)
+            part_path = sink_path .. ".part"
             if resume_from > 0 then
-                part_path = sink_path .. ".part"
-                target_tmp = part_path .. ".resume"
+                target_tmp = part_path .. "." .. pid_str .. ".resume"
             else
-                part_path = sink_path .. "." .. getCurrentPid(opts._posix) .. ".part"
-                target_tmp = part_path
+                target_tmp = sink_path .. "." .. pid_str .. ".tmp"
             end
             local fh, open_err = io.open(target_tmp, "wb")
             if not fh then
@@ -1279,6 +1307,7 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
                 write_count = 0,
                 max_write_chunk = 0,
                 write_err = nil,
+                source_err = nil,
                 last_progress_t = nil,
                 expected_total = tonumber(opts.expected_total_bytes),
             }
@@ -1317,6 +1346,13 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
             total_timeout
         )
         if not request_fn then
+            if stream_state and stream_state.fh then
+                pcall(stream_state.fh.close, stream_state.fh)
+                stream_state.fh = nil
+            end
+            if target_tmp then
+                pcall(os.remove, target_tmp)
+            end
             return buildErrorResult(nil, {}, dispatch_err or "transport unavailable")
         end
 
@@ -1327,19 +1363,25 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
         if sink_path then
             local is_200 = (status_num == 200)
             local is_206 = (status_num == 206)
-            if not ok_req or (not is_200 and not is_206) or stream_state.write_err then
-                if stream_state.fh then
-                    pcall(stream_state.fh.close, stream_state.fh)
-                    stream_state.fh = nil
-                end
-                if resume_from > 0 then
-                    os.remove(target_tmp)
-                elseif status_num ~= nil or stream_state.streamed_bytes == 0 then
-                    os.remove(part_path)
-                end
+            local status_valid = (resume_from > 0) and (is_200 or is_206) or is_200
+            if not ok_req or not status_valid or stream_state.write_err or stream_state.source_err then
                 local err_msg = stream_state.write_err
                     or (status_num and ("HTTP " .. tostring(status_num)))
+                    or stream_state.source_err
                     or tostring(status_or_err or "request failed")
+                local can_promote = (resume_from == 0)
+                    and (status_num == nil)
+                    and (not stream_state.write_err)
+                    and ((stream_state.streamed_bytes + stream_state.buf_len) > 0)
+                if can_promote then
+                    promoteInterruptedPartial(stream_state, flush_remainder, target_tmp, part_path, ffi_util)
+                else
+                    if stream_state.fh then
+                        pcall(stream_state.fh.close, stream_state.fh)
+                        stream_state.fh = nil
+                    end
+                    pcall(os.remove, target_tmp)
+                end
                 return buildErrorResult(status_num, headers_tbl, err_msg)
             end
 
@@ -1348,7 +1390,7 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
             if not ok_rem then
                 pcall(stream_state.fh.close, stream_state.fh)
                 stream_state.fh = nil
-                os.remove(target_tmp)
+                pcall(os.remove, target_tmp)
                 return buildErrorResult(status_num, headers_tbl, tostring(rem_err))
             end
 
@@ -1361,7 +1403,7 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
                 stream_state.fh:close()
                 stream_state.fh = nil
                 if not ok_fl then
-                    os.remove(target_tmp)
+                    pcall(os.remove, target_tmp)
                     return buildErrorResult(status_num, headers_tbl, tostring(fl_err))
                 end
                 local merged_bytes, merge_err = commitResume206(
@@ -1372,6 +1414,7 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
                     ffi_util
                 )
                 if not merged_bytes then
+                    pcall(os.remove, target_tmp)
                     return buildErrorResult(status_num, headers_tbl, tostring(merge_err))
                 end
                 local ok_ren, ren_err = os.rename(part_path, sink_path)
@@ -1383,28 +1426,15 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
                 end
                 final_bytes = merged_bytes
             else
-                if resume_from > 0 then
-                    -- Server ignored Range and returned full 200 OK: replace stale .part atomically.
-                    local ok_part, part_err = finalizeAtomicFile(stream_state.fh, target_tmp, part_path, ffi_util)
-                    stream_state.fh = nil
-                    if not ok_part then
-                        os.remove(target_tmp)
-                        return buildErrorResult(status_num, headers_tbl, tostring(part_err))
-                    end
-                    local ok_ren, ren_err = os.rename(part_path, sink_path)
-                    if not ok_ren then
-                        return buildErrorResult(status_num, headers_tbl, tostring(ren_err))
-                    end
-                    if ffi_util and ffi_util.fsyncDirectory then
-                        pcall(ffi_util.fsyncDirectory, Util.parentDir(sink_path))
-                    end
-                else
-                    local ok_fin, fin_err = finalizeAtomicFile(stream_state.fh, part_path, sink_path, ffi_util)
-                    stream_state.fh = nil
-                    if not ok_fin then
-                        return buildErrorResult(status_num, headers_tbl, tostring(fin_err))
-                    end
+                -- HTTP 200 OK (either fresh download or server ignored Range on resume):
+                -- atomically replace sink_path and clean any stale deterministic .part file.
+                local ok_fin, fin_err = finalizeAtomicFile(stream_state.fh, target_tmp, sink_path, ffi_util)
+                stream_state.fh = nil
+                if not ok_fin then
+                    pcall(os.remove, target_tmp)
+                    return buildErrorResult(status_num, headers_tbl, tostring(fin_err))
                 end
+                pcall(os.remove, part_path)
             end
 
             local total_bytes = Util.parseTotalBytesFromHeaders(headers_tbl) or final_bytes
@@ -1454,13 +1484,15 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
         http_mod_ref.PROXY = saved_global_proxy
     end
 
-    -- Always close any leaked file handle on unexpected exception.
+    -- Always close any leaked file handle and clean up in-flight temp file on unexpected exception.
     if stream_state and stream_state.fh then
         pcall(stream_state.fh.close, stream_state.fh)
         stream_state.fh = nil
         if target_tmp then
             pcall(os.remove, target_tmp)
         end
+    elseif not ok_exec and target_tmp then
+        pcall(os.remove, target_tmp)
     end
 
     -- Always call socketutil:reset_timeout() outside pcall on both normal and error paths.

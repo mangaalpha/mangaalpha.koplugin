@@ -1064,6 +1064,77 @@ function Storage.pruneCoverCache(opts)
     return result
 end
 
+-- Sweep orphan streaming temp files (.tmp/.resume/.merged) and stale .part files inside cache/epub_temp/.
+-- Strictly restricts deletion to regular files matching temp suffixes; never touches .epub or .sdr/.
+function Storage.pruneOrphanTempFiles(opts)
+    local removed_count = 0
+    local freed_bytes = 0
+    if not lfs then
+        return removed_count, freed_bytes
+    end
+    local ok_zones, zones = pcall(Storage.getZones, opts)
+    if not ok_zones or type(zones) ~= "table" or type(zones.epub_temp) ~= "string" or zones.epub_temp == "" then
+        return removed_count, freed_bytes
+    end
+    local epub_dir = zones.epub_temp
+    local dir_attr = lfs.attributes(epub_dir)
+    if not dir_attr or dir_attr.mode ~= "directory" then
+        return removed_count, freed_bytes
+    end
+
+    local keep_paths = (type(opts) == "table" and type(opts.keep_paths) == "table") and opts.keep_paths or nil
+    local part_max_age = (type(opts) == "table" and tonumber(opts.part_max_age_sec)) or 3600
+    if part_max_age < 0 then
+        part_max_age = 0
+    end
+    local tmp_max_age = (type(opts) == "table" and tonumber(opts.tmp_max_age_sec)) or 0
+    if tmp_max_age < 0 then
+        tmp_max_age = 0
+    end
+    local now_fn = (type(opts) == "table" and type(opts.now_fn) == "function") and opts.now_fn or os.time
+    local ok_now, now_val = pcall(now_fn)
+    local now = (ok_now and tonumber(now_val)) or os.time()
+
+    local stat_fn = lfs.symlinkattributes or lfs.attributes
+    local ok_iter, iter, dir_obj = pcall(lfs.dir, epub_dir)
+    if not ok_iter or type(iter) ~= "function" then
+        return removed_count, freed_bytes
+    end
+    for entry in iter, dir_obj do
+        if entry ~= "." and entry ~= ".." then
+            local full_path = epub_dir .. "/" .. entry
+            if not (keep_paths and keep_paths[full_path]) then
+                local is_tmp = (entry:match("%.tmp$") ~= nil)
+                    or (entry:match("%.resume$") ~= nil)
+                    or (entry:match("%.merged$") ~= nil)
+                local is_part = (not is_tmp) and (entry:match("%.part$") ~= nil)
+                if is_tmp or is_part then
+                    local attr = stat_fn(full_path)
+                    if attr and attr.mode == "file" then
+                        local mtime = tonumber(attr.modification) or 0
+                        local age = now - mtime
+                        local should_remove
+                        if is_tmp then
+                            should_remove = (tmp_max_age == 0) or (age >= tmp_max_age)
+                        else
+                            should_remove = (part_max_age == 0) or (age > part_max_age)
+                        end
+                        if should_remove then
+                            local ok_rm, rm_res = pcall(os.remove, full_path)
+                            if ok_rm and rm_res then
+                                removed_count = removed_count + 1
+                                freed_bytes = freed_bytes + (tonumber(attr.size) or 0)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return removed_count, freed_bytes
+end
+
 -- Clear volatile cache/ ONLY (covers/ and epub_temp/ including .sdr sidecars),
 -- preserving active screensaver_cover.{jpg,png,webp} and NEVER touching downloads/ or state/.
 function Storage.clearTempCache(opts)
@@ -1203,8 +1274,15 @@ function Storage.enqueueProgress(entry, opts)
             now_ts = os.time()
         end
     end
+    local prev_seq = prev and tonumber(prev.write_seq) or 0
+    if prev_seq ~= prev_seq or prev_seq < 0 then
+        prev_seq = 0
+    else
+        prev_seq = math.floor(prev_seq)
+    end
     merged.book_id = book_id
     merged.client_ts = now_ts
+    merged.write_seq = prev_seq + 1
 
     outbox[book_id] = merged
     local ok, err = Storage.atomicWriteLuaTable(Storage.getProgressOutboxPath(opts), outbox, opts)
@@ -1236,6 +1314,11 @@ function Storage.removeProgressOutbox(book_id, opts)
             return true, "stale_skipped"
         end
         if opts.expected_completed == false and current.completed == true then
+            return true, "stale_skipped"
+        end
+        local exp_seq = tonumber(opts.expected_write_seq)
+        local cur_seq = tonumber(current.write_seq)
+        if exp_seq ~= nil and cur_seq ~= nil and cur_seq > exp_seq then
             return true, "stale_skipped"
         end
     end
