@@ -11,6 +11,7 @@
 5. **契约与双栏决策账本纪律**：
    - `docs/DECISIONS.md` 上栏 `UD-*` 为维护者主权决策（AI 零权限擅改），下栏 `AT-*` 工程阈值常量增改须同步登记并过校验；
    - 高危跨模块避坑注释使用 `-- INVARIANT(§X.Y)`（入库自动归并至文件头并保留函数注释正文），单条契约子弹项 `<= 1,350 B`，不再适用的旧红线迁入 [docs/INVARIANTS_RETIRED.md](docs/INVARIANTS_RETIRED.md) 留墓碑。
+6. **发版标签分态防篡改（`pre-push Lock 0`）**：默认 100% 阻断远端 `refs/tags/v*` 删除与覆盖；仅未公开预发态（GitHub Release `404` 或 `draft=true`）经 `KO_ALLOW_UNPUBLISHED_TAG_RETRACT=1` + 非空原因可审计自愈并落盘 `0600` `tag-retract-audit.jsonl`；已公开正式版（`draft=false`）及一切 API/网络异常严格 Fail-Closed（人类破窗仅限维护者显式 `KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1`）。
 
 ## Deliberately Out of Scope（明确不做边界）
 

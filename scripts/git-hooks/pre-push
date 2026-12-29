@@ -11,7 +11,11 @@
 #
 # Layer 2 (triggered when pushing or deleting any release tag refs/tags/v*):
 #   Lock 0: Remote release tag immutability (forbid deleting or force-moving existing refs/tags/v*
-#           unless explicitly approved via KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + non-empty REASON).
+#           unless explicitly approved via KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + non-empty REASON,
+#           or audited pre-public retraction of an unpublished tag (GitHub Release HTTP 404 or
+#           strict boolean draft=true) via KO_ALLOW_UNPUBLISHED_TAG_RETRACT=1 + non-empty
+#           KO_UNPUBLISHED_TAG_RETRACT_REASON; published releases draft=false and any API/network
+#           error strictly fail closed).
 #   Lock 1: No mixed push (forbid pushing refs/heads/* alongside refs/tags/v*).
 #   Lock 2: Exact main alignment (tag commit SHA == remote origin/main SHA).
 #   Lock 3: Strict SemVer vX.Y.Z == _meta.lua version + non-empty docs/release-notes/vX.Y.Z.md + verify-dist-package.py.
@@ -23,7 +27,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 REMOTE_NAME="${1:-origin}"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+REMOTE_URL="${2:-$(git -C "${REPO_ROOT}" remote get-url "${REMOTE_NAME}" 2>/dev/null || printf '%s' "${REMOTE_NAME}")}"
 ZERO_SHA="0000000000000000000000000000000000000000"
+PENDING_RETRACT_AUDIT_FILE="$(mktemp "${TMPDIR:-/tmp}/ko-prepush-retract-audit.XXXXXX")"
+trap 'rm -f "${PENDING_RETRACT_AUDIT_FILE}"' EXIT
 
 HAS_BRANCH_PUSH=0
 RELEASE_TAGS=()
@@ -31,6 +38,7 @@ RELEASE_TAG_SHAS=()
 RELEASE_TAG_LOCAL_SHAS=()
 RELEASE_TAG_REMOTE_SHAS=()
 DELETED_RELEASE_TAGS=()
+DELETED_RELEASE_TAG_REMOTE_SHAS=()
 
 # Consume all stdin ref lines cleanly before invoking child processes.
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [[ -n "${local_ref:-}" ]]; do
@@ -38,6 +46,7 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [[ -n "${loca
   if [[ "${local_sha:-}" == "${ZERO_SHA}" ]]; then
     if [[ "${remote_ref:-}" == refs/tags/v* ]]; then
       DELETED_RELEASE_TAGS+=("${remote_ref#refs/tags/}")
+      DELETED_RELEASE_TAG_REMOTE_SHAS+=("${remote_sha:-}")
     fi
     continue
   fi
@@ -107,13 +116,478 @@ _lock0_break_glass_allowed() {
   [[ "${KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER:-0}" == "1" && -n "${trimmed}" ]]
 }
 
+_lock0_unpublished_retract_requested() {
+  [[ "${KO_ALLOW_UNPUBLISHED_TAG_RETRACT:-0}" == "1" ]]
+}
+
+_lock0_verify_and_stage_unpublished_retract() {
+  local action="$1"
+  local tag_name="$2"
+  local old_sha="$3"
+  local new_sha="$4"
+
+  python3 - "${action}" "${tag_name}" "${REMOTE_NAME}" "${REMOTE_URL}" "${REPO_ROOT}" "${PENDING_RETRACT_AUDIT_FILE}" "${old_sha}" "${new_sha}" <<'PY'
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+action, tag_name, remote_name, remote_url, repo_root_str, staging_path_str, old_sha, new_sha = sys.argv[1:9]
+reason = os.environ.get("KO_UNPUBLISHED_TAG_RETRACT_REASON", "").strip()
+if not reason:
+    print(
+        f"[pre-push BLOCKED] [Lock 0] KO_ALLOW_UNPUBLISHED_TAG_RETRACT=1 requires a non-empty "
+        f"KO_UNPUBLISHED_TAG_RETRACT_REASON to {action} remote release tag '{tag_name}'.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+if not re.fullmatch(r"v[0-9A-Za-z._-]+", tag_name) or ".." in tag_name:
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Invalid release tag name '{tag_name}' "
+        f"(must match ^v[0-9A-Za-z._-]+$); refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+is_github_remote = bool(re.search(r"(?i)(?:^|[/@:])github\.com[:/]", remote_url))
+m_gh_slug = re.search(
+    r"(?i)(?:^|[/@:])github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    remote_url.strip(),
+)
+injected_keys = [
+    k
+    for k in (
+        "KO_PREPUSH_GH_RELEASE_HTTP_CODE",
+        "KO_PREPUSH_GH_RELEASE_JSON",
+        "KO_PREPUSH_GH_RELEASE_STATUS",
+        "KO_PREPUSH_REPO_SLUG",
+    )
+    if k in os.environ
+]
+if is_github_remote and injected_keys:
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Test-injection environment variables ({', '.join(injected_keys)}) "
+        f"are strictly forbidden when pushing to a real GitHub remote ('{remote_name}'); "
+        f"refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+if is_github_remote:
+    if not m_gh_slug:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Unable to parse owner/repo slug from GitHub remote '{remote_name}'; "
+            f"refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    repo_slug = m_gh_slug.group(1)
+else:
+    repo_slug = os.environ.get("KO_PREPUSH_REPO_SLUG", "").strip() or "mangaalpha/mangaalpha.koplugin"
+if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) or ".." in repo_slug.split("/"):
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Invalid repository slug '{repo_slug}'; "
+        f"refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+repo_root = Path(repo_root_str).resolve()
+receipts_env = os.environ.get("KO_GATE_RECEIPTS_DIR", "").strip()
+if receipts_env:
+    receipts_dir_raw = Path(receipts_env).expanduser()
+else:
+    receipts_dir_raw = Path.home() / ".local" / "share" / "mangaalpha-koplugin" / "gate-receipts"
+
+if receipts_dir_raw.is_symlink():
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Receipts directory '{receipts_dir_raw}' must not be a symlink; "
+        f"refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+try:
+    receipts_dir_resolved = receipts_dir_raw.resolve()
+except OSError as exc:
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Unable to resolve receipts directory '{receipts_dir_raw}': "
+        f"{exc}; refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+if receipts_dir_resolved == repo_root or repo_root in receipts_dir_resolved.parents:
+    print(
+        f"[pre-push BLOCKED] [Lock 0] KO_GATE_RECEIPTS_DIR ('{receipts_dir_resolved}') must reside "
+        f"outside repository root ('{repo_root}'); refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+audit_path = receipts_dir_raw / "tag-retract-audit.jsonl"
+if audit_path.is_symlink():
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Audit file '{audit_path}' must not be a symlink; "
+        f"refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+def _parse_http_response(raw: str) -> tuple[int, str] | None:
+    text = raw.lstrip("\r\n")
+    while True:
+        m = re.match(r"^HTTP/\d+(?:\.\d+)?\s+(\d{3})\b([^\r\n]*)(?:\r?\n|$)", text)
+        if not m:
+            return None
+        code = int(m.group(1))
+        reason_phrase = m.group(2).lower()
+        sep = re.search(r"\r?\n\r?\n", text)
+        if sep is None:
+            return code, ""
+        body = text[sep.end():]
+        next_body = body.lstrip("\r\n")
+        if (100 <= code < 200 or (code == 200 and "connection established" in reason_phrase)) and next_body.startswith("HTTP/"):
+            text = next_body
+            continue
+        return code, body
+
+
+has_injected_code = "KO_PREPUSH_GH_RELEASE_HTTP_CODE" in os.environ
+has_injected_json = "KO_PREPUSH_GH_RELEASE_JSON" in os.environ
+has_injected_status = "KO_PREPUSH_GH_RELEASE_STATUS" in os.environ
+
+if has_injected_status:
+    release_state_source = "test_injected"
+    raw_status = os.environ.get("KO_PREPUSH_GH_RELEASE_STATUS", "").strip()
+    if ":" in raw_status:
+        code_raw, body = raw_status.split(":", 1)
+        code_raw = code_raw.strip()
+        if not re.fullmatch(r"\d{3}", code_raw):
+            print(
+                f"[pre-push BLOCKED] [Lock 0] Invalid HTTP status code in KO_PREPUSH_GH_RELEASE_STATUS "
+                f"({code_raw!r}) for '{tag_name}'; refusing retraction (fail-closed).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        http_code = int(code_raw)
+    elif raw_status in ("404", "absent"):
+        http_code = 404
+        body = '{"message":"Not Found"}'
+    elif raw_status == "draft":
+        http_code = 200
+        body = '{"draft":true}'
+    elif raw_status == "published":
+        http_code = 200
+        body = '{"draft":false}'
+    else:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Invalid KO_PREPUSH_GH_RELEASE_STATUS ({raw_status!r}) "
+            f"for '{tag_name}'; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+elif has_injected_code or has_injected_json:
+    release_state_source = "test_injected"
+    code_raw = os.environ.get("KO_PREPUSH_GH_RELEASE_HTTP_CODE", "").strip()
+    if not re.fullmatch(r"\d{3}", code_raw):
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Invalid injected KO_PREPUSH_GH_RELEASE_HTTP_CODE "
+            f"({code_raw!r}) for '{tag_name}'; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    http_code = int(code_raw)
+    body = os.environ.get("KO_PREPUSH_GH_RELEASE_JSON", "")
+else:
+    release_state_source = "gh_api"
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] GitHub CLI 'gh' is required to verify GitHub Release "
+            f"status for '{tag_name}'; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    endpoint = f"repos/{repo_slug}/releases/tags/{tag_name}"
+    try:
+        proc = subprocess.run(
+            [gh_bin, "api", "-i", endpoint],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Failed to query GitHub Release API for '{tag_name}': "
+            f"{exc}; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    parsed = _parse_http_response(proc.stdout or "")
+    if parsed is None:
+        err_lines = (proc.stderr or "").strip().splitlines()
+        hint = err_lines[0][:200] if err_lines else f"rc={proc.returncode}"
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Unable to parse HTTP status from GitHub Release API "
+            f"for '{tag_name}' ({hint}); refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    http_code, body = parsed
+    gh_list_resolved_state: str | None = None
+    if http_code == 200 and proc.returncode != 0:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] GitHub CLI returned rc={proc.returncode} alongside "
+            f"HTTP 200 for '{tag_name}'; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if http_code == 404:
+        if proc.returncode not in (0, 1):
+            print(
+                f"[pre-push BLOCKED] [Lock 0] GitHub CLI exited abnormally (rc={proc.returncode}) "
+                f"for '{tag_name}'; refusing retraction (fail-closed).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        # GitHub REST GET /releases/tags/{tag} returns 404 for BOTH absent tags, draft releases,
+        # AND missing/inaccessible repositories. Query /releases?per_page=100 to verify repo access
+        # (HTTP 200) and accurately distinguish draft vs absent (and block any published match).
+        try:
+            rel_proc = subprocess.run(
+                [gh_bin, "api", "-i", f"repos/{repo_slug}/releases?per_page=100"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(
+                f"[pre-push BLOCKED] [Lock 0] Failed to query releases list for '{repo_slug}' "
+                f"after tag 404 for '{tag_name}': {exc}; refusing retraction (fail-closed).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        rel_parsed = _parse_http_response(rel_proc.stdout or "")
+        if rel_parsed is None or rel_parsed[0] != 200 or rel_proc.returncode != 0:
+            rel_code = rel_parsed[0] if rel_parsed is not None else "unparseable"
+            print(
+                f"[pre-push BLOCKED] [Lock 0] Repository releases list '{repo_slug}' returned status={rel_code} "
+                f"(rc={rel_proc.returncode}); cannot distinguish absent/draft release from inaccessible repository "
+                f"for '{tag_name}'; refusing retraction (fail-closed).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        try:
+            rel_list = json.loads(rel_parsed[1])
+        except json.JSONDecodeError as exc:
+            print(
+                f"[pre-push BLOCKED] [Lock 0] Invalid JSON in releases list for '{repo_slug}': "
+                f"{exc}; refusing retraction (fail-closed).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        if not isinstance(rel_list, list) or any(not isinstance(it, dict) for it in rel_list):
+            print(
+                f"[pre-push BLOCKED] [Lock 0] Releases list payload for '{repo_slug}' is not a JSON array of objects; "
+                f"refusing retraction (fail-closed).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        matching = [it for it in rel_list if it.get("tag_name") == tag_name]
+        for it in matching:
+            dval = it.get("draft")
+            if not isinstance(dval, bool):
+                print(
+                    f"[pre-push BLOCKED] [Lock 0] Release entry for '{tag_name}' missing boolean 'draft' ({dval!r}); "
+                    f"refusing retraction (fail-closed).",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+            if dval is False:
+                print(
+                    f"[pre-push BLOCKED] [Lock 0] Tag '{tag_name}' is already a PUBLISHED GitHub Release "
+                    f"(draft=false in releases list); automated retraction is strictly forbidden!",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+        gh_list_resolved_state = "draft" if matching else "absent"
+
+if http_code == 404:
+    release_state = gh_list_resolved_state if release_state_source == "gh_api" and gh_list_resolved_state else "absent"
+elif http_code == 200:
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Invalid JSON from GitHub Release API for '{tag_name}': "
+            f"{exc}; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if not isinstance(payload, dict):
+        print(
+            f"[pre-push BLOCKED] [Lock 0] GitHub Release API payload for '{tag_name}' is not a "
+            f"JSON object; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    draft_val = payload.get("draft")
+    if draft_val is True:
+        release_state = "draft"
+    elif draft_val is False:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Tag '{tag_name}' is already a PUBLISHED GitHub Release "
+            f"(draft=false); automated retraction is strictly forbidden! "
+            f"Only explicit human break-glass (KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + "
+            f"KO_ALLOW_TAG_REWRITE_REASON) may override a published release tag.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    else:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] GitHub Release API payload for '{tag_name}' is missing "
+            f"a strict boolean 'draft' field (got {draft_val!r}); refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+else:
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Unexpected HTTP {http_code} from GitHub Release API for "
+        f"'{tag_name}' (only HTTP 404 or HTTP 200 draft=true permits automated retraction); "
+        f"refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+# Pre-flight directory permission & writability check before downstream locks run (no entry written yet
+# so downstream Lock 1..4 / Schema v2 blocks never leave phantom audit records).
+try:
+    receipts_dir_raw.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(receipts_dir_raw, 0o700)
+    if not os.access(receipts_dir_raw, os.W_OK | os.X_OK):
+        raise OSError(f"receipts directory '{receipts_dir_raw}' is not writable")
+    if audit_path.exists():
+        st = os.lstat(audit_path)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"audit path '{audit_path}' is not a regular file")
+except OSError as exc:
+    print(
+        f"[pre-push BLOCKED] [Lock 0] Audit log location '{audit_path}' failed pre-flight validation: "
+        f"{exc}; refusing retraction (fail-closed).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+record = {
+    "timestamp": timestamp,
+    "tag": tag_name,
+    "action": action,
+    "remote": remote_name,
+    "repo_slug": repo_slug,
+    "old_sha": old_sha,
+    "new_sha": new_sha,
+    "release_state": release_state,
+    "release_state_source": release_state_source,
+    "reason": reason,
+}
+staged_envelope = {"audit_path": str(audit_path), "receipts_dir": str(receipts_dir_raw), "record": record}
+with open(staging_path_str, "a", encoding="utf-8") as sf:
+    sf.write(json.dumps(staged_envelope, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+print(
+    f"[pre-push AUDIT] [Lock 0] Pre-public tag retract approved for {action} remote release tag "
+    f"'{tag_name}' on {remote_name} (release_state={release_state}, source={release_state_source}, "
+    f"old_sha={old_sha or 'unknown'}, new_sha={new_sha}, reason={reason}, audit_log={audit_path}).",
+    file=sys.stderr,
+)
+PY
+}
+
+_lock0_commit_staged_retract_audits() {
+  [[ -s "${PENDING_RETRACT_AUDIT_FILE}" ]] || return 0
+  python3 - "${PENDING_RETRACT_AUDIT_FILE}" <<'PY'
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+
+staging_path = Path(sys.argv[1])
+lines = [ln for ln in staging_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+for raw in lines:
+    item = json.loads(raw)
+    receipts_dir = Path(item["receipts_dir"])
+    audit_path = Path(item["audit_path"])
+    record = item["record"]
+    try:
+        receipts_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(receipts_dir, 0o700)
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(audit_path), open_flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write to tag-retract-audit.jsonl")
+                written += n
+            os.fsync(fd)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+        try:
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            dir_fd = os.open(str(receipts_dir), dir_flags)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        print(
+            f"[pre-push BLOCKED] [Lock 0] Failed to persist tag retraction audit log '{audit_path}': "
+            f"{exc}; refusing retraction (fail-closed).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+PY
+}
+
 # Lock 0: Remote release tag immutability (forbid deleting or force-moving refs/tags/v*)
+DELETED_RELEASE_RETRACT_USED=0
 if [[ "${#DELETED_RELEASE_TAGS[@]}" -gt 0 ]]; then
-  for del_tag in "${DELETED_RELEASE_TAGS[@]}"; do
+  for idx in "${!DELETED_RELEASE_TAGS[@]}"; do
+    del_tag="${DELETED_RELEASE_TAGS[$idx]}"
+    del_remote_sha="${DELETED_RELEASE_TAG_REMOTE_SHAS[$idx]}"
     if _lock0_break_glass_allowed; then
       echo "[pre-push AUDIT] [Lock 0] Break-glass approved by user for deleting remote release tag '${del_tag}' on ${REMOTE_NAME} (reason: ${KO_ALLOW_TAG_REWRITE_REASON})." >&2
+    elif _lock0_unpublished_retract_requested; then
+      if ! _lock0_verify_and_stage_unpublished_retract "delete" "${del_tag}" "${del_remote_sha}" "${ZERO_SHA}"; then
+        exit 1
+      fi
+      DELETED_RELEASE_RETRACT_USED=1
     else
       echo "[pre-push BLOCKED] [Lock 0] Remote release tag '${del_tag}' already exists on ${REMOTE_NAME}; deleting or force-moving release tags is forbidden." >&2
+      echo "  If unpublished (GitHub Release 404 or draft=true), set KO_ALLOW_UNPUBLISHED_TAG_RETRACT=1 and non-empty KO_UNPUBLISHED_TAG_RETRACT_REASON." >&2
       echo "  If explicitly approved by the maintainer in this session, set KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 and a non-empty KO_ALLOW_TAG_REWRITE_REASON." >&2
       exit 1
     fi
@@ -121,7 +595,12 @@ if [[ "${#DELETED_RELEASE_TAGS[@]}" -gt 0 ]]; then
 fi
 
 if [[ "${#RELEASE_TAGS[@]}" -eq 0 ]]; then
-  echo "[pre-push] All Layer 1 & Lock 0 guards passed (release tag deletion break-glass approved)."
+  _lock0_commit_staged_retract_audits
+  if [[ "${DELETED_RELEASE_RETRACT_USED}" -eq 1 ]]; then
+    echo "[pre-push] All Layer 1 & Lock 0 guards passed (pre-public release tag retraction audited and approved)."
+  else
+    echo "[pre-push] All Layer 1 & Lock 0 guards passed (release tag deletion break-glass approved)."
+  fi
   exit 0
 fi
 
@@ -176,9 +655,14 @@ for idx in "${!RELEASE_TAGS[@]}"; do
   if [[ -n "${conflict_remote_sha}" ]]; then
     if _lock0_break_glass_allowed; then
       echo "[pre-push AUDIT] [Lock 0] Break-glass approved by user for overwriting remote release tag '${TAG_NAME}' on ${REMOTE_NAME} (${conflict_remote_sha} -> ${TAG_LOCAL_SHA}; reason: ${KO_ALLOW_TAG_REWRITE_REASON})." >&2
+    elif _lock0_unpublished_retract_requested; then
+      if ! _lock0_verify_and_stage_unpublished_retract "overwrite" "${TAG_NAME}" "${conflict_remote_sha}" "${TAG_LOCAL_SHA}"; then
+        exit 1
+      fi
     else
       echo "[pre-push BLOCKED] [Lock 0] Remote release tag '${TAG_NAME}' already exists on ${REMOTE_NAME}; deleting or force-moving release tags is forbidden." >&2
       echo "  Remote SHA: ${conflict_remote_sha}; local SHA: ${TAG_LOCAL_SHA} (commit: ${TAG_COMMIT_SHA})." >&2
+      echo "  If unpublished (GitHub Release 404 or draft=true), set KO_ALLOW_UNPUBLISHED_TAG_RETRACT=1 and non-empty KO_UNPUBLISHED_TAG_RETRACT_REASON." >&2
       echo "  If explicitly approved by the maintainer in this session, set KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 and a non-empty KO_ALLOW_TAG_REWRITE_REASON." >&2
       exit 1
     fi
@@ -380,4 +864,5 @@ PY
   python3 "${REPO_ROOT}/scripts/compute-required-gates.py" "${GATE_ARGS[@]}"
 done
 
+_lock0_commit_staged_retract_audits
 echo "[pre-push] All Layer 1 & Layer 2 release guards passed."

@@ -16,3 +16,4 @@
 ### 1.5 强制脱敏与公开仓零隐私
 - **禁止信任宿主脱敏**：严禁依赖 `socketutil.redact_headers`（会遗漏 `X-API-Key`）；日志落盘、UI 报错回显与诊断上报前必须大小写不敏感擦除 `X-API-Key`、`Authorization`、查询令牌与私网 Host。
 - **公开仓零隐私**：公开仓库全历史严禁出现私人路径、真实内网 IP、代理账密或真实凭据。
+- **发版标签分态防篡改（`pre-push Lock 0`）**：`scripts/git-hooks/pre-push` 默认 100% 阻断远端 `refs/tags/v*` 删除与覆盖；仅当显式传入 `KO_ALLOW_UNPUBLISHED_TAG_RETRACT=1` 与非空 `KO_UNPUBLISHED_TAG_RETRACT_REASON`，且 GitHub Release API 明确返回 `404`（未创建）或 `200` 且严格布尔 `draft=true`（草稿态）时放行并落盘仓外 `0600` `tag-retract-audit.jsonl`（重推标签仍须过全部后续门禁）；已公开正式版（`draft=false`）及一切 API/网络/解析异常严格 Fail-Closed，仅维护者显式破窗（`KO_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1` + 非空原因）可覆盖。
