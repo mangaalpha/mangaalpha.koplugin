@@ -426,29 +426,45 @@ class TestPrePushLock0UnpublishedRetract(unittest.TestCase):
         self.assertNotEqual(res_net.returncode, 0)
         self.assertIn("fail-closed", res_net.stderr)
 
-        # 6) missing gh binary in PATH -> fail-closed (safe even when host has gh installed)
+        # 6) missing gh binary in PATH -> fail-closed (safe even when host has gh, merged /bin->/usr/bin, or broken symlinks)
         fake_gh.unlink()
+        broken_dir = self.root / "dir_with_broken_symlink_and_gh"
+        broken_dir.mkdir(exist_ok=True)
+        os.symlink(self.root / "nonexistent_target", broken_dir / "dangling-tool")
+        _write(broken_dir / "gh", "#!/bin/sh\nexit 0\n")
+        os.chmod(broken_dir / "gh", 0o755)
+
         no_gh_bin = self.root / "no_gh_bin"
         no_gh_bin.mkdir(exist_ok=True)
         kept_dirs: list[str] = []
         gh_dirs: list[Path] = []
-        for entry in base_path.split(":"):
-            if not entry or entry in kept_dirs:
+        seen_resolved: set[Path] = set()
+        for entry in f"{broken_dir}:{base_path}".split(":"):
+            if not entry:
                 continue
             p = Path(entry)
-            if (p / "gh").exists():
+            if not p.is_dir():
+                continue
+            resolved_p = p.resolve()
+            if resolved_p in seen_resolved:
+                continue
+            seen_resolved.add(resolved_p)
+            if os.path.lexists(p / "gh"):
                 gh_dirs.append(p)
             else:
-                kept_dirs.append(entry)
+                kept_dirs.append(str(p))
+        resolved_local_bin = Path(real_local_bin).resolve() if Path(real_local_bin).exists() else None
         for p in gh_dirs:
+            is_local_bin = resolved_local_bin is not None and p.resolve() == resolved_local_bin
             for child in p.iterdir():
-                if child.name == "gh" or (no_gh_bin / child.name).exists():
+                dest = no_gh_bin / child.name
+                if child.name == "gh" or os.path.lexists(dest) or not child.exists():
                     continue
-                if p.resolve() == Path(real_local_bin).resolve() and child.is_file():
-                    _write(no_gh_bin / child.name, f'#!/bin/sh\nexec "{child}" "$@"\n')
-                    os.chmod(no_gh_bin / child.name, 0o755)
+                if is_local_bin and child.is_file():
+                    _write(dest, f'#!/bin/sh\nexec "{child}" "$@"\n')
+                    os.chmod(dest, 0o755)
                 else:
-                    os.symlink(child, no_gh_bin / child.name)
+                    os.symlink(child, dest)
         if gh_dirs:
             kept_dirs.insert(0, str(no_gh_bin))
         res_no_gh = self._run_pre_push(self.stdin_delete, extra_env=base_env, path_override=":".join(kept_dirs))
