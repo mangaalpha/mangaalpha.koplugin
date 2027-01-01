@@ -1334,6 +1334,9 @@ function StatusBarWidget:init()
         self._size = { x = 0, y = 0, w = self.width, h = self.height }
         self.dimen = { x = 0, y = 0, w = self.width, h = self.height }
     end
+    if type(self.frontlight_button) == "table" and theme and type(theme.bindTapHoldGestures) == "function" then
+        theme.bindTapHoldGestures(self)
+    end
     self:refreshTexts()
 end
 
@@ -1467,8 +1470,13 @@ function StatusBarWidget:paintTo(bb, x, y)
     end
 
     if type(theme.paintText) == "function" then
-        local left_w = math.floor(text_area_w * 0.45)
-        local right_w = text_area_w - left_w
+        local left_tw = estimateStatusTextWidth(theme, self.left_text, pt, true)
+        local left_w = math.min(
+            math.floor(text_area_w * 0.45),
+            math.max(math.ceil(left_tw) + math.floor(8 * ts + 0.5), math.floor(48 * ts + 0.5))
+        )
+        left_w = math.min(left_w, math.max(12, text_area_w - 12))
+        local right_w = math.max(0, text_area_w - left_w)
         theme.paintText(bb, rx + pad_x, ry, left_w, h - border_thin, self.left_text, pt, {
             fg = ink, bg = surface, bold = true, align = "left",
         })

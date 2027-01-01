@@ -424,7 +424,26 @@ function UpdaterDialog:requestRestart()
 end
 
 function UpdaterDialog:onSuspend()
+    if self._scheduled_fn and not self._closed then
+        self._suspended_fn = self._scheduled_fn
+    end
     self:_unschedulePending()
+    return nil
+end
+
+function UpdaterDialog:onResume()
+    if not self._closed and self._suspended_fn then
+        local fn = self._suspended_fn
+        self._suspended_fn = nil
+        if self.state == UpdaterDialog.STATES.CHECKING or self.state == UpdaterDialog.STATES.UPDATING then
+            self._scheduled_fn = fn
+            if self.ui_manager and type(self.ui_manager.scheduleIn) == "function" then
+                self.ui_manager:scheduleIn(0.05, fn)
+            else
+                fn()
+            end
+        end
+    end
     return nil
 end
 
@@ -434,6 +453,7 @@ function UpdaterDialog:close()
     end
     self._closed = true
     self._op_gen = self._op_gen + 1
+    self._suspended_fn = nil
     self:_unschedulePending()
     self:_closeActiveDialog(true)
     self:_markDirty("ui")

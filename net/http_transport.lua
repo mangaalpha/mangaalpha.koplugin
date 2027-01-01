@@ -1377,7 +1377,24 @@ function HttpTransport.requestSync(opts, chunk_bytes_override)
             )
         else
             resp_chunks = {}
-            if ltn12_mod and ltn12_mod.sink and ltn12_mod.sink.table then
+            local max_resp_bytes = tonumber(opts.max_response_bytes)
+            local resp_total_bytes = 0
+            if max_resp_bytes and max_resp_bytes > 0 then
+                req.sink = function(chunk, err)
+                    if chunk == nil then
+                        if err then
+                            return nil, err
+                        end
+                        return 1
+                    end
+                    resp_total_bytes = resp_total_bytes + #chunk
+                    if resp_total_bytes > max_resp_bytes then
+                        return nil, "response body exceeds max_response_bytes limit"
+                    end
+                    resp_chunks[#resp_chunks + 1] = chunk
+                    return 1
+                end
+            elseif ltn12_mod and ltn12_mod.sink and ltn12_mod.sink.table then
                 req.sink = ltn12_mod.sink.table(resp_chunks)
             else
                 req.sink = function(chunk, err)

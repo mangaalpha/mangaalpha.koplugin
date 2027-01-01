@@ -733,4 +733,75 @@ describe("UpdaterDialog & SettingsView integration (zero silent pull + askForRes
 
         sv:onCloseWidget()
     end)
+
+    it("rejects truncated central directory entries, enforces max_response_bytes, and resumes after suspend", function()
+        -- 1. Truncated ZIP central directory entry (name_len exceeds remaining bytes)
+        local bad_zip = tmp_dir .. "/truncated_cd.zip"
+        local cd_entry = "PK\1\2" .. string.rep("\0", 24)
+            .. string.char(200, 0) -- name_len = 200, but only 10 bytes follow
+            .. string.rep("\0", 16)
+            .. "short.lua!"
+        local eocd = "PK\5\6" .. string.rep("\0", 4)
+            .. string.char(1, 0, 1, 0) -- entries=1
+            .. string.char(#cd_entry, 0, 0, 0) -- cd_size
+            .. string.char(0, 0, 0, 0) -- cd_offset=0
+            .. string.char(0, 0)
+        local fh = assert(io.open(bad_zip, "wb"))
+        fh:write(cd_entry .. eocd)
+        fh:close()
+        local entries, cd_err = SelfUpdater.inspectZipCentralDirectory(bad_zip)
+        assert.is_nil(entries)
+        assert.is_truthy(tostring(cd_err):find("truncated", 1, true))
+
+        -- 2. SelfUpdater passes max_response_bytes cap to transport on non-sink manifest requests
+        local seen_max_bytes = nil
+        SelfUpdater.checkForUpdate({
+            current_version = "0.2.0",
+            sources = { { name = "dl.malpha.cc", url = "https://dl.malpha.cc/koplugin/latest.json", kind = "dl_mirror" } },
+            http_request = function(req)
+                seen_max_bytes = req.max_response_bytes
+                return { ok = false, status = 500, headers = {}, error = "response body exceeds max_response_bytes limit" }
+            end,
+        })
+        assert.are.equal(ReleaseCrypto.MAX_MANIFEST_BYTES, seen_max_bytes)
+
+        -- 3. UpdaterDialog onSuspend -> onResume preserves interrupted deferred check
+        local scheduled = {}
+        local ran_check = 0
+        local ui = {
+            show = function() end,
+            close = function() end,
+            setDirty = function() end,
+            scheduleIn = function(_s, _delay, fn) scheduled[#scheduled + 1] = fn end,
+            unschedule = function(_s, fn)
+                for i = #scheduled, 1, -1 do
+                    if scheduled[i] == fn then table.remove(scheduled, i) end
+                end
+            end,
+        }
+        local ctrl = UpdaterDialog.new({
+            plugin_dir = tmp_dir .. "/plugin",
+            current_version = "0.2.0",
+            ui_manager = ui,
+            network_mgr = { isConnected = function() return true end },
+            sync_schedule = false,
+            auto_show = false,
+            updater = {
+                checkForUpdate = function()
+                    ran_check = ran_check + 1
+                    return { ok = true, current_version = "0.2.0", latest_version = "0.2.0", update_available = false }, nil
+                end,
+            },
+        })
+        ctrl:startCheck()
+        assert.are.equal(1, #scheduled)
+        ctrl:onSuspend()
+        assert.are.equal(0, #scheduled)
+        ctrl:onResume()
+        assert.are.equal(1, #scheduled)
+        scheduled[1]()
+        assert.are.equal(1, ran_check)
+        assert.are.equal(UpdaterDialog.STATES.UP_TO_DATE, ctrl.state)
+        ctrl:close()
+    end)
 end)

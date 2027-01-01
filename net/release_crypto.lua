@@ -996,9 +996,18 @@ local function probeLibCrypto(override_lib)
 
     local lib = nil
     if type(ffi.loadlib) == "function" then
-        local ok_l, loaded = pcall(ffi.loadlib, "crypto", "57", "crypto", "3", "crypto", "1.1", "crypto", nil)
-        if ok_l and loaded then
-            lib = loaded
+        local versions = { "57", "3", "1.1", false }
+        for i = 1, #versions do
+            local ok_l, loaded
+            if versions[i] then
+                ok_l, loaded = pcall(ffi.loadlib, "crypto", versions[i])
+            else
+                ok_l, loaded = pcall(ffi.loadlib, "crypto")
+            end
+            if ok_l and loaded ~= nil then
+                lib = loaded
+                break
+            end
         end
     end
     if not lib then

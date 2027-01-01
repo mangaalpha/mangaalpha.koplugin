@@ -208,6 +208,9 @@ local function performSingleHttpWithRedirects(url, req_base, opts, use_proxy_tbl
             total_timeout = req_base.total_timeout or 30,
             insecure_tls = false,
             sink_path = req_base.sink_path,
+            max_response_bytes = req_base.sink_path == nil
+                and (req_base.max_response_bytes or ReleaseCrypto.MAX_MANIFEST_BYTES)
+                or nil,
             on_progress = req_base.on_progress,
             proxy = use_proxy_tbl,
         }

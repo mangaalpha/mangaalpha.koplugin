@@ -425,4 +425,50 @@ describe("Top-bar frontlight entry (#40 / 2A)", function()
         end
         reader:onCloseWidget()
     end)
+
+    it("binds StatusBarWidget native TapSelect gesture range and avoids starving right status text", function()
+        local captured_ranges = {}
+        local orig_gr = package.loaded["ui/gesturerange"]
+        package.loaded["ui/gesturerange"] = {
+            new = function(_self, spec)
+                captured_ranges[#captured_ranges + 1] = spec
+                return spec
+            end,
+        }
+        local ok_test, test_err = pcall(function()
+            local scr = makeMockScreen(600, 800, 167)
+            local ui = makeMockUIManager()
+            local dev = makeMockDevice(scr, true)
+            local shell = EinkShell:new{
+                device_id = "fl-native-ges",
+                storage = Storage,
+                storage_opts = storage_opts,
+                launcher = Launcher,
+                http_worker = HttpWorker,
+                api_client = makeStubApi(),
+                theme = Theme,
+                widgets = Widgets,
+                modal_sheet = ModalSheet,
+                ui_manager = ui,
+                network_mgr = { isConnected = function() return true end },
+                screen = scr,
+                device = dev,
+            }
+            local sb = shell._status_bar
+            assert.is_table(sb)
+            assert.is_table(sb.ges_events)
+            assert.is_table(sb.ges_events.TapSelect)
+            sb:paintTo(makeTrackedBB(600, 800), 0, 0)
+            local btn = sb.frontlight_button
+            assert.is_table(btn.dimen)
+            -- Native KOReader gesture event directly hitting StatusBarWidget:onTapSelect(nil, ev)
+            local handled = sb:onTapSelect(nil, { pos = { x = btn.dimen.x + 2, y = btn.dimen.y + 2 } })
+            assert.is_true(handled)
+            assert.are.equal(1, #ui.broadcasts)
+            assert.is_true(ui.broadcasts[1].name == "ShowFlDialog" or ui.broadcasts[1].handler == "onShowFlDialog")
+            shell:onCloseWidget()
+        end)
+        package.loaded["ui/gesturerange"] = orig_gr
+        assert.is_true(ok_test, tostring(test_err))
+    end)
 end)

@@ -214,8 +214,12 @@ function ZipSafeInstall.inspectZipCentralDirectory(zip_path, opts)
         local extra_len = u16le(cd, pos + 30)
         local comment_len = u16le(cd, pos + 32)
         local ext_attr = u32le(cd, pos + 38)
+        local entry_end = pos + 45 + name_len + extra_len + comment_len
+        if entry_end > #cd then
+            return nil, "truncated zip central directory entry"
+        end
         local raw_name = cd:sub(pos + 46, pos + 45 + name_len)
-        pos = pos + 46 + name_len + extra_len + comment_len
+        pos = entry_end + 1
 
         local unix_mode = bit.rshift(ext_attr, 16)
         local ftype = bit.band(unix_mode, 0xF000)
