@@ -195,10 +195,32 @@ function ShellSubviews.attach(EinkShell, deps)
             and self._theme.lineHeight(pt, true)
             or math.ceil(pt * 1.4)
         local h = math.max(40, math.floor(42 * ts + 0.5), lh + 12)
+        local fl_btn = nil
+        if type(self._hasFrontlight) == "function" and self:_hasFrontlight() then
+            local full_label = "☀ " .. _("亮度")
+            fl_btn = self._theme.MonoButton:new{
+                id = "frontlight",
+                text = full_label,
+                full_label = full_label,
+                compact_label = "☀",
+                font_size = 13,
+                padding_h = math.floor(8 * ts + 0.5),
+                padding_v = math.floor(2 * ts + 0.5),
+                border = self._theme.BORDER_THIN,
+                text_scale = ts,
+                screen = self:_getScreen(),
+                callback = function()
+                    self:triggerFrontlightDialog()
+                end,
+            }
+        end
+        self._frontlight_button = fl_btn
+        self.frontlight_button = fl_btn
         local bar = StatusBarWidget:new{
             width = screen_w,
             height = h,
             text_scale = ts,
+            frontlight_button = fl_btn,
             theme = self._theme,
             screen = self:_getScreen(),
             get_screen = function() return self:_getScreen() end,
@@ -376,6 +398,7 @@ function ShellSubviews.attach(EinkShell, deps)
             widgets = self._raw_widgets,
             modal_sheet = self._raw_modal_sheet,
             ui_manager = self.ui_manager,
+            network_mgr = self.network_mgr,
             on_open_search = function()
                 self:openSearchDialog()
             end,

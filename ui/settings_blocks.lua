@@ -1563,6 +1563,11 @@ local function buildPluginBlocks(view, content_w)
     addInfoBlock(blocks, view, "plugin_storage_cache", "临时缓存 (cache)", cache_summary, content_w)
     addInfoBlock(blocks, view, "plugin_storage_downloads", "离线下载 (downloads)", downloads_summary, content_w)
 
+    local plugin_ver = type(view._formatPluginVersion) == "function"
+        and view:_formatPluginVersion() or view.PLUGIN_VERSION
+    addInfoBlock(blocks, view, "plugin_version", "插件版本", plugin_ver, content_w)
+    view._check_update_button = addButtonBlock(blocks, view, "plugin_check_update", "检查插件更新", content_w,
+        function() view:checkPluginUpdate() end, { base_h = 62 })
     view._plugin_clear_cache_button = addButtonBlock(blocks, view, "plugin_clear_cache", "清理临时缓存", content_w,
         function() view:clearTempCache() end, { base_h = 62 })
     view._upload_diag_button = addButtonBlock(blocks, view, "plugin_upload_diag", "一键上传脱敏诊断日志", content_w,

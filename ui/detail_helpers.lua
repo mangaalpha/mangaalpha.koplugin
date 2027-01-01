@@ -1315,6 +1315,7 @@ local StatusBarWidget = resolveFocusManagerBase():extend{
     left_text = "",
     right_text = "",
     get_texts = nil,
+    frontlight_button = nil,
     theme = nil,
     screen = nil,
     get_screen = nil,
@@ -1351,6 +1352,49 @@ function StatusBarWidget:getSize()
     return { x = 0, y = 0, w = self.width, h = self.height }
 end
 
+function StatusBarWidget:getFocusRow()
+    local btn = self.frontlight_button
+    if type(btn) == "table" and btn.enabled ~= false then
+        return { btn }
+    end
+    return {}
+end
+
+function StatusBarWidget:onTap(ges, maybe_ges)
+    local btn = self.frontlight_button
+    if type(btn) ~= "table" or btn.enabled == false then
+        return false
+    end
+    local ev = (type(maybe_ges) == "table" and type(maybe_ges.pos) == "table") and maybe_ges
+        or ((type(ges) == "table" and type(ges.pos) == "table") and ges or nil)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" or type(btn.dimen) ~= "table" then
+        return false
+    end
+    local d = btn.dimen
+    local px, py = ev.pos.x, ev.pos.y
+    if px >= d.x and px <= (d.x + d.w) and py >= d.y and py <= (d.y + d.h) then
+        if type(btn.onTap) == "function" then
+            return btn:onTap(ev) ~= false
+        elseif type(btn.callback) == "function" then
+            btn.callback()
+            return true
+        end
+    end
+    return false
+end
+
+function StatusBarWidget:onTapSelect(arg, ges)
+    return self:onTap(ges or arg)
+end
+
+local function estimateStatusTextWidth(theme, text, pt, bold)
+    if type(theme) == "table" and type(theme.measureText) == "function" then
+        local tw = theme.measureText(text, pt, bold)
+        return tonumber(tw) or (#tostring(text or "") * math.ceil(pt * 0.6))
+    end
+    return #tostring(text or "") * math.ceil(pt * 0.6)
+end
+
 function StatusBarWidget:paintTo(bb, x, y)
     self:refreshTexts()
     local rx = math.floor(x or 0)
@@ -1373,18 +1417,73 @@ function StatusBarWidget:paintTo(bb, x, y)
         theme.paintRect(bb, rx, ry, w, h, surface)
         theme.paintRect(bb, rx, ry + h - border_thin, w, border_thin, ink)
     end
+    local ts = self.text_scale or 1.0
+    local pad_x = math.floor(14 * ts + 0.5)
+    local inner_w = math.max(20, w - 2 * pad_x)
+    local pt = type(theme.scaleFont) == "function" and theme.scaleFont(14, ts) or 14
+
+    local btn = self.frontlight_button
+    local btn_w, btn_h, btn_x, btn_y = 0, 0, nil, nil
+    local text_area_w = inner_w
+    local gap = math.max(8, math.floor(10 * ts + 0.5))
+
+    if type(btn) == "table" and type(btn.paintTo) == "function" then
+        local left_tw = estimateStatusTextWidth(theme, self.left_text, pt, true)
+        local right_tw = estimateStatusTextWidth(theme, self.right_text, pt, false)
+        local avail_h = math.max(24, h - border_thin - 6)
+        local full_lbl = type(btn.full_label) == "string" and btn.full_label or btn.text
+        local compact_lbl = type(btn.compact_label) == "string" and btn.compact_label or nil
+
+        btn.text = full_lbl
+        btn.width = nil
+        btn.height = avail_h
+        btn.screen = scr
+        if type(btn._recomputeSize) == "function" then
+            btn:_recomputeSize()
+        end
+        local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = 72, h = avail_h }
+        btn_w = bsz.w
+        btn_h = math.min(avail_h, bsz.h)
+        if compact_lbl and (left_tw + gap + right_tw + gap + btn_w) > inner_w then
+            btn.text = compact_lbl
+            btn.width = nil
+            btn.height = avail_h
+            if type(btn._recomputeSize) == "function" then
+                btn:_recomputeSize()
+            end
+            bsz = type(btn.getSize) == "function" and btn:getSize() or { w = 36, h = avail_h }
+            btn_w = bsz.w
+            btn_h = math.min(avail_h, bsz.h)
+        end
+        btn_w = math.min(btn_w, math.max(28, math.floor(inner_w * 0.45)))
+        btn.width = btn_w
+        btn.height = btn_h
+        if type(btn._recomputeSize) == "function" then
+            btn:_recomputeSize()
+        end
+        btn_x = rx + w - pad_x - btn_w
+        btn_y = ry + math.max(2, math.floor((h - border_thin - btn_h) / 2))
+        text_area_w = math.max(20, (btn_x - gap) - (rx + pad_x))
+    end
+
     if type(theme.paintText) == "function" then
-        local pad_x = math.floor(14 * (self.text_scale or 1.0) + 0.5)
-        local inner_w = math.max(20, w - 2 * pad_x)
-        local pt = type(theme.scaleFont) == "function" and theme.scaleFont(14, self.text_scale) or 14
-        local left_w = math.floor(inner_w * 0.45)
-        local right_w = inner_w - left_w
+        local left_w = math.floor(text_area_w * 0.45)
+        local right_w = text_area_w - left_w
         theme.paintText(bb, rx + pad_x, ry, left_w, h - border_thin, self.left_text, pt, {
             fg = ink, bg = surface, bold = true, align = "left",
         })
         theme.paintText(bb, rx + pad_x + left_w, ry, right_w, h - border_thin, self.right_text, pt, {
             fg = ink, bg = surface, bold = false, align = "right",
         })
+    end
+
+    if type(btn) == "table" and btn_x ~= nil and type(btn.paintTo) == "function" then
+        btn:paintTo(bb, btn_x, btn_y)
+        if not btn.dimen or btn.dimen.x ~= btn_x or btn.dimen.y ~= btn_y then
+            btn.dimen = (type(theme.newGeom) == "function")
+                and theme.newGeom(btn_x, btn_y, btn_w, btn_h)
+                or { x = btn_x, y = btn_y, w = btn_w, h = btn_h }
+        end
     end
 end
 

@@ -488,6 +488,22 @@ end
 -- Top Bar, RTL-Mirrored Slider-Free Jump Bar, and 5-Button Action Bar
 -- ============================================================================
 
+function Chrome:_hasFrontlight()
+    local dev = self.device
+    if dev == nil and type(self.reader) == "table" and self.reader.device ~= nil then
+        dev = self.reader.device
+    end
+    if dev == nil then
+        dev = Theme.safeRequire("device")
+    end
+    -- Device:hasFrontlight() MUST be called with colon/self + parentheses (§1.6).
+    if type(dev) == "table" and type(dev.hasFrontlight) == "function" then
+        local ok, res = pcall(dev.hasFrontlight, dev)
+        return ok and (res == true) or false
+    end
+    return false
+end
+
 function Chrome:_buildTopBar(metrics)
     local this = self
     local series_title = (self.reader and type(self.reader.getSeriesTitle) == "function")
@@ -523,16 +539,50 @@ function Chrome:_buildTopBar(metrics)
         callback = function() this:_handlePageFavoriteAction() end,
     }
 
-    -- Strict UD-06 parity: ZERO web reader button on top bar; compact page-favorite toggle only.
+    local right_buttons = {}
+    local fl_btn = nil
+    if self:_hasFrontlight() then
+        local full_fl_label = "☀ " .. _("亮度")
+        local compact_fl_label = "☀"
+        local fl_pad_h = math.floor(10 * self.text_scale + 0.5)
+        fl_btn = Theme.MonoButton:new{
+            id = "frontlight",
+            text = full_fl_label,
+            full_label = full_fl_label,
+            compact_label = compact_fl_label,
+            font_size = 15,
+            padding_h = fl_pad_h,
+            screen = self:_getScreen(),
+            text_scale = self.text_scale,
+            callback = function() this:triggerFrontlightDialog() end,
+        }
+        -- Narrow-screen adaptive label: shrink to icon-only `☀` if full label crowds the title.
+        local pad_x = math.floor(12 * self.text_scale + 0.5)
+        local avail_w = math.max(120, (tonumber(metrics.w) or 600) - 2 * pad_x)
+        local back_w = back_btn:getSize().w
+        local fav_w = fav_btn:getSize().w
+        local fl_w = fl_btn:getSize().w
+        local min_title_w = math.min(100, math.floor((tonumber(metrics.w) or 600) * 0.16))
+        if (back_w + fl_w + fav_w + 16 + min_title_w) > avail_w then
+            fl_btn.text = compact_fl_label
+            fl_btn.width = nil
+            fl_btn:_recomputeSize()
+        end
+        right_buttons[#right_buttons + 1] = fl_btn
+    end
+    right_buttons[#right_buttons + 1] = fav_btn
+
+    -- Strict UD-06 parity: ZERO web reader button on top bar; compact frontlight (when hw supports) + page-favorite.
     self.top_bar = Theme.MonoHeader:new{
         title = header_title,
         left_button = back_btn,
-        right_buttons = { fav_btn },
+        right_buttons = right_buttons,
         width = metrics.w,
         screen = self:_getScreen(),
         text_scale = self.text_scale,
     }
     self.back_button = back_btn
+    self.frontlight_button = fl_btn
     self.page_favorite_button = fav_btn
 end
 

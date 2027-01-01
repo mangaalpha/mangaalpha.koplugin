@@ -52,7 +52,7 @@ local function resolvePluginVersionNumber()
     if ok_meta and type(meta) == "table" and type(meta.version) == "string" and meta.version ~= "" then
         return meta.version
     end
-    return "0.3.1"
+    return "0.4.0"
 end
 
 SettingsView.PLUGIN_VERSION = "MangaAlpha KOReader 插件 v" .. resolvePluginVersionNumber()
@@ -1363,6 +1363,9 @@ function SettingsView:getFocusLayout()
 end
 
 function SettingsView:onSuspend()
+    if self._updater_dialog and type(self._updater_dialog.onSuspend) == "function" then
+        pcall(self._updater_dialog.onSuspend, self._updater_dialog)
+    end
     local rs = self._reader_settings_sync
     if type(rs) == "table" then
         if type(rs._cancelSyncTimer) == "function" then
@@ -1376,6 +1379,10 @@ function SettingsView:onSuspend()
 end
 
 function SettingsView:onClose()
+    if self._updater_dialog and type(self._updater_dialog.close) == "function" then
+        pcall(self._updater_dialog.close, self._updater_dialog)
+        self._updater_dialog = nil
+    end
     if self._active_dialog and self.ui_manager and type(self.ui_manager.close) == "function" then
         pcall(self.ui_manager.close, self.ui_manager, self._active_dialog)
         self._active_dialog = nil
@@ -1397,6 +1404,10 @@ end
 
 function SettingsView:onCloseWidget()
     self._closed = true
+    if self._updater_dialog and type(self._updater_dialog.close) == "function" then
+        pcall(self._updater_dialog.close, self._updater_dialog)
+        self._updater_dialog = nil
+    end
     if type(self._reader_settings_sync) == "table" and type(self._reader_settings_sync.close) == "function" then
         pcall(self._reader_settings_sync.close, self._reader_settings_sync)
     end

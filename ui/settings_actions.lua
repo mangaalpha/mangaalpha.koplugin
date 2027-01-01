@@ -623,6 +623,54 @@ function SettingsActions.attach(SettingsView, helpers)
         return res
     end
 
+    function SettingsView:checkPluginUpdate(opts)
+        local options = type(opts) == "table" and opts or {}
+        local UpdaterDialog = options.updater_dialog or Util.tryRequire("ui/updater_dialog")
+        if type(UpdaterDialog) ~= "table" or type(UpdaterDialog.open) ~= "function" then
+            self.status_text = _("插件更新模块不可用")
+            self:rebuild()
+            self:_markDirty("ui")
+            return nil, "updater_unavailable"
+        end
+        if self._updater_dialog and type(self._updater_dialog.close) == "function" then
+            pcall(self._updater_dialog.close, self._updater_dialog)
+        end
+        local this = self
+        local dlg_ctrl
+        dlg_ctrl = UpdaterDialog.open({
+            plugin_dir = options.plugin_dir or self.plugin_dir,
+            auth = self.config and self.config.auth or nil,
+            proxy_config = self.config and self.config.auth or nil,
+            current_version = options.current_version,
+            text_scale = self.text_scale,
+            ui_manager = options.ui_manager or self.ui_manager,
+            network_mgr = options.network_mgr or self.network_mgr,
+            screen = options.screen or self.screen,
+            modal_sheet = self.modal_sheet,
+            updater = options.updater,
+            updater_opts = options.updater_opts,
+            diag = self.diag,
+            auto_show = options.auto_show,
+            sync_schedule = options.sync_schedule,
+            on_status_change = function(_state, summary)
+                if type(summary) == "string" and summary ~= "" then
+                    this.status_text = summary
+                    if not this._closed then
+                        this:rebuild()
+                        this:_markDirty("ui")
+                    end
+                end
+            end,
+            on_close = function()
+                if this._updater_dialog == dlg_ctrl then
+                    this._updater_dialog = nil
+                end
+            end,
+        })
+        self._updater_dialog = dlg_ctrl
+        return dlg_ctrl, nil
+    end
+
     function SettingsView:uploadDiagReport(cb)
         if not self.diag or type(self.diag.uploadNow) ~= "function" then
             self.status_text = _("诊断日志模块不可用")

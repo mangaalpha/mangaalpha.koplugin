@@ -3,5 +3,5 @@ local _ = require("gettext")
 return {
     fullname = _("MangaAlpha"),
     description = _("Official MangaAlpha manga & e-book client for KOReader."),
-    version = "0.3.1",
+    version = "0.4.0",
 }

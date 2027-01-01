@@ -1206,6 +1206,29 @@ function EinkShell:_rebuildShelfUI()
     self:_clampFocusSelection()
 end
 
+function EinkShell:_hasFrontlight()
+    local dev = self:_getDevice()
+    -- Device:hasFrontlight() MUST be called with colon/self + parentheses (§1.6).
+    if type(dev) == "table" and type(dev.hasFrontlight) == "function" then
+        local ok, res = pcall(dev.hasFrontlight, dev)
+        return ok and (res == true) or false
+    end
+    return false
+end
+
+function EinkShell:triggerFrontlightDialog()
+    local ui_mgr = self:_getUIManager()
+    if type(ui_mgr) ~= "table" or type(ui_mgr.broadcastEvent) ~= "function" then
+        return false
+    end
+    local KoEvent = H.safeRequire("ui/event")
+    local ev = (type(KoEvent) == "table" and type(KoEvent.new) == "function")
+        and KoEvent:new("ShowFlDialog")
+        or { name = "ShowFlDialog", handler = "onShowFlDialog", args = {} }
+    ui_mgr:broadcastEvent(ev)
+    return true
+end
+
 function EinkShell:getFocusLayout()
     if self.mode == "setup" and self.setup_view and type(self.setup_view.getFocusLayout) == "function" then
         return self.setup_view:getFocusLayout()
@@ -1213,6 +1236,9 @@ function EinkShell:getFocusLayout()
 
     if self.active_tab == "settings" then
         local rows = {}
+        if self._status_bar and type(self._status_bar.getFocusRow) == "function" then
+            H.appendRow(rows, self._status_bar:getFocusRow())
+        end
         if self._embedded_settings and type(self._embedded_settings.getFocusLayout) == "function" then
             H.appendRows(rows, self._embedded_settings:getFocusLayout())
         end
@@ -1221,6 +1247,9 @@ function EinkShell:getFocusLayout()
     end
 
     local rows = {}
+    if self._status_bar and type(self._status_bar.getFocusRow) == "function" then
+        H.appendRow(rows, self._status_bar:getFocusRow())
+    end
     H.appendRow(rows, self._top_focus_row)
     if self.is_offline and self.offline_banner then
         H.appendRow(rows, { self.offline_banner })
@@ -1320,6 +1349,9 @@ function EinkShell:onTap(ges, maybe_ges)
     end
     if self.mode == "setup" then
         return self:_dispatchTouchToWidget(self.setup_view, ev, false)
+    end
+    if self._status_bar and self:_dispatchTouchToWidget(self._status_bar, ev, false) then
+        return true
     end
     if type(self._tab_buttons) == "table" then
         for i = 1, #self._tab_buttons do
