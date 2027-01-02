@@ -1549,36 +1549,35 @@ local function runFullMode()
         })
         local sheet = ch_now.active_settings_sheet
         if type(sheet) == "table" and type(sheet.sheet_dimen) == "table" then
-            local orig_y = sheet.sheet_dimen.y
-            local orig_h = sheet.sheet_dimen.h
-            local total_p = (type(sheet.pages) == "table" and #sheet.pages)
-                or tonumber(sheet.total_pages)
-                or 1
+            local orig_y, orig_h = sheet.sheet_dimen.y, sheet.sheet_dimen.h
+            local function checkSheetGeom(tag)
+                local d = sheet.sheet_dimen
+                if sheet.fixed_height ~= false then
+                    assert(d.y == orig_y and d.h == orig_h,
+                        string.format("MonoBottomSheet jumped (%s): (%d,%d)->(%d,%d)", tag, orig_y, orig_h, d.y, d.h))
+                else
+                    local max_h = tonumber(sheet.max_height) or CTX.sh
+                    assert(d.h > 0 and d.h <= max_h and (d.y + d.h) == CTX.sh,
+                        string.format("Adaptive sheet bounds (%s): y=%d h=%d sh=%d", tag, d.y, d.h, CTX.sh))
+                end
+            end
+            local total_p = (type(sheet.pages) == "table" and #sheet.pages) or tonumber(sheet.total_pages) or 1
             if total_p > 1 and type(sheet.setPage) == "function" then
                 sheet:setPage(total_p)
                 H.pumpUiLoop(function() return false end, 0.25)
                 assert(sheet.page == total_p, "settings sheet failed to turn to last page")
-                assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
-                    string.format("MonoBottomSheet height jumped on page %d: (%d,%d) -> (%d,%d)",
-                        sheet.page, orig_y, orig_h, sheet.sheet_dimen.y, sheet.sheet_dimen.h))
-                H.captureScreen("05b_reader_settings_page3.png", {
-                    step = "reader_settings_page3",
-                    expected_texts = {},
-                })
+                checkSheetGeom("page " .. tostring(sheet.page))
+                H.captureScreen("05b_reader_settings_page3.png", { step = "reader_settings_page3", expected_texts = {} })
             end
             if type(ch_now.selectSettingsTab) == "function" then
                 ch_now:selectSettingsTab(1)
                 H.pumpUiLoop(function() return false end, 0.25)
-                assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
-                    "MonoBottomSheet height jumped switching to 常规 tab")
-                local gen_pages = (type(sheet.pages) == "table" and #sheet.pages)
-                    or tonumber(sheet.total_pages)
-                    or 1
+                checkSheetGeom("general tab")
+                local gen_pages = (type(sheet.pages) == "table" and #sheet.pages) or tonumber(sheet.total_pages) or 1
                 if gen_pages > 1 and type(sheet.setPage) == "function" then
                     sheet:setPage(gen_pages)
                     H.pumpUiLoop(function() return false end, 0.25)
-                    assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
-                        "MonoBottomSheet height jumped turning to 常规 tab last page")
+                    checkSheetGeom("general tab last page")
                 end
                 local gen_expected = {}
                 local visible_blocks = type(sheet.pages) == "table" and sheet.pages[sheet.page] or nil
@@ -1592,22 +1591,14 @@ local function runFullMode()
                     for i = 1, #visible_blocks do
                         local b = visible_blocks[i]
                         local lbl = type(b) == "table" and key_labels[b.key]
-                        if lbl then
-                            gen_expected[#gen_expected + 1] = lbl
-                        end
+                        if lbl then gen_expected[#gen_expected + 1] = lbl end
                     end
                 end
-                if #gen_expected == 0 then
-                    gen_expected = { "分段刷新", "每1页", "显示底部页码" }
-                end
-                H.captureScreen("05c_reader_settings_general.png", {
-                    step = "reader_settings_general",
-                    expected_texts = gen_expected,
-                })
+                if #gen_expected == 0 then gen_expected = { "分段刷新", "每1页", "显示底部页码" } end
+                H.captureScreen("05c_reader_settings_general.png", { step = "reader_settings_general", expected_texts = gen_expected })
                 ch_now:selectSettingsTab(2)
                 H.pumpUiLoop(function() return false end, 0.25)
-                assert(sheet.sheet_dimen.y == orig_y and sheet.sheet_dimen.h == orig_h,
-                    "MonoBottomSheet height jumped switching to 色彩滤镜 tab")
+                checkSheetGeom("color filter tab")
             end
         end
         if type(ch_now.dismissTopLayer) == "function" then
