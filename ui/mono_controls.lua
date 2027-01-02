@@ -176,6 +176,14 @@ local function buildMonoButton(Theme)
     function MonoButton:_resolveColors(screen)
         local scr = (type(screen) ~= "nil") and screen or self.screen
         if self.enabled == false then
+            if type(self.bg_token) == "string" and type(Theme.resolvePaletteTokens) == "function" then
+                local tokens = Theme.resolvePaletteTokens(scr)
+                local tok_bg = tokens and tokens[self.bg_token]
+                local tok_fg = tokens and tokens.ink_muted
+                if type(tok_bg) ~= "nil" then
+                    return tok_bg, (type(tok_fg) ~= "nil") and tok_fg or Theme.ink(scr)
+                end
+            end
             return Theme.surface(scr), Theme.ink(scr)
         elseif self.selected == true then
             return Theme.accentBg(scr), Theme.accentInk(scr)
@@ -208,8 +216,9 @@ local function buildMonoButton(Theme)
         self.radius = Theme.RADIUS
         self.bg, self.fg = self:_resolveColors(self.screen)
         if self.enabled == false then
-            -- Disabled degrades cleanly to 1-bit surface/ink thin box (no gray text) and drops focusability.
-            self.border = Theme.BORDER_THIN
+            -- Disabled degrades cleanly to thin/explicit box and drops focusability.
+            self.border = (self.bordersize ~= nil) and math.max(0, math.floor(tonumber(self.bordersize) or 0))
+                or Theme.BORDER_THIN
             self.bold = false
             self.is_focusable = false
             self.focusable = false
@@ -464,6 +473,7 @@ local function buildMonoToggleRow(Theme, tr)
         text_scale = 1.0,
         callback = nil,
         screen = nil,
+        divider_token = nil,
         radius = Theme.RADIUS,
         is_focusable = true,
         focusable = true,
@@ -606,7 +616,14 @@ local function buildMonoToggleRow(Theme, tr)
         if self.focused then
             Theme.paintBorder(bb, rx, ry, sz.w, sz.h, Theme.BORDER_THICK, ink)
         else
-            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, ink)
+            local div_col = ink
+            if type(self.divider_token) == "string" and type(Theme.resolvePaletteTokens) == "function" then
+                local tokens = Theme.resolvePaletteTokens(scr)
+                if tokens and type(tokens[self.divider_token]) ~= "nil" then
+                    div_col = tokens[self.divider_token]
+                end
+            end
+            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, div_col)
         end
 
         local pad_x = math.floor(12 * self.text_scale + 0.5)
@@ -683,6 +700,7 @@ local function buildMonoStepper(Theme, MonoButton)
         on_change = nil,
         callback = nil,
         screen = nil,
+        divider_token = nil,
         radius = Theme.RADIUS,
         is_focusable = true,
         focusable = true,
@@ -869,7 +887,14 @@ local function buildMonoStepper(Theme, MonoButton)
         if self.focused then
             Theme.paintBorder(bb, rx, ry, sz.w, sz.h, Theme.BORDER_THICK, ink)
         else
-            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, ink)
+            local div_col = ink
+            if type(self.divider_token) == "string" and type(Theme.resolvePaletteTokens) == "function" then
+                local tokens = Theme.resolvePaletteTokens(scr)
+                if tokens and type(tokens[self.divider_token]) ~= "nil" then
+                    div_col = tokens[self.divider_token]
+                end
+            end
+            Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, div_col)
         end
 
         local pad_x = math.floor(12 * self.text_scale + 0.5)
@@ -929,6 +954,8 @@ local function buildMonoHeader(Theme)
         height = nil,
         text_scale = 1.0,
         screen = nil,
+        bg_token = nil,
+        divider_token = nil,
         radius = Theme.RADIUS,
         is_focusable = false,
         focusable = false,
@@ -1077,13 +1104,19 @@ local function buildMonoHeader(Theme)
         self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
         local scr = self.screen
-        local surface = Theme.surface(scr)
+        local tokens = (type(self.bg_token) == "string" or type(self.divider_token) == "string")
+            and type(Theme.resolvePaletteTokens) == "function"
+            and Theme.resolvePaletteTokens(scr) or nil
+        local surface = (tokens and type(self.bg_token) == "string" and type(tokens[self.bg_token]) ~= "nil")
+            and tokens[self.bg_token] or Theme.surface(scr)
         local ink = Theme.ink(scr)
+        local div_col = (tokens and type(self.divider_token) == "string" and type(tokens[self.divider_token]) ~= "nil")
+            and tokens[self.divider_token] or ink
         self.bg = surface
         self.fg = ink
 
         Theme.paintRect(bb, rx, ry, sz.w, sz.h, surface)
-        Theme.paintRect(bb, rx, ry + sz.h - Theme.BORDER_THIN, sz.w, Theme.BORDER_THIN, ink)
+        Theme.paintRect(bb, rx, ry + sz.h - Theme.BORDER_THIN, sz.w, Theme.BORDER_THIN, div_col)
 
         local pad_x = math.floor(12 * self.text_scale + 0.5)
         local avail_w = math.max(24, sz.w - 2 * pad_x)

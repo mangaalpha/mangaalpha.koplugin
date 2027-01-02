@@ -299,9 +299,11 @@ local function buildButtonRowBlock(Theme)
         if type(self.header_badge) == "string" and self.header_badge ~= "" and (self._badge_h or 0) > 0 then
             local surf = (type(Theme.surface) == "function") and Theme.surface(self.screen) or Theme.WHITE
             local ink = (type(Theme.ink) == "function") and Theme.ink(self.screen) or Theme.BLACK
+            local tokens = type(Theme.resolvePaletteTokens) == "function" and Theme.resolvePaletteTokens(self.screen) or nil
+            local bcol = (tokens and type(tokens.border_subtle) ~= "nil") and tokens.border_subtle or ink
             local bh = self._badge_h
             Theme.paintRect(bb, rx, cur_y, sz.w, bh, surf)
-            Theme.paintBorder(bb, rx, cur_y, sz.w, bh, Theme.BORDER_THIN, ink)
+            Theme.paintBorder(bb, rx, cur_y, sz.w, bh, Theme.BORDER_THIN, bcol)
             Theme.paintText(
                 bb, rx + 6, cur_y + 1, math.max(1, sz.w - 12), math.max(1, bh - 2),
                 self.header_badge, Theme.scaleFont(12, self.text_scale),
@@ -364,10 +366,13 @@ local function buildSettingOptionBlock(Theme, tr)
         local this = self
         local val_pt = Theme.scaleFont(14, self.text_scale)
         local btn_h = math.max(32, math.floor(34 * self.text_scale + 0.5), Theme.lineHeight(val_pt, true) + 14)
+        local subtle_r = Theme.SUBTLE_RADIUS or 4
         self.value_button = Theme.MonoButton:new{
             text = tostring(self.value_label or ""),
             height = btn_h,
             font_size = 14,
+            corner_radius = subtle_r,
+            border_token = "border_subtle",
             text_scale = self.text_scale,
             bold = true,
             callback = function()
@@ -381,6 +386,8 @@ local function buildSettingOptionBlock(Theme, tr)
                 text = tr("恢复"),
                 height = btn_h,
                 font_size = 13,
+                corner_radius = subtle_r,
+                border_token = "border_subtle",
                 text_scale = self.text_scale,
                 callback = function()
                     if type(this.on_reset) == "function" then
@@ -463,8 +470,11 @@ local function buildSettingOptionBlock(Theme, tr)
 
         local surf = (type(Theme.surface) == "function") and Theme.surface(self.screen) or Theme.WHITE
         local ink = (type(Theme.ink) == "function") and Theme.ink(self.screen) or Theme.BLACK
+        local tokens = type(Theme.resolvePaletteTokens) == "function" and Theme.resolvePaletteTokens(self.screen) or nil
+        local div_col = (tokens and type(tokens.divider) ~= "nil") and tokens.divider or ink
+        local sub_fg = (tokens and type(tokens.ink_muted) ~= "nil") and tokens.ink_muted or ink
         Theme.paintRect(bb, rx, ry, sz.w, sz.h, surf)
-        Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, ink)
+        Theme.paintRect(bb, rx, ry + sz.h - 1, sz.w, Theme.BORDER_THIN, div_col)
 
         local pad_x = math.floor(10 * self.text_scale + 0.5)
         local gap = 6
@@ -498,7 +508,7 @@ local function buildSettingOptionBlock(Theme, tr)
                 fg = ink, bg = surf, bold = true, align = "left",
             })
             Theme.paintText(bb, rx + pad_x, top_y + th + gap_y, text_w, sh, self.subtitle, sub_pt, {
-                fg = ink, bg = surf, bold = false, align = "left",
+                fg = sub_fg, bg = surf, bold = false, align = "left",
             })
         else
             Theme.paintText(bb, rx + pad_x, ry, text_w, sz.h, self.title, title_pt, {
@@ -541,6 +551,7 @@ local function buildSettingToggleBlock(Theme, tr)
             subtitle = self.subtitle,
             value = self.value == true,
             width = toggle_w,
+            divider_token = "divider",
             text_scale = self.text_scale,
             callback = function(val)
                 if type(this.on_toggle) == "function" then
@@ -674,6 +685,7 @@ local function buildSettingStepperBlock(Theme, tr)
             step = self.step,
             unit = self.unit,
             width = sw,
+            divider_token = "divider",
             text_scale = self.text_scale,
             on_change = function(val)
                 if type(this.on_change) == "function" then
@@ -1541,6 +1553,8 @@ local function buildDrawerMethods(Theme, ModalSheet, Options, blocks, tr)
                 blocks = blocks_list,
                 width = sheet_w,
                 max_height = options.max_height or math.floor(metrics.h * 0.72),
+                fixed_height = (options.fixed_height == true),
+                subtle_dividers = true,
                 text_scale = self.text_scale,
                 ui_manager = options.ui_manager or self.ui_manager,
                 screen = options.screen

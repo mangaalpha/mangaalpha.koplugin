@@ -69,6 +69,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         width = nil,
         max_height = nil,
         fixed_height = true,
+        subtle_dividers = false,
         text_scale = 1.0,
         page = 1,
         block_gap = 6,
@@ -111,10 +112,14 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         self.blocks = type(self.blocks) == "table" and self.blocks or {}
 
         local this = self
+        local btn_radius = (self.subtle_dividers == true) and (Theme.SUBTLE_RADIUS or 4) or nil
+        local btn_border_tok = (self.subtle_dividers == true) and "border_subtle" or nil
         self.prev_button = Theme.MonoButton:new{
             text = tr("上一页"),
             text_scale = self.text_scale,
             enabled = false,
+            corner_radius = btn_radius,
+            border_token = btn_border_tok,
             screen = self.screen,
             callback = function()
                 this:prevPage()
@@ -125,12 +130,16 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
             text_scale = self.text_scale,
             enabled = true,
             bold = true,
+            corner_radius = btn_radius,
+            border_token = btn_border_tok,
             screen = self.screen,
         }
         self.next_button = Theme.MonoButton:new{
             text = tr("下一页"),
             text_scale = self.text_scale,
             enabled = false,
+            corner_radius = btn_radius,
+            border_token = btn_border_tok,
             screen = self.screen,
             callback = function()
                 this:nextPage()
@@ -140,6 +149,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
             text = tr("关闭"),
             text_scale = self.text_scale,
             selected = true,
+            corner_radius = btn_radius,
             screen = self.screen,
             callback = function()
                 this:close()
@@ -501,10 +511,17 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         local scr = self.screen
         local surface = Theme.surface(scr)
         local ink = Theme.ink(scr)
+        local div_col = ink
+        if self.subtle_dividers == true and type(Theme.resolvePaletteTokens) == "function" then
+            local tokens = Theme.resolvePaletteTokens(scr)
+            if tokens and type(tokens.divider) ~= "nil" then
+                div_col = tokens.divider
+            end
+        end
         self.dimen = Theme.newGeom(ox, oy, self._metrics.w, self._metrics.h)
         self.sheet_dimen = Theme.newGeom(sx, sy, sw, sh)
 
-        -- Pure 1-bit 0dp drawer anchored at screen bottom with 2px solid top border (no scrim).
+        -- Pure 1-bit / 16-level drawer anchored at screen bottom with 2px solid top border (no scrim).
         Theme.paintRect(bb, sx, sy, sw, sh, surface)
         Theme.paintRect(bb, sx, sy, sw, self.top_border, ink)
 
@@ -520,7 +537,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
                 bold = true,
                 align = "left",
             })
-            Theme.paintRect(bb, inner_x, cur_y + self._title_h - 5, inner_w, Theme.BORDER_THIN, ink)
+            Theme.paintRect(bb, inner_x, cur_y + self._title_h - 5, inner_w, Theme.BORDER_THIN, div_col)
             cur_y = cur_y + self._title_h
         end
 
@@ -546,7 +563,7 @@ function BottomSheet.build(Theme, H, modal_sheet, gettext_fn)
         end
 
         -- Fixed bottom footer: 1px top divider + [上一页] [第 X / Y 页] [下一页] [关闭]
-        Theme.paintRect(bb, sx, footer_y, sw, Theme.BORDER_THIN, ink)
+        Theme.paintRect(bb, sx, footer_y, sw, Theme.BORDER_THIN, div_col)
         local gap = 6
         local btn_y = footer_y + Theme.BORDER_THIN
             + math.floor((self._footer_h - Theme.BORDER_THIN - self._footer_btn_h) / 2)

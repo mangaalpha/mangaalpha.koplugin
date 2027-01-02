@@ -7,27 +7,22 @@ it under the terms of the GNU Affero General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 
-1:1 e-ink manga reader chrome & overlays (UD-01, UD-06, INVARIANT §1.1, §1.5, §1.6):
-- Pure 1-bit #000000/#FFFFFF 0dp zero-animation bars & dialogs reusing ui/theme.lua
-  and ui/modal_sheet.lua.
-- Wake-up top bar ([← 返回] + "系列名 · 卷名", zero web reader button).
-- Slider-free bottom horizontal page-jump bar with automatic RTL mirroring
-  (LTR: [上一卷][-1][第 X / Y 页][+1][下一卷]; RTL: mirrored).
-- Bottom 5-button action bar ([阅读模式][屏幕旋转][自动裁白边][看大图/HD原图][阅读设置])
-  with long-press native frontlight/warmth `ShowFlDialog` broadcast.
+16-level e-ink manga reader chrome & overlays (UD-01, UD-06, INVARIANT §1.1, §1.5, §1.6):
+- Reuses `ui/theme.lua`, `ui/modal_sheet.lua`, `reader/reader_bars.lua` (top bar,
+  compact jump bar, 1.1A dual-mode 5-key SVG action bar & 5 semantic long-press
+  quick panels), and `reader/reader_drawer_blocks.lua` (adaptive-height 3-Tab drawer).
 - Persistent bottom-center outlined monochrome page badge (`X / N`, `X① / N`, `X(1/3) / N`).
 - Long-press 5-item page menu (admin-gated "设为作品封面").
 - Pure monochrome double-line volume transition overlay.
 - Encrypted archive password unlock dialog (clears plaintext password immediately).
 - 5-second wireframe tap-zone guide overlay using scheduleIn/unschedule (never debounce).
-- Bottom 3-Tab zero-scroll auto-paginated settings drawer (`MonoBottomSheet`) with
-  2 pinned rows (3-Tab bar + scope bar) and color-screen-only grayscale toggle.
 --]]--
 
 -- INVARIANT(§1.5, §1.6)
 
 local Theme = require("ui.theme")
 local ModalSheet = require("ui.modal_sheet")
+local ReaderBars = require("reader.reader_bars")
 local DrawerBlocks = require("reader.reader_drawer_blocks")
 local RenderSlots = Theme.safeRequire("reader.render_slots")
 
@@ -286,6 +281,10 @@ end
 local Chrome = Theme.BaseWidget:extend{
     reader = nil,
     reader_settings = nil,
+    storage = nil,
+    storage_opts = nil,
+    device_id = nil,
+    icon_label_mode = nil,
     is_admin = false,
     screen = nil,
     device = nil,
@@ -293,6 +292,7 @@ local Chrome = Theme.BaseWidget:extend{
     text_scale = 1.0,
     on_back = nil,
     on_settings_changed = nil,
+    on_toast = nil,
 }
 
 function Chrome:init()
@@ -337,6 +337,15 @@ function Chrome:attachReader(reader)
         end
         if self.ui_manager == nil then
             self.ui_manager = reader.ui_manager
+        end
+        if self.storage == nil then
+            self.storage = reader.storage
+        end
+        if self.storage_opts == nil then
+            self.storage_opts = reader.storage_opts
+        end
+        if self.device_id == nil then
+            self.device_id = reader.device_id
         end
     end
     self:syncFromReader()
@@ -485,263 +494,8 @@ function Chrome:triggerFrontlightDialog()
 end
 
 -- ============================================================================
--- Top Bar, RTL-Mirrored Slider-Free Jump Bar, and 5-Button Action Bar
+-- Quick Action Handlers (Bar Builders & Long-Press Panels in reader_bars.lua)
 -- ============================================================================
-
-function Chrome:_hasFrontlight()
-    local dev = self.device
-    if dev == nil and type(self.reader) == "table" and self.reader.device ~= nil then
-        dev = self.reader.device
-    end
-    if dev == nil then
-        dev = Theme.safeRequire("device")
-    end
-    -- Device:hasFrontlight() MUST be called with colon/self + parentheses (§1.6).
-    if type(dev) == "table" and type(dev.hasFrontlight) == "function" then
-        local ok, res = pcall(dev.hasFrontlight, dev)
-        return ok and (res == true) or false
-    end
-    return false
-end
-
-function Chrome:_buildTopBar(metrics)
-    local this = self
-    local series_title = (self.reader and type(self.reader.getSeriesTitle) == "function")
-        and self.reader:getSeriesTitle() or ""
-    local book_title = (self.reader and type(self.reader.getBookTitle) == "function")
-        and self.reader:getBookTitle() or ""
-    local header_title = ReaderChrome.formatHeaderTitle(series_title, book_title)
-
-    local back_btn = Theme.MonoButton:new{
-        text = _("← 返回"),
-        font_size = 15,
-        screen = self:_getScreen(),
-        text_scale = self.text_scale,
-        callback = function()
-            if type(this.on_back) == "function" then
-                this.on_back()
-            elseif this.reader and type(this.reader.close) == "function" then
-                this.reader:close()
-            end
-        end,
-    }
-
-    local fav_info = (self.reader and type(self.reader.getCurrentSlotFavoriteInfo) == "function")
-        and self.reader:getCurrentSlotFavoriteInfo() or nil
-    local is_fav = type(fav_info) == "table" and fav_info.favorited == true
-    local fav_btn = Theme.MonoButton:new{
-        id = "page_favorite",
-        text = is_fav and ("★ " .. _("已收藏本页")) or ("☆ " .. _("收藏本页")),
-        selected = is_fav,
-        font_size = 15,
-        screen = self:_getScreen(),
-        text_scale = self.text_scale,
-        callback = function() this:_handlePageFavoriteAction() end,
-    }
-
-    local right_buttons = {}
-    local fl_btn = nil
-    if self:_hasFrontlight() then
-        local full_fl_label = "☀ " .. _("亮度")
-        local compact_fl_label = "☀"
-        local fl_pad_h = math.floor(10 * self.text_scale + 0.5)
-        fl_btn = Theme.MonoButton:new{
-            id = "frontlight",
-            text = full_fl_label,
-            full_label = full_fl_label,
-            compact_label = compact_fl_label,
-            font_size = 15,
-            padding_h = fl_pad_h,
-            screen = self:_getScreen(),
-            text_scale = self.text_scale,
-            callback = function() this:triggerFrontlightDialog() end,
-        }
-        -- Narrow-screen adaptive label: shrink to icon-only `☀` if full label crowds the title.
-        local pad_x = math.floor(12 * self.text_scale + 0.5)
-        local avail_w = math.max(120, (tonumber(metrics.w) or 600) - 2 * pad_x)
-        local back_w = back_btn:getSize().w
-        local fav_w = fav_btn:getSize().w
-        local fl_w = fl_btn:getSize().w
-        local min_title_w = math.min(100, math.floor((tonumber(metrics.w) or 600) * 0.16))
-        if (back_w + fl_w + fav_w + 16 + min_title_w) > avail_w then
-            fl_btn.text = compact_fl_label
-            fl_btn.width = nil
-            fl_btn:_recomputeSize()
-        end
-        right_buttons[#right_buttons + 1] = fl_btn
-    end
-    right_buttons[#right_buttons + 1] = fav_btn
-
-    -- Strict UD-06 parity: ZERO web reader button on top bar; compact frontlight (when hw supports) + page-favorite.
-    self.top_bar = Theme.MonoHeader:new{
-        title = header_title,
-        left_button = back_btn,
-        right_buttons = right_buttons,
-        width = metrics.w,
-        screen = self:_getScreen(),
-        text_scale = self.text_scale,
-    }
-    self.back_button = back_btn
-    self.frontlight_button = fl_btn
-    self.page_favorite_button = fav_btn
-end
-
-function Chrome:_handlePageFavoriteAction(opts)
-    local reader = self.reader
-    if not reader or type(reader.getCurrentSlotFavoriteInfo) ~= "function"
-        or type(reader.togglePageFavorite) ~= "function" then
-        return false
-    end
-    local info = reader:getCurrentSlotFavoriteInfo()
-    if type(info) ~= "table" then
-        return false
-    end
-    if not (info.is_dual and info.left_page and info.right_page and info.left_page ~= info.right_page) then
-        return info.page and reader:togglePageFavorite(info.page) or false
-    end
-
-    local options = type(opts) == "table" and opts or {}
-    if self.active_choice_dialog and not self.active_choice_dialog._closed then
-        self.active_choice_dialog:close()
-    end
-    local left_fmt = info.left_favorited and _("★ 取消收藏左页（第 %d 页）") or _("☆ 收藏左页（第 %d 页）")
-    local right_fmt = info.right_favorited and _("★ 取消收藏右页（第 %d 页）") or _("☆ 收藏右页（第 %d 页）")
-    local items = {
-        { id = "fav_left", value = info.left_page, selected = info.left_favorited == true,
-            label = string.format(left_fmt, info.left_page) },
-        { id = "fav_right", value = info.right_page, selected = info.right_favorited == true,
-            label = string.format(right_fmt, info.right_page) },
-    }
-    local this, dlg = self, nil
-    dlg = ModalSheet.showChoiceDialog({
-        title = _("收藏当前双页"),
-        choices = items,
-        text_scale = self.text_scale,
-        ui_manager = options.ui_manager or self.ui_manager,
-        screen = options.screen or self:_getScreen(),
-        is_remote_enabled = self:_resolveRemoteEnabled(options.is_remote_enabled),
-        auto_show = options.auto_show,
-        on_select = function(page_num)
-            this.active_choice_dialog = nil
-            reader:togglePageFavorite(page_num)
-        end,
-        on_close = function()
-            if this.active_choice_dialog == dlg then this.active_choice_dialog = nil end
-        end,
-    })
-    dlg.menu_items = items
-    self.active_choice_dialog = dlg
-    return dlg
-end
-
-function Chrome:_computeBottomBarMetrics()
-    local jump_pt = Theme.scaleFont(15, self.text_scale)
-    local act_pt = Theme.scaleFont(13, self.text_scale)
-    local jump_lh = type(Theme.lineHeight) == "function" and Theme.lineHeight(jump_pt, true)
-        or math.ceil(jump_pt * 1.4)
-    local act_lh = type(Theme.lineHeight) == "function" and Theme.lineHeight(act_pt, false)
-        or math.ceil(act_pt * 1.4)
-    local pad_x = math.max(8, math.floor(10 * self.text_scale + 0.5))
-    local pad_y = math.max(6, math.floor(math.max(8 * self.text_scale, act_lh * 0.24) + 0.5))
-    local jump_h = math.max(38, math.floor(42 * self.text_scale + 0.5), jump_lh + 16)
-    local act_h = math.max(42, math.floor(46 * self.text_scale + 0.5), act_lh + 18)
-    local bottom_h = Theme.BORDER_THICK + pad_y + jump_h + pad_y + Theme.BORDER_THIN + pad_y + act_h + pad_y
-    return {
-        pad_x = pad_x,
-        pad_y = pad_y,
-        gap = 6,
-        jump_h = jump_h,
-        act_h = act_h,
-        bottom_h = bottom_h,
-    }
-end
-
-function Chrome:_buildJumpBar(eff)
-    local this = self
-    local slot = (self.reader and type(self.reader.getCurrentSlot) == "function")
-        and self.reader:getCurrentSlot() or nil
-    local total_pages = (self.reader and type(self.reader.getTotalPages) == "function")
-        and self.reader:getTotalPages() or 1
-    local cur_page = (slot and slot.progress_page) or 1
-    local has_prev_vol = (self.reader and type(self.reader.hasPrevVolume) == "function")
-        and self.reader:hasPrevVolume() or false
-    local has_next_vol = (self.reader and type(self.reader.hasNextVolume) == "function")
-        and self.reader:hasNextVolume() or false
-
-    local bm = self:_computeBottomBarMetrics()
-    local btn_h = bm.jump_h
-
-    local prev_vol_btn = Theme.MonoButton:new{
-        id = "prev_vol",
-        text = _("上一卷"),
-        height = btn_h,
-        font_size = 14,
-        enabled = has_prev_vol,
-        text_scale = self.text_scale,
-        callback = function()
-            if this.reader and type(this.reader.prevVolume) == "function" then
-                this.reader:prevVolume()
-            end
-        end,
-    }
-    local step_prev_btn = Theme.MonoButton:new{
-        id = "step_prev",
-        text = "-1",
-        height = btn_h,
-        font_size = 15,
-        text_scale = self.text_scale,
-        callback = function()
-            if this.reader and type(this.reader.prevSlot) == "function" then
-                this.reader:prevSlot()
-            end
-        end,
-    }
-    local page_btn = Theme.MonoButton:new{
-        id = "page_indicator",
-        text = string.format(_("第 %s 页"), ReaderChrome.formatPageBadge(slot or cur_page, total_pages)),
-        height = btn_h,
-        font_size = 15,
-        bold = true,
-        text_scale = self.text_scale,
-        callback = function()
-            this:openJumpPageDialog()
-        end,
-    }
-    local step_next_btn = Theme.MonoButton:new{
-        id = "step_next",
-        text = "+1",
-        height = btn_h,
-        font_size = 15,
-        text_scale = self.text_scale,
-        callback = function()
-            if this.reader and type(this.reader.nextSlot) == "function" then
-                this.reader:nextSlot()
-            end
-        end,
-    }
-    local next_vol_btn = Theme.MonoButton:new{
-        id = "next_vol",
-        text = _("下一卷"),
-        height = btn_h,
-        font_size = 14,
-        enabled = has_next_vol,
-        text_scale = self.text_scale,
-        callback = function()
-            if this.reader and type(this.reader.nextVolume) == "function" then
-                this.reader:nextVolume()
-            end
-        end,
-    }
-
-    -- Slider-free horizontal jump bar with automatic RTL left/right mirroring.
-    local is_rtl = H.isRtl(eff)
-    self._jump_bar_is_rtl = is_rtl
-    if is_rtl then
-        self.jump_bar_buttons = { next_vol_btn, step_next_btn, page_btn, step_prev_btn, prev_vol_btn }
-    else
-        self.jump_bar_buttons = { prev_vol_btn, step_prev_btn, page_btn, step_next_btn, next_vol_btn }
-    end
-end
 
 function Chrome:_cycleQuickLayoutMode()
     local eff = self:_getEffectiveSettings()
@@ -806,91 +560,15 @@ function Chrome:_handleZoomHdAction()
     return false
 end
 
-function Chrome:_buildActionBar(eff)
-    local this = self
-    local bm = self:_computeBottomBarMetrics()
-    local btn_h = bm.act_h
-    local hold_fl = function()
-        this:triggerFrontlightDialog()
-    end
-
-    local mode_label = _("阅读模式")
-    if eff.dual_page_mode == "always" or eff.dual_page_mode == "landscape_auto" then
-        mode_label = _("双页")
-    elseif eff.split_wide_pages == true then
-        mode_label = _("切半")
-    end
-
-    local zoomed = self.reader and type(self.reader.isQuadrantZoomActive) == "function"
-        and self.reader:isQuadrantZoomActive()
-
-    self.action_bar_buttons = {
-        Theme.MonoButton:new{
-            id = "reading_mode",
-            text = "▤ " .. mode_label,
-            height = btn_h,
-            font_size = 13,
-            text_scale = self.text_scale,
-            callback = function()
-                this:_cycleQuickLayoutMode()
-            end,
-            hold_callback = hold_fl,
-        },
-        Theme.MonoButton:new{
-            id = "rotation",
-            text = "↻ " .. _("旋转"),
-            height = btn_h,
-            font_size = 13,
-            text_scale = self.text_scale,
-            callback = function()
-                this:_cycleScreenRotation()
-            end,
-            hold_callback = hold_fl,
-        },
-        Theme.MonoButton:new{
-            id = "auto_crop",
-            text = "⌗ " .. _("裁白边"),
-            height = btn_h,
-            font_size = 13,
-            selected = eff.auto_crop == true,
-            text_scale = self.text_scale,
-            callback = function()
-                this:_toggleAutoCrop()
-            end,
-            hold_callback = hold_fl,
-        },
-        Theme.MonoButton:new{
-            id = "zoom_hd",
-            text = zoomed and ("⊕ " .. _("HD 原图")) or ("⊕ " .. _("看大图")),
-            height = btn_h,
-            font_size = 13,
-            selected = zoomed == true,
-            text_scale = self.text_scale,
-            callback = function()
-                this:_handleZoomHdAction()
-            end,
-            hold_callback = hold_fl,
-        },
-        Theme.MonoButton:new{
-            id = "settings",
-            text = "⚙ " .. _("设置"),
-            height = btn_h,
-            font_size = 13,
-            text_scale = self.text_scale,
-            callback = function()
-                this:openSettingsDrawer()
-            end,
-            hold_callback = hold_fl,
-        },
-    }
-end
-
 function Chrome:syncFromReader()
     local metrics = self:_getScreenMetrics()
     local eff = self:_getEffectiveSettings()
     self:_buildTopBar(metrics)
     self:_buildJumpBar(eff)
     self:_buildActionBar(eff)
+    if type(self._layoutBottomBars) == "function" then
+        self:_layoutBottomBars(self._last_bars_ox or 0, self._last_bars_oy or 0, metrics.w, metrics.h)
+    end
 end
 
 function Chrome:getJumpBarButtons()
@@ -1402,70 +1080,7 @@ function Chrome:paintTo(bb, x, y)
         return
     end
 
-    -- 1. Wake-up top bar (white bg + 1px black bottom rule).
-    if self.top_bar then
-        self.top_bar.width = sw
-        self.top_bar:_recomputeSize()
-        self.top_bar:paintTo(bb, ox, oy)
-    end
-
-    -- 2. Bottom container: slider-free RTL-mirrored jump bar + 5-button action bar (DPI-aware heights).
-    local bm = self:_computeBottomBarMetrics()
-    local pad_x = bm.pad_x
-    local pad_y = bm.pad_y
-    local gap = bm.gap
-    local jump_h = bm.jump_h
-    local act_h = bm.act_h
-    local bottom_h = bm.bottom_h
-    local bottom_y = oy + sh - bottom_h
-    self._bottom_chrome_dimen = Theme.newGeom(ox, bottom_y, sw, bottom_h)
-    local scr = self:_getScreen()
-    local surf = Theme.surface(scr)
-    local ink = Theme.ink(scr)
-
-    Theme.paintRect(bb, ox, bottom_y, sw, bottom_h, surf)
-    Theme.paintRect(bb, ox, bottom_y, sw, Theme.BORDER_THICK, ink)
-
-    -- Paint jump bar row (weighted: outer vol buttons 1.1, -1/+1 0.7, center page readout 1.8)
-    local inner_w = math.max(120, sw - 2 * pad_x)
-    local jump_y = bottom_y + Theme.BORDER_THICK + pad_y
-    local j_btns = self.jump_bar_buttons or {}
-    local j_weights = { 1.1, 0.7, 1.8, 0.7, 1.1 }
-    local j_total_w = 5.4
-    local j_avail = math.max(5 * 24, inner_w - 4 * gap)
-    local jx = ox + pad_x
-    for i = 1, #j_btns do
-        local btn = j_btns[i]
-        local w = (i == #j_btns) and math.max(24, (ox + sw - pad_x) - jx)
-            or math.max(24, math.floor(j_avail * (j_weights[i] or 1) / j_total_w))
-        btn.width = w
-        btn.height = jump_h
-        btn:_recomputeSize()
-        btn:paintTo(bb, jx, jump_y)
-        jx = jx + w + gap
-    end
-
-    local div_y = jump_y + jump_h + pad_y
-    Theme.paintRect(bb, ox, div_y, sw, Theme.BORDER_THIN, ink)
-
-    -- Paint 5 equal-width bottom action buttons
-    local act_y = div_y + Theme.BORDER_THIN + pad_y
-    local a_btns = self.action_bar_buttons or {}
-    local n_act = #a_btns
-    if n_act > 0 then
-        local a_avail = math.max(n_act * 24, inner_w - (n_act - 1) * gap)
-        local ax = ox + pad_x
-        for i = 1, n_act do
-            local btn = a_btns[i]
-            local w = (i == n_act) and math.max(24, (ox + sw - pad_x) - ax)
-                or math.max(24, math.floor(a_avail / n_act))
-            btn.width = w
-            btn.height = act_h
-            btn:_recomputeSize()
-            btn:paintTo(bb, ax, act_y)
-            ax = ax + w + gap
-        end
-    end
+    self:_paintBars(bb, ox, oy, sw, sh)
 end
 
 function Chrome:onCloseWidget()
@@ -1632,6 +1247,15 @@ function ReaderChrome.paintSlotStatusOverlay(reader, bb, ox, oy, sw, sh, slot)
     }
 end
 
+local bars_kit = ReaderBars.build({
+    Theme = Theme,
+    ModalSheet = ModalSheet,
+    ReaderChrome = ReaderChrome,
+    H = H,
+    gettext = _,
+})
+bars_kit.attachToChrome(Chrome)
+
 local drawer_kit = DrawerBlocks.build({
     Theme = Theme,
     ModalSheet = ModalSheet,
@@ -1640,6 +1264,7 @@ local drawer_kit = DrawerBlocks.build({
 })
 drawer_kit.attachToChrome(Chrome)
 
+ReaderChrome.ReaderActionButton = bars_kit.ReaderActionButton
 ReaderChrome.ButtonRowBlock = drawer_kit.ButtonRowBlock
 ReaderChrome.SettingOptionBlock = drawer_kit.SettingOptionBlock
 ReaderChrome.SettingToggleBlock = drawer_kit.SettingToggleBlock

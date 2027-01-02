@@ -1560,15 +1560,16 @@ describe("Wave 1 review fixes: sync, reload, cover rebind, modals, ReaderChrome 
             lp_menu:close()
 
             local sheet = chrome:openSettingsDrawer({ tab = ReaderChrome.TAB_READING_MODE, auto_show = false })
-            local pad_x, locked_h = sheet._pad_x, nil
+            assert.is_false(sheet.fixed_height)
+            local pad_x = sheet._pad_x
             for _, tab_idx in ipairs({ ReaderChrome.TAB_READING_MODE, ReaderChrome.TAB_GENERAL, ReaderChrome.TAB_COLOR_FILTER }) do
                 chrome:selectSettingsTab(tab_idx)
                 for p = 1, sheet:getPageCount() do
                     sheet:setPage(p)
                     local sbb = makeTrackedBB(vp.w, vp.h)
                     sheet:paintTo(sbb, 0, 0)
-                    locked_h = locked_h or sheet.sheet_dimen.h
-                    assert.are.equal(locked_h, sheet.sheet_dimen.h)
+                    assert.is_true(sheet.sheet_dimen.h > 0 and sheet.sheet_dimen.h <= sheet.max_height)
+                    assert.are.equal(vp.h, sheet.sheet_dimen.y + sheet.sheet_dimen.h)
 
                     local content_right = sheet.sheet_dimen.x + sheet.sheet_dimen.w - pad_x
                     local footer_top_y = sheet.sheet_dimen.y + sheet.sheet_dimen.h - sheet._footer_h

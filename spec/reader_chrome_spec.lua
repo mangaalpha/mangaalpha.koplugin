@@ -733,14 +733,14 @@ describe("ReaderChrome bars, menus, tap guide, overlays & 3-Tab zero-scroll sett
         assert.are.equal("zoom_hd", act[4].id)
         assert.are.equal("settings", act[5].id)
 
-        -- Paint bars & long-press bottom action button -> broadcasts ShowFlDialog!
+        -- Paint bars & long-press bottom settings action button -> broadcasts ShowFlDialog!
         chrome_user:showBars()
         local bb = makeMockBlitbuffer(1072, 1448, "screen")
         chrome_user:paintTo(bb, 0, 0)
         local painted_act = chrome_user:getActionBarButtons()
-        local btn4_rect = painted_act[4].dimen
+        local btn5_rect = painted_act[5].dimen
         local handled = chrome_user:handleHold({
-            pos = { x = btn4_rect.x + 5, y = btn4_rect.y + 5 },
+            pos = { x = btn5_rect.x + 5, y = btn5_rect.y + 5 },
         })
         assert.is_true(handled)
         assert.are.equal(1, #ui.broadcasts)
@@ -1018,8 +1018,8 @@ describe("ReaderChrome bars, menus, tap guide, overlays & 3-Tab zero-scroll sett
         assert.is_true(reader.chrome:onTapSelect(nil, { pos = { x = plus_btn.dimen.x + 4, y = plus_btn.dimen.y + 4 } }))
         assert.are.equal(2, reader:getCurrentSlot().progress_page)
 
-        -- Dual-arg onHoldSelect(nil, ges) on Chrome action bar broadcasts ShowFlDialog
-        local act_btn = reader.chrome:getActionBarButtons()[1]
+        -- Dual-arg onHoldSelect(nil, ges) on Chrome settings action button broadcasts ShowFlDialog
+        local act_btn = reader.chrome:getActionBarButtons()[5]
         assert.is_true(reader.chrome:onHoldSelect(nil, { pos = { x = act_btn.dimen.x + 4, y = act_btn.dimen.y + 4 } }))
         assert.are.equal(1, #ui.broadcasts)
 
