@@ -65,6 +65,7 @@ return {
     ["列表"] = "Lists",
     ["历史"] = "History",
     ["设置"] = "Settings",
+    ["搜索"] = "Search",
     ["搜索漫画"] = "Search",
     ["退出 MangaAlpha"] = "Exit MangaAlpha",
     ["最近添加"] = "Recent",
@@ -100,6 +101,7 @@ return {
     ["已读"] = "Read",
     ["未读"] = "Unread",
     ["离线"] = "Offline",
+    ["[合集]"] = "[Pack]",
     ["卷"] = "v",
     ["%d卷"] = "%dv",
     ["%d部"] = "%d ser.",
@@ -161,6 +163,9 @@ return {
 
     -- Display tab D-1..D-9 + Language autonym + Lockscreen
     ["界面主题"] = "UI Theme",
+    ["图标标签模式"] = "Icon Labels",
+    ["图标+文字"] = "Icon + Text",
+    ["仅图标"] = "Icons Only",
     ["跟随系统"] = "Auto",
     ["跟随宿主"] = "Auto",
     ["白天"] = "Light",

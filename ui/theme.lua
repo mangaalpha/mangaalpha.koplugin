@@ -783,6 +783,13 @@ function Theme.formatItemBadge(item)
         base = formatSeriesBadge(item)
     else
         base = formatBookBadge(item)
+        local is_virtual = (item.virtualChapter == true)
+            or (item.virtual_chapter == true)
+            or (type(item.raw) == "table" and (item.raw.virtualChapter == true or item.raw.virtual_chapter == true))
+        if is_virtual then
+            local pack_tag = _("[合集]")
+            base = (base ~= "") and (pack_tag .. " " .. base) or pack_tag
+        end
     end
     if local_state == Theme.LOCAL_STATES.READY then
         if base ~= "" then
@@ -940,7 +947,14 @@ function Theme.applyMediaInvertCompensation(bb, rect, screen)
 end
 
 -- ============================================================================
--- 1-Bit Visual Primitives (factory-attached from ui/mono_controls.lua)
+-- 16-Level E-Ink Semantic Tokens & Drawing Primitives (ui/theme_tokens.lua)
+-- ============================================================================
+
+local ThemeTokens = require("ui.theme_tokens")
+ThemeTokens.attach(Theme, Blitbuffer)
+
+-- ============================================================================
+-- 1-Bit & 16-Level Visual Primitives (factory-attached from ui/mono_controls.lua)
 -- ============================================================================
 
 local MonoControls = require("ui.mono_controls")

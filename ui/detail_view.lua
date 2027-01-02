@@ -317,11 +317,14 @@ function DetailView:paintTo(bb, x, y)
         cur_y = cur_y + (msz.h or 36) + 6
     end
     local border_thin = self.theme.BORDER_THIN or 1
+    local tokens = type(self.theme.resolvePaletteTokens) == "function"
+        and self.theme.resolvePaletteTokens(self.screen) or nil
+    local divider_color = (tokens and type(tokens.divider) ~= "nil") and tokens.divider or ink
     if type(self.theme.paintRect) == "function" then
-        self.theme.paintRect(bb, rx, cur_y, w, border_thin, ink)
+        self.theme.paintRect(bb, rx, cur_y, w, border_thin, divider_color)
     end
     cur_y = cur_y + border_thin
-    local pager_h = 56
+    local pager_h = 44
     if self.pager_bar and type(self.pager_bar.getSize) == "function" then
         local psz = self.pager_bar:getSize()
         if type(psz) == "table" and tonumber(psz.h) and psz.h > 0 then
@@ -333,7 +336,7 @@ function DetailView:paintTo(bb, x, y)
     end
     local divider2_y = math.max(cur_y, ry + h - pager_h - border_thin)
     if type(self.theme.paintRect) == "function" then
-        self.theme.paintRect(bb, rx, divider2_y, w, border_thin, ink)
+        self.theme.paintRect(bb, rx, divider2_y, w, border_thin, divider_color)
     end
     if self.pager_bar and type(self.pager_bar.paintTo) == "function" then
         self.pager_bar:paintTo(bb, rx, divider2_y + border_thin)
@@ -819,11 +822,17 @@ function DetailView:rebuild()
         width = self.metrics.w,
         text_scale = self.text_scale,
         screen = self.screen,
+        on_first = function()
+            self:goToPage(1)
+        end,
         on_prev = function()
             self:onPrevPage()
         end,
         on_next = function()
             self:onNextPage()
+        end,
+        on_last = function()
+            self:goToPage(self.total_pages)
         end,
         on_jump = function()
             self:openJumpPageDialog()

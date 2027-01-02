@@ -1506,6 +1506,10 @@ function MangaAlpha:onExit()
             http_worker.closeAll()
         end)
     end
+    local icons = package.loaded["ui.icons"] or package.loaded["ui/icons"]
+    if type(icons) == "table" and type(icons.freeAll) == "function" then
+        pcall(icons.freeAll)
+    end
 end
 
 -- Forwards ReaderUI document lifecycle events to reader/native_epub_bridge (Wave K-3):

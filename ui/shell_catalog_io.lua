@@ -1556,12 +1556,18 @@ function ShellCatalogIO.attach(EinkShell, deps)
 
     function EinkShell:_handleSettingsDisplayChanged(prefs)
         local prev_page_size = self.grid_layout and self.grid_layout.page_size or nil
+        local prev_icon_mode = self.icon_label_mode
         if type(prefs) == "table" then
             if type(prefs.grid_density) == "string" and prefs.grid_density ~= "" then
                 self.grid_density = prefs.grid_density
             end
             if prefs.text_scale ~= nil then
                 self.text_scale = self._theme.clampTextScale(prefs.text_scale)
+            end
+            if prefs.icon_label_mode ~= nil then
+                self.icon_label_mode = (type(self._theme.normalizeIconLabelMode) == "function")
+                    and self._theme.normalizeIconLabelMode(prefs.icon_label_mode)
+                    or ((prefs.icon_label_mode == "icon_only") and "icon_only" or "icon_text")
             end
             local raw_refresh = prefs.shelf_full_refresh_every
             if raw_refresh == nil then
@@ -1573,6 +1579,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
         else
             self:_loadConfigAndPrefs()
         end
+        local icon_mode_changed = (prev_icon_mode ~= self.icon_label_mode)
         self:_computeGridLayout()
         if prev_page_size ~= self.grid_layout.page_size then
             self.ui_page = 1
@@ -1581,7 +1588,13 @@ function ShellCatalogIO.attach(EinkShell, deps)
         self.grid = nil
         self.pager_bar = nil
         self:_rebuildShelfUI()
-        if self.active_tab ~= "settings" then
+        if icon_mode_changed then
+            local ui_mgr = self:_getUIManager()
+            self.last_refresh_mode = "full"
+            if ui_mgr and type(ui_mgr.setDirty) == "function" then
+                ui_mgr:setDirty("all", "full")
+            end
+        elseif self.active_tab ~= "settings" then
             self:loadCurrentTab()
         else
             self:_setDirty("ui")

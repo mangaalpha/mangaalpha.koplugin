@@ -666,19 +666,23 @@ describe("ui.widgets grid layout, coalescer, StaticGrid, and EinkPagerBar", func
             on_next = function(p) events[#events + 1] = "next:" .. p end,
             on_jump = function(p, tp) events[#events + 1] = "jump:" .. p .. "/" .. tp end,
         }
+        assert.is_false(bar.first_button.enabled)
         assert.is_false(bar.prev_button.enabled)
         assert.is_true(bar.next_button.enabled)
+        assert.is_true(bar.last_button.enabled)
         assert.are.equal("第 1 / 5 页", bar.page_button.text)
-        assert.are.equal(2, #bar:getFocusRow())
+        assert.are.equal(3, #bar:getFocusRow())
 
         bar.next_button:onTap()
         bar.page_button:onTap()
         assert.are.same({ "next:2", "jump:1/5" }, events)
 
         bar:setPage(3, 5)
+        assert.is_true(bar.first_button.enabled)
         assert.is_true(bar.prev_button.enabled)
         assert.is_true(bar.next_button.enabled)
-        assert.are.equal(3, #bar:getFocusRow())
+        assert.is_true(bar.last_button.enabled)
+        assert.are.equal(5, #bar:getFocusRow())
 
         -- Single-page case: prev & next disabled, page_button still guarantees non-empty focus row
         bar:setPage(1, 1)

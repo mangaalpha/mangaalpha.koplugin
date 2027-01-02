@@ -53,6 +53,14 @@ local EinkShell = BaseWidget:extend{
 }
 
 EinkShell.TABS = { "home", "library", "collections", "readlists", "history", "settings" }
+EinkShell.TAB_ICONS = {
+    home = "home",
+    library = "library",
+    collections = "collections",
+    readlists = "readlists",
+    history = "history",
+    settings = "settings",
+}
 EinkShell.TAB_LABELS = {
     home = "首页",
     library = "书库",
@@ -244,6 +252,9 @@ function EinkShell:_loadConfigAndPrefs(restore_shelf_state)
 
     self.grid_density = (type(prefs.grid_density) == "string" and prefs.grid_density ~= "") and prefs.grid_density or "standard"
     self.text_scale = self._theme.clampTextScale(prefs.text_scale ~= nil and prefs.text_scale or 1.0)
+    self.icon_label_mode = (type(self._theme.normalizeIconLabelMode) == "function")
+        and self._theme.normalizeIconLabelMode(prefs.icon_label_mode)
+        or ((prefs.icon_label_mode == "icon_only") and "icon_only" or "icon_text")
     self.theme_mode = UIUtil.resolveConfigThemeMode(cfg, self.device_id, self._theme)
     if self._theme and type(self._theme.setThemeMode) == "function" then
         self._theme.setThemeMode(self.theme_mode, self:_getScreen())
@@ -509,6 +520,34 @@ function EinkShell:applyThemeMode(mode)
     if not self._closed then
         self:rebuild()
         self:_markDirty("full")
+    end
+    return norm
+end
+
+function EinkShell:setIconLabelMode(mode)
+    local norm = (self._theme and type(self._theme.normalizeIconLabelMode) == "function")
+        and self._theme.normalizeIconLabelMode(mode)
+        or ((mode == "icon_only") and "icon_only" or "icon_text")
+    self.icon_label_mode = norm
+    if self._storage
+        and type(self._storage.loadConfig) == "function"
+        and type(self._storage.ensureDeviceNode) == "function"
+        and type(self._storage.saveConfig) == "function" then
+        pcall(function()
+            local cfg = self._storage.loadConfig(self.storage_opts)
+            local node = self._storage.ensureDeviceNode(cfg, self.device_id)
+            node.device_prefs.icon_label_mode = norm
+            self._storage.saveConfig(cfg, self.storage_opts)
+        end)
+    end
+    if not self._closed and self.mode == "shelf" then
+        self:_computeGridLayout()
+        self:_rebuildShelfUI()
+        local ui_mgr = self:_getUIManager()
+        self.last_refresh_mode = "full"
+        if ui_mgr and type(ui_mgr.setDirty) == "function" then
+            ui_mgr:setDirty("all", "full")
+        end
     end
     return norm
 end
@@ -981,8 +1020,9 @@ function EinkShell:_computeGridLayout(explicit_chrome_h)
     local screen_w = metrics.width or metrics.w or 1072
     local screen_h = metrics.height or metrics.h or 1448
     local header_h = math.ceil(58 * dpi_scale * ts)
-    local pager_h = math.ceil(58 * dpi_scale * ts)
-    local tab_h = math.ceil(48 * dpi_scale * ts)
+    local pager_h = math.ceil(44 * dpi_scale * ts)
+    local tab_base_h = (self.icon_label_mode == "icon_only") and 44 or 58
+    local tab_h = math.ceil(tab_base_h * dpi_scale * ts)
     local banner_h = self.is_offline and math.ceil(48 * dpi_scale * ts) or 0
     local chrome_h = tonumber(explicit_chrome_h) or (header_h + pager_h + tab_h + banner_h)
     local content_h = math.max(160, screen_h - chrome_h)
@@ -1043,11 +1083,17 @@ function EinkShell:_buildPagerBar(screen_w)
         total_pages = self.total_pages,
         width = screen_w,
         text_scale = self.text_scale, screen = scr,
+        on_first = function()
+            self:jumpToPage(1)
+        end,
         on_prev = function()
             self:prevPage()
         end,
         on_next = function()
             self:nextPage()
+        end,
+        on_last = function()
+            self:jumpToPage(self.total_pages)
         end,
         on_jump = function()
             self:openJumpPageDialog()
@@ -1062,10 +1108,13 @@ function EinkShell:_buildTabBar(screen_w)
     local n_tabs = #EinkShell.TABS
     local base_w = math.max(48, math.floor(screen_w / n_tabs))
     local rem = math.max(0, screen_w - base_w * n_tabs)
-    local tab_font_size = 16
-    if type(self._theme.measureText) == "function" and type(self._theme.scaleFont) == "function" then
-        local max_inner = math.max(24, base_w - 8)
-        while tab_font_size > 12 do
+    local icon_mode = (type(self._theme.normalizeIconLabelMode) == "function")
+        and self._theme.normalizeIconLabelMode(self.icon_label_mode)
+        or ((self.icon_label_mode == "icon_only") and "icon_only" or "icon_text")
+    local tab_font_size = 12
+    if icon_mode ~= "icon_only" and type(self._theme.measureText) == "function" and type(self._theme.scaleFont) == "function" then
+        local max_inner = math.max(24, base_w - 6)
+        while tab_font_size > 10 do
             local fits = true
             local pt = self._theme.scaleFont(tab_font_size, ts)
             for i = 1, n_tabs do
@@ -1082,23 +1131,48 @@ function EinkShell:_buildTabBar(screen_w)
             tab_font_size = tab_font_size - 1
         end
     end
+    local TabCls = type(self._widgets) == "table" and type(self._widgets.MonoTabButton) == "table"
+        and self._widgets.MonoTabButton or nil
     local tab_buttons = {}
     for i = 1, n_tabs do
         local tab_id = EinkShell.TABS[i]
         local is_active = (self.active_tab == tab_id)
-        tab_buttons[i] = self._theme.MonoButton:new{
-            text = EinkShell.getTabLabel(tab_id),
-            selected = is_active,
-            active = is_active,
-            width = base_w + (i <= rem and 1 or 0),
-            font_size = tab_font_size,
-            padding_h = 2,
-            border = is_active and self._theme.BORDER_THICK or self._theme.BORDER_THIN,
-            text_scale = ts, screen = scr,
-            callback = function()
-                self:switchTab(tab_id)
-            end,
-        }
+        local lbl = EinkShell.getTabLabel(tab_id)
+        local w_i = base_w + (i <= rem and 1 or 0)
+        if TabCls then
+            tab_buttons[i] = TabCls:new{
+                id = tab_id,
+                icon_id = EinkShell.TAB_ICONS[tab_id] or tab_id,
+                label = lbl,
+                text = lbl,
+                icon_label_mode = icon_mode,
+                selected = is_active,
+                active = is_active,
+                width = w_i,
+                font_size = tab_font_size,
+                text_scale = ts,
+                screen = scr,
+                callback = function()
+                    self:switchTab(tab_id)
+                end,
+            }
+        else
+            tab_buttons[i] = self._theme.MonoButton:new{
+                text = (icon_mode == "icon_only") and "" or lbl,
+                label = lbl,
+                icon_id = EinkShell.TAB_ICONS[tab_id] or tab_id,
+                selected = is_active,
+                active = is_active,
+                width = w_i,
+                font_size = tab_font_size,
+                padding_h = 2,
+                border = is_active and self._theme.BORDER_THICK or self._theme.BORDER_THIN,
+                text_scale = ts, screen = scr,
+                callback = function()
+                    self:switchTab(tab_id)
+                end,
+            }
+        end
     end
     self._tab_buttons = tab_buttons
     return H.buildHorizontalGroup(tab_buttons), tab_buttons
@@ -1455,6 +1529,10 @@ function EinkShell:exitBookshelf(exit_opts)
     self._closed = true
 
     self:_teardownResources()
+    local Icons = H.safeRequire("ui/icons")
+    if type(Icons) == "table" and type(Icons.freeAll) == "function" then
+        pcall(Icons.freeAll)
+    end
     self:_notifyPluginShellClosed()
 
     local ui_mgr = self:_getUIManager()

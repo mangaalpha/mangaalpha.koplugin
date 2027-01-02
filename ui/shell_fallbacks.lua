@@ -238,9 +238,20 @@ end
 
 local FallbackTheme = {
     RADIUS = 0,
+    SUBTLE_RADIUS = 4,
+    PILL_RADIUS = 10,
+    ACTIVE_BAR_H = 3,
+    DEFAULT_ICON_LABEL_MODE = "icon_text",
     BORDER_THIN = 1,
     BORDER_THICK = 2,
 }
+
+function FallbackTheme.normalizeIconLabelMode(mode)
+    if mode == "icon_only" or mode == "icon_text" then
+        return mode
+    end
+    return "icon_text"
+end
 
 function FallbackTheme.clampTextScale(s)
     local n = tonumber(s) or 1.0

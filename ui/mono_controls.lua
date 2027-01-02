@@ -150,6 +150,11 @@ end
 local function buildMonoButton(Theme)
     local MonoButton = Theme.BaseWidget:extend{
         text = "",
+        icon_id = nil,
+        icon_size = nil,
+        corner_radius = nil,
+        bg_token = nil,
+        border_token = nil,
         selected = false,
         enabled = true,
         width = nil,
@@ -174,9 +179,14 @@ local function buildMonoButton(Theme)
             return Theme.surface(scr), Theme.ink(scr)
         elseif self.selected == true then
             return Theme.accentBg(scr), Theme.accentInk(scr)
-        else
-            return Theme.surface(scr), Theme.ink(scr)
+        elseif type(self.bg_token) == "string" and type(Theme.resolvePaletteTokens) == "function" then
+            local tokens = Theme.resolvePaletteTokens(scr)
+            local tok_bg = tokens and tokens[self.bg_token]
+            if type(tok_bg) ~= "nil" then
+                return tok_bg, Theme.ink(scr)
+            end
         end
+        return Theme.surface(scr), Theme.ink(scr)
     end
 
     function MonoButton:init()
@@ -221,11 +231,17 @@ local function buildMonoButton(Theme)
 
     function MonoButton:_recomputeSize()
         local pt = Theme.scaleFont(self.font_size or 16, self.text_scale)
-        local tw, th = Theme.measureText(self.text, pt, self.bold)
+        local raw_text = tostring(self.text or "")
+        local tw, th = Theme.measureText(raw_text, pt, self.bold)
+        local has_icon = type(self.icon_id) == "string" and self.icon_id ~= ""
+        local icon_sz = has_icon and math.max(12, math.floor(tonumber(self.icon_size) or (pt + 2))) or 0
+        local icon_extra_w = 0
+        if has_icon then
+            icon_extra_w = (raw_text ~= "") and (icon_sz + 5) or icon_sz
+        end
         local lines = 1
         if self.multiline == true then
             local max_lines = math.max(1, math.floor(tonumber(self.max_lines) or 2))
-            local raw_text = tostring(self.text or "")
             local explicit_lines = 1
             for _nl in raw_text:gmatch("\n") do
                 explicit_lines = explicit_lines + 1
@@ -244,8 +260,9 @@ local function buildMonoButton(Theme)
             end
             lines = math.min(max_lines, math.max(1, explicit_lines, wrap_lines))
         end
-        local content_h = (lines > 1) and math.ceil(th * lines * 1.18) or th
-        local w = self.width or (tw + 2 * self.padding_h + 2 * self.border)
+        local content_h = (lines > 1) and math.ceil(th * lines * 1.18) or math.max(th, icon_sz)
+        local content_w = (raw_text ~= "") and (tw + icon_extra_w) or icon_extra_w
+        local w = self.width or (content_w + 2 * self.padding_h + 2 * self.border)
         local h = self.height or (content_h + 2 * self.padding_v + 2 * self.border)
         self._size = Theme.newGeom(0, 0, math.max(24, math.floor(w)), math.max(24, math.floor(h)))
         if not self.dimen then
@@ -335,10 +352,29 @@ local function buildMonoButton(Theme)
         self.fg = fg
         local ink = Theme.ink(scr)
         local accent_ink = Theme.accentInk(scr)
+        local border_color = ink
+        if type(self.border_token) == "string" and not self.focused and not self.selected
+            and type(Theme.resolvePaletteTokens) == "function" then
+            local tokens = Theme.resolvePaletteTokens(scr)
+            if tokens and type(tokens[self.border_token]) ~= "nil" then
+                border_color = tokens[self.border_token]
+            end
+        end
 
-        Theme.paintRect(bb, rx, ry, sz.w, sz.h, bg)
+        local cr = math.max(0, math.floor(tonumber(self.corner_radius) or 0))
+        if cr > 0 and type(Theme.paintRoundedRect) == "function" then
+            Theme.paintRoundedRect(bb, rx, ry, sz.w, sz.h, cr, bg)
+        else
+            Theme.paintRect(bb, rx, ry, sz.w, sz.h, bg)
+        end
         local bw = self.focused and Theme.BORDER_THICK or self.border
-        Theme.paintBorder(bb, rx, ry, sz.w, sz.h, bw, ink)
+        if bw > 0 then
+            if cr > 0 and type(Theme.paintRoundedBorder) == "function" then
+                Theme.paintRoundedBorder(bb, rx, ry, sz.w, sz.h, cr, border_color, bw)
+            else
+                Theme.paintBorder(bb, rx, ry, sz.w, sz.h, bw, border_color)
+            end
+        end
         if self.focused and self.selected and sz.w > 8 and sz.h > 8 then
             Theme.paintBorder(bb, rx + 2, ry + 2, sz.w - 4, sz.h - 4, Theme.BORDER_THIN, accent_ink)
         end
@@ -347,13 +383,48 @@ local function buildMonoButton(Theme)
         local pad_x = (bw > 0) and (bw + 2) or 0
         local inner_w = math.max(1, sz.w - 2 * pad_x)
         local inner_h = math.max(1, sz.h - 2 * bw)
-        Theme.paintText(bb, rx + pad_x, ry + bw, inner_w, inner_h, self.text, pt, {
-            fg = fg,
-            bg = bg,
-            bold = self.bold,
-            align = self.align or "center",
-            multiline = self.multiline == true,
-        })
+        local has_icon = type(self.icon_id) == "string" and self.icon_id ~= ""
+        if has_icon then
+            local Icons = Theme.safeRequire("ui.icons") or Theme.safeRequire("ui/icons")
+            local icon_sz = math.min(
+                math.max(12, math.floor(tonumber(self.icon_size) or (pt + 2))),
+                math.max(12, inner_h - 4),
+                math.max(12, inner_w - 2)
+            )
+            local raw_text = tostring(self.text or "")
+            local iy = ry + bw + math.floor((inner_h - icon_sz) / 2)
+            if raw_text == "" then
+                local ix = rx + pad_x + math.floor((inner_w - icon_sz) / 2)
+                if type(Icons) == "table" and type(Icons.paint) == "function" then
+                    Icons.paint(bb, self.icon_id, ix, iy, icon_sz, fg, bg)
+                end
+            else
+                local gap = 4
+                local tw = Theme.measureText(raw_text, pt, self.bold)
+                local text_w = math.max(1, inner_w - icon_sz - gap)
+                local draw_tw = math.min(tw, text_w)
+                local total_w = icon_sz + gap + draw_tw
+                local start_x = rx + pad_x + math.max(0, math.floor((inner_w - total_w) / 2))
+                if type(Icons) == "table" and type(Icons.paint) == "function" then
+                    Icons.paint(bb, self.icon_id, start_x, iy, icon_sz, fg, bg)
+                end
+                Theme.paintText(bb, start_x + icon_sz + gap, ry + bw, text_w, inner_h, raw_text, pt, {
+                    fg = fg,
+                    bg = bg,
+                    bold = self.bold,
+                    align = "left",
+                    multiline = self.multiline == true,
+                })
+            end
+        else
+            Theme.paintText(bb, rx + pad_x, ry + bw, inner_w, inner_h, self.text, pt, {
+                fg = fg,
+                bg = bg,
+                bold = self.bold,
+                align = self.align or "center",
+                multiline = self.multiline == true,
+            })
+        end
     end
 
     return MonoButton
@@ -1106,6 +1177,7 @@ local function buildMonoDivider(Theme)
     local MonoDivider = Theme.BaseWidget:extend{
         width = 100,
         thickness = Theme.BORDER_THIN,
+        subtle = false,
         screen = nil,
         radius = Theme.RADIUS,
         is_focusable = false,
@@ -1116,7 +1188,9 @@ local function buildMonoDivider(Theme)
         self.radius = Theme.RADIUS
         self.thickness = math.max(1, math.floor(tonumber(self.thickness) or Theme.BORDER_THIN))
         self.width = math.max(1, math.floor(tonumber(self.width) or 100))
-        self.fg = Theme.ink(self.screen)
+        local col = (self.subtle == true and type(Theme.resolvePaletteTokens) == "function")
+            and Theme.resolvePaletteTokens(self.screen).divider or Theme.ink(self.screen)
+        self.fg = col
         self._size = Theme.newGeom(0, 0, self.width, self.thickness)
         self.dimen = self._size:copy()
     end
@@ -1128,10 +1202,11 @@ local function buildMonoDivider(Theme)
     function MonoDivider:paintTo(bb, x, y)
         local rx = math.floor(x or 0)
         local ry = math.floor(y or 0)
-        local ink = Theme.ink(self.screen)
-        self.fg = ink
+        local col = (self.subtle == true and type(Theme.resolvePaletteTokens) == "function")
+            and Theme.resolvePaletteTokens(self.screen).divider or Theme.ink(self.screen)
+        self.fg = col
         self.dimen = Theme.newGeom(rx, ry, self.width, self.thickness)
-        Theme.paintRect(bb, rx, ry, self.width, self.thickness, ink)
+        Theme.paintRect(bb, rx, ry, self.width, self.thickness, col)
     end
 
     return MonoDivider

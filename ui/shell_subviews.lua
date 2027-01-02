@@ -195,6 +195,32 @@ function ShellSubviews.attach(EinkShell, deps)
             and self._theme.lineHeight(pt, true)
             or math.ceil(pt * 1.4)
         local h = math.max(40, math.floor(42 * ts + 0.5), lh + 12)
+        local scr = self:_getScreen()
+        local search_label = _("搜索")
+        local search_btn = self._theme.MonoButton:new{
+            id = "search",
+            icon_id = "search",
+            text = search_label,
+            full_label = search_label,
+            compact_label = "",
+            corner_radius = self._theme.PILL_RADIUS or 10,
+            bg_token = "surface_tint",
+            border_token = "border_subtle",
+            font_size = 13,
+            padding_h = math.floor(8 * ts + 0.5),
+            padding_v = math.floor(2 * ts + 0.5),
+            border = self._theme.BORDER_THIN,
+            text_scale = ts,
+            screen = scr,
+            callback = function()
+                self:openSearchDialog()
+            end,
+        }
+        self._search_button = search_btn
+        self.search_button = search_btn
+
+        -- KO-P04: Always display explicit frontlight button when Device:hasFrontlight() is true
+        -- regardless of icon_label_mode (icon_text / icon_only).
         local fl_btn = nil
         if type(self._hasFrontlight) == "function" and self:_hasFrontlight() then
             local full_label = "☀ " .. _("亮度")
@@ -203,12 +229,13 @@ function ShellSubviews.attach(EinkShell, deps)
                 text = full_label,
                 full_label = full_label,
                 compact_label = "☀",
+                corner_radius = self._theme.SUBTLE_RADIUS or 4,
                 font_size = 13,
                 padding_h = math.floor(8 * ts + 0.5),
                 padding_v = math.floor(2 * ts + 0.5),
                 border = self._theme.BORDER_THIN,
                 text_scale = ts,
-                screen = self:_getScreen(),
+                screen = scr,
                 callback = function()
                     self:triggerFrontlightDialog()
                 end,
@@ -220,9 +247,10 @@ function ShellSubviews.attach(EinkShell, deps)
             width = screen_w,
             height = h,
             text_scale = ts,
+            search_button = search_btn,
             frontlight_button = fl_btn,
             theme = self._theme,
-            screen = self:_getScreen(),
+            screen = scr,
             get_screen = function() return self:_getScreen() end,
             get_texts = function()
                 return self:_formatStatusTime(), self:_formatStatusRight()
@@ -436,6 +464,7 @@ function ShellSubviews.attach(EinkShell, deps)
                     self:setRemoteControlEnabled(val)
                 elseif key == "grid_density"
                     or key == "text_scale"
+                    or key == "icon_label_mode"
                     or key == "auto_full_refresh_pages"
                     or key == "shelf_full_refresh_every"
                 then

@@ -308,15 +308,16 @@ describe("Wave V2-2 Track 2B: night polarity, zero-copy detail cover, remote con
                 assert.are.equal(c.mode, Theme.getThemeMode())
                 assert.are.equal(c.surface, shell[1].background)
 
+                local tokens = Theme.resolvePaletteTokens(screen)
                 local bb = makeRecordingBlitbuffer(1072, 1448)
                 shell:paintTo(bb, 0, 0)
-                -- First rect is full-screen canvas background; next two are StatusBar bg & divider.
+                -- First rect is full-screen canvas background; next two are StatusBar subtle bg & 1px gray divider.
                 assert.are.equal(c.surface, bb.rects[1].color)
-                assert.are.equal(c.surface, bb.rects[2].color)
-                assert.are.equal(c.ink, bb.rects[3].color)
+                assert.are.equal(tokens.surface_subtle, bb.rects[2].color)
+                assert.are.equal(tokens.divider, bb.rects[3].color)
                 assert.is_true(#bb.texts >= 2)
-                assert.are.equal(c.ink, bb.texts[1].fg)
-                assert.are.equal(c.surface, bb.texts[1].bg)
+                assert.are.equal(tokens.ink, bb.texts[1].fg)
+                assert.are.equal(tokens.surface_subtle, bb.texts[1].bg)
                 shell:onCloseWidget()
             end
         end)

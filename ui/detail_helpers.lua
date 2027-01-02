@@ -687,6 +687,10 @@ function Util.normalizeBook(raw_book, fallback_series_id, theme)
         media.pagesCount or media.pages_count or raw_book.pages_count or raw_book.pagesCount
     ) or 0
     local local_state = raw_book.local_state or "none"
+    local is_virtual = (raw_book.virtualChapter == true) or (raw_book.virtual_chapter == true)
+    local parent_book_id = raw_book.parentBookId or raw_book.parent_book_id
+    local pack_chapter_index = tonumber(raw_book.packChapterIndex or raw_book.pack_chapter_index)
+    local pack_chapter_count = tonumber(raw_book.packChapterCount or raw_book.pack_chapter_count)
 
     local item = {
         id = id,
@@ -699,6 +703,11 @@ function Util.normalizeBook(raw_book, fallback_series_id, theme)
         pages_count = pages_count,
         read_progress = rp,
         local_state = local_state,
+        virtualChapter = is_virtual or nil,
+        virtual_chapter = is_virtual,
+        parent_book_id = parent_book_id ~= nil and tostring(parent_book_id) or nil,
+        pack_chapter_index = pack_chapter_index,
+        pack_chapter_count = pack_chapter_count,
         raw = raw_book,
     }
     if theme and type(theme.formatItemBadge) == "function" then
@@ -761,22 +770,28 @@ function Fallback.formatItemBadge(item)
     local rp = item.read_progress or item.readProgress
     local pages = tonumber(item.pages_count) or 0
     local profile = type(item.media_profile) == "string" and item.media_profile:upper() or ""
+    local base = ""
     if type(rp) == "table" and rp.completed == true then
-        return profile == "EPUB" and _("EPUB · 已读") or _("已读")
-    end
-    if type(rp) == "table" and tonumber(rp.page) and tonumber(rp.page) > 0 then
+        base = profile == "EPUB" and _("EPUB · 已读") or _("已读")
+    elseif type(rp) == "table" and tonumber(rp.page) and tonumber(rp.page) > 0 then
         if pages > 0 then
-            return string.format("%d/%d", math.floor(tonumber(rp.page)), math.floor(pages))
+            base = string.format("%d/%d", math.floor(tonumber(rp.page)), math.floor(pages))
+        else
+            base = string.format("P.%d", math.floor(tonumber(rp.page)))
         end
-        return string.format("P.%d", math.floor(tonumber(rp.page)))
+    elseif profile == "EPUB" then
+        base = "EPUB"
+    elseif pages > 0 then
+        base = string.format("%dP", math.floor(pages))
     end
-    if profile == "EPUB" then
-        return "EPUB"
+    local is_virtual = (item.virtualChapter == true)
+        or (item.virtual_chapter == true)
+        or (type(item.raw) == "table" and (item.raw.virtualChapter == true or item.raw.virtual_chapter == true))
+    if is_virtual then
+        local tag = _("[合集]")
+        return (base ~= "") and (tag .. " " .. base) or tag
     end
-    if pages > 0 then
-        return string.format("%dP", math.floor(pages))
-    end
-    return ""
+    return base
 end
 
 local function makeSimpleWidgetClass(kind)
@@ -1046,6 +1061,10 @@ function Util.resolveTheme(injected)
     local white = type(mod.WHITE) ~= "nil" and mod.WHITE or "#FFFFFF"
     return {
         RADIUS = mod.RADIUS ~= nil and mod.RADIUS or 0,
+        SUBTLE_RADIUS = mod.SUBTLE_RADIUS ~= nil and mod.SUBTLE_RADIUS or 4,
+        PILL_RADIUS = mod.PILL_RADIUS ~= nil and mod.PILL_RADIUS or 10,
+        ACTIVE_BAR_H = mod.ACTIVE_BAR_H ~= nil and mod.ACTIVE_BAR_H or 3,
+        DEFAULT_ICON_LABEL_MODE = mod.DEFAULT_ICON_LABEL_MODE or "icon_text",
         BORDER_THIN = mod.BORDER_THIN ~= nil and mod.BORDER_THIN or 1,
         BORDER_THICK = mod.BORDER_THICK ~= nil and mod.BORDER_THICK or 2,
         BLACK = black,
@@ -1057,11 +1076,13 @@ function Util.resolveTheme(injected)
         getScreenMetrics = type(mod.getScreenMetrics) == "function" and mod.getScreenMetrics or Fallback.getScreenMetrics,
         formatItemBadge = type(mod.formatItemBadge) == "function" and mod.formatItemBadge or Fallback.formatItemBadge,
         normalizeThemeMode = type(mod.normalizeThemeMode) == "function" and mod.normalizeThemeMode or nil,
+        normalizeIconLabelMode = type(mod.normalizeIconLabelMode) == "function" and mod.normalizeIconLabelMode or nil,
         setThemeMode = type(mod.setThemeMode) == "function" and mod.setThemeMode or nil,
         getThemeMode = type(mod.getThemeMode) == "function" and mod.getThemeMode or nil,
         isHostNightMode = type(mod.isHostNightMode) == "function" and mod.isHostNightMode or nil,
         resolvePolarity = type(mod.resolvePolarity) == "function" and mod.resolvePolarity or nil,
         getPolarity = type(mod.getPolarity) == "function" and mod.getPolarity or nil,
+        resolvePaletteTokens = type(mod.resolvePaletteTokens) == "function" and mod.resolvePaletteTokens or nil,
         surface = type(mod.surface) == "function" and mod.surface or function() return white end,
         ink = type(mod.ink) == "function" and mod.ink or function() return black end,
         accentBg = type(mod.accentBg) == "function" and mod.accentBg or function() return black end,
@@ -1070,12 +1091,18 @@ function Util.resolveTheme(injected)
             and mod.applyMediaInvertCompensation or nil,
         paintRect = type(mod.paintRect) == "function" and mod.paintRect or nil,
         paintBorder = type(mod.paintBorder) == "function" and mod.paintBorder or nil,
+        paintSubtleDivider = type(mod.paintSubtleDivider) == "function" and mod.paintSubtleDivider or nil,
+        paintRoundedRect = type(mod.paintRoundedRect) == "function" and mod.paintRoundedRect or nil,
+        paintRoundedBorder = type(mod.paintRoundedBorder) == "function" and mod.paintRoundedBorder or nil,
+        paintActiveIndicatorBar = type(mod.paintActiveIndicatorBar) == "function"
+            and mod.paintActiveIndicatorBar or nil,
         paintText = type(mod.paintText) == "function" and mod.paintText or nil,
         getMethod = type(mod.getMethod) == "function" and mod.getMethod or Util.getMethod,
         MonoButton = type(mod.MonoButton) == "table" and mod.MonoButton or Fallback.MonoButton,
         MonoChip = type(mod.MonoChip) == "table" and mod.MonoChip or Fallback.MonoChip,
         MonoToggleRow = type(mod.MonoToggleRow) == "table" and mod.MonoToggleRow or Fallback.MonoToggleRow,
         MonoHeader = type(mod.MonoHeader) == "table" and mod.MonoHeader or Fallback.MonoHeader,
+        MonoDivider = type(mod.MonoDivider) == "table" and mod.MonoDivider or nil,
     }
 end
 
@@ -1279,18 +1306,21 @@ function Util.buildRootTree(view, prebuilt_header_frame)
         }
     end
 
+    local tokens = (type(theme.resolvePaletteTokens) == "function")
+        and theme.resolvePaletteTokens(view.screen) or nil
+    local divider_color = (tokens and type(tokens.divider) ~= "nil") and tokens.divider or ink
     local root_group = VerticalGroup:new{ align = "left" }
     root_group[#root_group + 1] = header_frame
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
-            background = ink,
+            background = divider_color,
             dimen = { w = metrics.w, h = theme.BORDER_THIN },
         }
     end
     root_group[#root_group + 1] = view.grid
     if LineWidget then
         root_group[#root_group + 1] = LineWidget:new{
-            background = ink,
+            background = divider_color,
             dimen = { w = metrics.w, h = theme.BORDER_THIN },
         }
     end
@@ -1315,6 +1345,7 @@ local StatusBarWidget = resolveFocusManagerBase():extend{
     left_text = "",
     right_text = "",
     get_texts = nil,
+    search_button = nil,
     frontlight_button = nil,
     theme = nil,
     screen = nil,
@@ -1334,7 +1365,8 @@ function StatusBarWidget:init()
         self._size = { x = 0, y = 0, w = self.width, h = self.height }
         self.dimen = { x = 0, y = 0, w = self.width, h = self.height }
     end
-    if type(self.frontlight_button) == "table" and theme and type(theme.bindTapHoldGestures) == "function" then
+    if (type(self.frontlight_button) == "table" or type(self.search_button) == "table")
+        and theme and type(theme.bindTapHoldGestures) == "function" then
         theme.bindTapHoldGestures(self)
     end
     self:refreshTexts()
@@ -1356,21 +1388,18 @@ function StatusBarWidget:getSize()
 end
 
 function StatusBarWidget:getFocusRow()
-    local btn = self.frontlight_button
-    if type(btn) == "table" and btn.enabled ~= false then
-        return { btn }
+    local row = {}
+    if type(self.search_button) == "table" and self.search_button.enabled ~= false then
+        row[#row + 1] = self.search_button
     end
-    return {}
+    if type(self.frontlight_button) == "table" and self.frontlight_button.enabled ~= false then
+        row[#row + 1] = self.frontlight_button
+    end
+    return row
 end
 
-function StatusBarWidget:onTap(ges, maybe_ges)
-    local btn = self.frontlight_button
-    if type(btn) ~= "table" or btn.enabled == false then
-        return false
-    end
-    local ev = (type(maybe_ges) == "table" and type(maybe_ges.pos) == "table") and maybe_ges
-        or ((type(ges) == "table" and type(ges.pos) == "table") and ges or nil)
-    if type(ev) ~= "table" or type(ev.pos) ~= "table" or type(btn.dimen) ~= "table" then
+local function hitTestStatusButton(btn, ev)
+    if type(btn) ~= "table" or btn.enabled == false or type(btn.dimen) ~= "table" then
         return false
     end
     local d = btn.dimen
@@ -1386,6 +1415,21 @@ function StatusBarWidget:onTap(ges, maybe_ges)
     return false
 end
 
+function StatusBarWidget:onTap(ges, maybe_ges)
+    local ev = (type(maybe_ges) == "table" and type(maybe_ges.pos) == "table") and maybe_ges
+        or ((type(ges) == "table" and type(ges.pos) == "table") and ges or nil)
+    if type(ev) ~= "table" or type(ev.pos) ~= "table" then
+        return false
+    end
+    if hitTestStatusButton(self.frontlight_button, ev) then
+        return true
+    end
+    if hitTestStatusButton(self.search_button, ev) then
+        return true
+    end
+    return false
+end
+
 function StatusBarWidget:onTapSelect(arg, ges)
     return self:onTap(ges or arg)
 end
@@ -1396,6 +1440,18 @@ local function estimateStatusTextWidth(theme, text, pt, bold)
         return tonumber(tw) or (#tostring(text or "") * math.ceil(pt * 0.6))
     end
     return #tostring(text or "") * math.ceil(pt * 0.6)
+end
+
+local function measureStatusButton(btn, label_text, avail_h, scr, fallback_w)
+    btn.text = label_text
+    btn.width = nil
+    btn.height = avail_h
+    btn.screen = scr
+    if type(btn._recomputeSize) == "function" then
+        btn:_recomputeSize()
+    end
+    local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = fallback_w, h = avail_h }
+    return bsz.w, math.min(avail_h, bsz.h)
 end
 
 function StatusBarWidget:paintTo(bb, x, y)
@@ -1415,62 +1471,95 @@ function StatusBarWidget:paintTo(bb, x, y)
     end
     local scr = type(self.get_screen) == "function" and self.get_screen() or self.screen
     local surface, ink = Util.resolvePalette(theme, scr)
+    local tokens = type(theme.resolvePaletteTokens) == "function" and theme.resolvePaletteTokens(scr) or nil
+    local bar_bg = (tokens and type(tokens.surface_subtle) ~= "nil") and tokens.surface_subtle or surface
+    local divider_col = (tokens and type(tokens.divider) ~= "nil") and tokens.divider or ink
+    local right_fg = (tokens and type(tokens.ink_secondary) ~= "nil") and tokens.ink_secondary or ink
     local border_thin = theme.BORDER_THIN or 1
     if type(theme.paintRect) == "function" then
-        theme.paintRect(bb, rx, ry, w, h, surface)
-        theme.paintRect(bb, rx, ry + h - border_thin, w, border_thin, ink)
+        theme.paintRect(bb, rx, ry, w, h, bar_bg)
+        theme.paintRect(bb, rx, ry + h - border_thin, w, border_thin, divider_col)
     end
     local ts = self.text_scale or 1.0
     local pad_x = math.floor(14 * ts + 0.5)
     local inner_w = math.max(20, w - 2 * pad_x)
     local pt = type(theme.scaleFont) == "function" and theme.scaleFont(14, ts) or 14
 
-    local btn = self.frontlight_button
-    local btn_w, btn_h, btn_x, btn_y = 0, 0, nil, nil
-    local text_area_w = inner_w
+    local fl_btn = self.frontlight_button
+    local srch_btn = self.search_button
+    local has_fl = type(fl_btn) == "table" and type(fl_btn.paintTo) == "function"
+    local has_srch = type(srch_btn) == "table" and type(srch_btn.paintTo) == "function"
+    local avail_h = math.max(24, h - border_thin - 6)
     local gap = math.max(8, math.floor(10 * ts + 0.5))
+    local btn_gap = math.max(6, math.floor(8 * ts + 0.5))
+    local left_tw = estimateStatusTextWidth(theme, self.left_text, pt, true)
+    local right_tw = estimateStatusTextWidth(theme, self.right_text, pt, false)
 
-    if type(btn) == "table" and type(btn.paintTo) == "function" then
-        local left_tw = estimateStatusTextWidth(theme, self.left_text, pt, true)
-        local right_tw = estimateStatusTextWidth(theme, self.right_text, pt, false)
-        local avail_h = math.max(24, h - border_thin - 6)
-        local full_lbl = type(btn.full_label) == "string" and btn.full_label or btn.text
-        local compact_lbl = type(btn.compact_label) == "string" and btn.compact_label or nil
-
-        btn.text = full_lbl
-        btn.width = nil
-        btn.height = avail_h
-        btn.screen = scr
-        if type(btn._recomputeSize) == "function" then
-            btn:_recomputeSize()
-        end
-        local bsz = type(btn.getSize) == "function" and btn:getSize() or { w = 72, h = avail_h }
-        btn_w = bsz.w
-        btn_h = math.min(avail_h, bsz.h)
-        if compact_lbl and (left_tw + gap + right_tw + gap + btn_w) > inner_w then
-            btn.text = compact_lbl
-            btn.width = nil
-            btn.height = avail_h
-            if type(btn._recomputeSize) == "function" then
-                btn:_recomputeSize()
-            end
-            bsz = type(btn.getSize) == "function" and btn:getSize() or { w = 36, h = avail_h }
-            btn_w = bsz.w
-            btn_h = math.min(avail_h, bsz.h)
-        end
-        btn_w = math.min(btn_w, math.max(28, math.floor(inner_w * 0.45)))
-        btn.width = btn_w
-        btn.height = btn_h
-        if type(btn._recomputeSize) == "function" then
-            btn:_recomputeSize()
-        end
-        btn_x = rx + w - pad_x - btn_w
-        btn_y = ry + math.max(2, math.floor((h - border_thin - btn_h) / 2))
-        text_area_w = math.max(20, (btn_x - gap) - (rx + pad_x))
+    local fl_w, fl_h = 0, 0
+    local srch_w, srch_h = 0, 0
+    if has_fl then
+        local full_fl = type(fl_btn.full_label) == "string" and fl_btn.full_label or fl_btn.text
+        fl_w, fl_h = measureStatusButton(fl_btn, full_fl, avail_h, scr, 72)
+    end
+    if has_srch then
+        local full_srch = type(srch_btn.full_label) == "string" and srch_btn.full_label or srch_btn.text
+        srch_w, srch_h = measureStatusButton(srch_btn, full_srch, avail_h, scr, 72)
     end
 
+    local function totalButtonsWidth()
+        local bw = 0
+        if has_fl then bw = bw + fl_w end
+        if has_srch then bw = bw + srch_w end
+        if has_fl and has_srch then bw = bw + btn_gap end
+        return bw
+    end
+
+    -- Narrow-screen degradation priority (KO-P04):
+    -- 1) First collapse search capsule to icon-only while preserving full frontlight label;
+    -- 2) Only if still tight, degrade frontlight label to compact "☀".
+    if has_srch and (left_tw + gap + right_tw + gap + totalButtonsWidth()) > inner_w then
+        local compact_srch = type(srch_btn.compact_label) == "string" and srch_btn.compact_label or ""
+        srch_w, srch_h = measureStatusButton(srch_btn, compact_srch, avail_h, scr, 32)
+    end
+    if has_fl and (left_tw + gap + right_tw + gap + totalButtonsWidth()) > inner_w then
+        local compact_fl = type(fl_btn.compact_label) == "string" and fl_btn.compact_label or nil
+        if compact_fl then
+            fl_w, fl_h = measureStatusButton(fl_btn, compact_fl, avail_h, scr, 36)
+        end
+    end
+
+    local right_cursor = rx + w - pad_x
+    local fl_x, fl_y = nil, nil
+    if has_fl then
+        fl_w = math.min(fl_w, math.max(28, math.floor(inner_w * 0.45)))
+        fl_btn.width = fl_w
+        fl_btn.height = fl_h
+        if type(fl_btn._recomputeSize) == "function" then
+            fl_btn:_recomputeSize()
+        end
+        fl_x = right_cursor - fl_w
+        fl_y = ry + math.max(2, math.floor((h - border_thin - fl_h) / 2))
+        right_cursor = fl_x - btn_gap
+    end
+
+    local srch_x, srch_y = nil, nil
+    if has_srch then
+        local srch_max_w = math.max(28, math.floor(inner_w * (has_fl and 0.34 or 0.45)))
+        srch_w = math.min(srch_w, srch_max_w)
+        srch_btn.width = srch_w
+        srch_btn.height = srch_h
+        if type(srch_btn._recomputeSize) == "function" then
+            srch_btn:_recomputeSize()
+        end
+        srch_x = right_cursor - srch_w
+        srch_y = ry + math.max(2, math.floor((h - border_thin - srch_h) / 2))
+        right_cursor = srch_x - gap
+    elseif has_fl then
+        right_cursor = fl_x - gap
+    end
+
+    local text_area_w = math.max(20, right_cursor - (rx + pad_x))
     if type(theme.paintText) == "function" then
-        local left_tw = estimateStatusTextWidth(theme, self.left_text, pt, true)
         local left_w = math.min(
             math.floor(text_area_w * 0.45),
             math.max(math.ceil(left_tw) + math.floor(8 * ts + 0.5), math.floor(48 * ts + 0.5))
@@ -1478,19 +1567,27 @@ function StatusBarWidget:paintTo(bb, x, y)
         left_w = math.min(left_w, math.max(12, text_area_w - 12))
         local right_w = math.max(0, text_area_w - left_w)
         theme.paintText(bb, rx + pad_x, ry, left_w, h - border_thin, self.left_text, pt, {
-            fg = ink, bg = surface, bold = true, align = "left",
+            fg = ink, bg = bar_bg, bold = true, align = "left",
         })
         theme.paintText(bb, rx + pad_x + left_w, ry, right_w, h - border_thin, self.right_text, pt, {
-            fg = ink, bg = surface, bold = false, align = "right",
+            fg = right_fg, bg = bar_bg, bold = false, align = "right",
         })
     end
 
-    if type(btn) == "table" and btn_x ~= nil and type(btn.paintTo) == "function" then
-        btn:paintTo(bb, btn_x, btn_y)
-        if not btn.dimen or btn.dimen.x ~= btn_x or btn.dimen.y ~= btn_y then
-            btn.dimen = (type(theme.newGeom) == "function")
-                and theme.newGeom(btn_x, btn_y, btn_w, btn_h)
-                or { x = btn_x, y = btn_y, w = btn_w, h = btn_h }
+    if has_srch and srch_x ~= nil then
+        srch_btn:paintTo(bb, srch_x, srch_y)
+        if not srch_btn.dimen or srch_btn.dimen.x ~= srch_x or srch_btn.dimen.y ~= srch_y then
+            srch_btn.dimen = (type(theme.newGeom) == "function")
+                and theme.newGeom(srch_x, srch_y, srch_w, srch_h)
+                or { x = srch_x, y = srch_y, w = srch_w, h = srch_h }
+        end
+    end
+    if has_fl and fl_x ~= nil then
+        fl_btn:paintTo(bb, fl_x, fl_y)
+        if not fl_btn.dimen or fl_btn.dimen.x ~= fl_x or fl_btn.dimen.y ~= fl_y then
+            fl_btn.dimen = (type(theme.newGeom) == "function")
+                and theme.newGeom(fl_x, fl_y, fl_w, fl_h)
+                or { x = fl_x, y = fl_y, w = fl_w, h = fl_h }
         end
     end
 end

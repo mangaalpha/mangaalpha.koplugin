@@ -103,6 +103,11 @@ SettingsView.THEME_MODE_OPTIONS = {
     { key = "dark", label = "黑夜" },
 }
 
+SettingsView.ICON_LABEL_MODE_OPTIONS = {
+    { key = "icon_text", label = "图标+文字" },
+    { key = "icon_only", label = "仅图标" },
+}
+
 SettingsView.OFFLOAD_MODE_OPTIONS = {
     { key = "auto", label = "自动" },
     { key = "crisp_bw", label = "锐利黑白" },
@@ -484,6 +489,9 @@ function SettingsView:_extractDevicePrefs(cfg)
         raw_theme = raw_display.theme_mode
     end
     prefs.theme_mode = self.theme.normalizeThemeMode(raw_theme)
+    prefs.icon_label_mode = (type(self.theme.normalizeIconLabelMode) == "function")
+        and self.theme.normalizeIconLabelMode(raw.icon_label_mode)
+        or ((raw.icon_label_mode == "icon_only") and "icon_only" or "icon_text")
     local raw_offload = raw.server_offload
     if raw_offload == nil and type(node) == "table" and type(node.server_offload) == "table"
         and next(node.server_offload) ~= nil then

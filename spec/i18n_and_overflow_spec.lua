@@ -574,6 +574,7 @@ describe("SettingsView D3 Display alignment & 4D offload controls", function()
         end
         assert.are.same({
             "display_theme_mode",
+            "display_icon_label_mode",
             "display_offload_status",
             "display_offload_mode",
             "display_offload_anti_moire",

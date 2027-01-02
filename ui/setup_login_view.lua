@@ -1178,52 +1178,47 @@ function SetupLoginView:_rebuildUI()
     }
     H.appendRow(focus_rows, { tls_toggle })
 
+    local function makeSubtleDivider()
+        if type(self._theme.MonoDivider) == "table" and type(self._theme.MonoDivider.new) == "function" then
+            return self._theme.MonoDivider:new{ width = content_w, thickness = 1, subtle = true, screen = scr }
+        end
+        return nil
+    end
+
     -- 5. Mode-specific credentials & submit buttons.
     local body_widgets = {
         header,
         scan_btn,
         self:_trackTransientWidget(H.buildTextLine(
             _("提示：可将含服务器地址与 fk115_ 密钥的 mangaalpha.txt 放入根目录，导入即焚。"),
-            self._theme.scaleFont(14, ts),
-            content_w,
-            surface,
-            ink
+            self._theme.scaleFont(14, ts), content_w, surface, ink
         )),
-        H.buildHorizontalGroup({ pwd_chip, key_chip }),
-        server_btn,
-        tls_toggle,
     }
+    local div1 = makeSubtleDivider()
+    if div1 then body_widgets[#body_widgets + 1] = div1 end
+    body_widgets[#body_widgets + 1] = H.buildHorizontalGroup({ pwd_chip, key_chip })
+    body_widgets[#body_widgets + 1] = server_btn
+    body_widgets[#body_widgets + 1] = tls_toggle
 
     if self.auth_mode == "password" then
         local user_btn = self._theme.MonoButton:new{
             text = _("用户名：") .. (self.username ~= "" and self.username or _("点此输入")),
-            width = content_w,
-            text_scale = ts, screen = scr,
+            width = content_w, text_scale = ts, screen = scr,
             callback = function()
-                self:_openFieldEditor(_("输入用户名"), self.username, "admin", false, function(val)
-                    self.username = val
-                end)
+                self:_openFieldEditor(_("输入用户名"), self.username, "admin", false, function(val) self.username = val end)
             end,
         }
         local pwd_btn = self._theme.MonoButton:new{
             text = _("密码：") .. (self.password ~= "" and H.maskSecret(self.password) or _("点此输入")),
-            width = content_w,
-            text_scale = ts, screen = scr,
+            width = content_w, text_scale = ts, screen = scr,
             callback = function()
-                self:_openFieldEditor(_("输入密码"), "", "", true, function(val)
-                    self.password = val
-                end)
+                self:_openFieldEditor(_("输入密码"), "", "", true, function(val) self.password = val end)
             end,
         }
         local login_btn = self._theme.MonoButton:new{
             text = self._busy and _("正在登录并签发密钥…") or _("登录并换签永久 API Key"),
-            width = content_w,
-            border = self._theme.BORDER_THICK,
-            enabled = not self._busy,
-            text_scale = ts, screen = scr,
-            callback = function()
-                self:submitPasswordLogin()
-            end,
+            width = content_w, border = self._theme.BORDER_THICK, enabled = not self._busy, text_scale = ts, screen = scr,
+            callback = function() self:submitPasswordLogin() end,
         }
         H.appendRow(focus_rows, { user_btn })
         H.appendRow(focus_rows, { pwd_btn })
@@ -1234,23 +1229,15 @@ function SetupLoginView:_rebuildUI()
     else
         local key_btn = self._theme.MonoButton:new{
             text = _("API Key：") .. H.maskSecret(self.api_key),
-            width = content_w,
-            text_scale = ts, screen = scr,
+            width = content_w, text_scale = ts, screen = scr,
             callback = function()
-                self:_openFieldEditor(_("输入 API Key"), self.api_key, "fk115_...", false, function(val)
-                    self.api_key = val
-                end)
+                self:_openFieldEditor(_("输入 API Key"), self.api_key, "fk115_...", false, function(val) self.api_key = val end)
             end,
         }
         local verify_btn = self._theme.MonoButton:new{
             text = self._busy and _("正在校验 API Key…") or _("校验 API Key 并进入书架"),
-            width = content_w,
-            border = self._theme.BORDER_THICK,
-            enabled = not self._busy,
-            text_scale = ts, screen = scr,
-            callback = function()
-                self:submitApiKeyLogin()
-            end,
+            width = content_w, border = self._theme.BORDER_THICK, enabled = not self._busy, text_scale = ts, screen = scr,
+            callback = function() self:submitApiKeyLogin() end,
         }
         H.appendRow(focus_rows, { key_btn })
         H.appendRow(focus_rows, { verify_btn })
@@ -1258,15 +1245,12 @@ function SetupLoginView:_rebuildUI()
         body_widgets[#body_widgets + 1] = verify_btn
     end
 
-    -- 6. Compact bottom network proxy entry button.
+    -- 6. Compact bottom network proxy entry button (separated by subtle 1px rule).
+    local div2 = makeSubtleDivider()
+    if div2 then body_widgets[#body_widgets + 1] = div2 end
     local proxy_btn = self._theme.MonoButton:new{
-        text = self:getProxyButtonText(),
-        width = content_w,
-        border = self._theme.BORDER_THIN,
-        text_scale = ts, screen = scr,
-        callback = function()
-            self:openProxyConfigDialog()
-        end,
+        text = self:getProxyButtonText(), width = content_w, border = self._theme.BORDER_THIN, text_scale = ts, screen = scr,
+        callback = function() self:openProxyConfigDialog() end,
     }
     self._proxy_button = proxy_btn
     H.appendRow(focus_rows, { proxy_btn })
@@ -1274,11 +1258,7 @@ function SetupLoginView:_rebuildUI()
 
     -- 7. Status message footer.
     body_widgets[#body_widgets + 1] = self:_trackTransientWidget(H.buildTextLine(
-        self.status_message,
-        self._theme.scaleFont(15, ts),
-        content_w,
-        surface,
-        ink
+        self.status_message, self._theme.scaleFont(15, ts), content_w, surface, ink
     ))
 
     self._body_widgets = body_widgets

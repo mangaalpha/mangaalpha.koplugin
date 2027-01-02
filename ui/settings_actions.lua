@@ -77,6 +77,11 @@ local VALID_LANGUAGE_MODES = {
     en = true,
 }
 
+local VALID_ICON_LABEL_MODES = {
+    icon_text = true,
+    icon_only = true,
+}
+
 local DEFAULT_OFFLOAD_MODE_LABELS = {
     auto = "自动",
     crisp_bw = "锐利黑白",
@@ -145,6 +150,11 @@ function SettingsActions.attach(SettingsView, helpers)
             if not VALID_DENSITIES[value] then
                 return false, "invalid_grid_density"
             end
+        elseif key == "icon_label_mode" then
+            if not VALID_ICON_LABEL_MODES[value] then
+                return false, "invalid_icon_label_mode"
+            end
+            norm_val = value
         elseif key == "text_scale" then
             local num = tonumber(value)
             if not num then
@@ -193,7 +203,7 @@ function SettingsActions.attach(SettingsView, helpers)
         end
         self.status_text = _("已保存本机显示偏好")
         self:rebuild()
-        self:_markDirty("ui")
+        self:_markDirty((key == "icon_label_mode") and "full" or "ui")
 
         if key == "lockscreen_manga_cover" then
             if type(self.on_lockscreen_cover_toggled) == "function" then
@@ -224,6 +234,10 @@ function SettingsActions.attach(SettingsView, helpers)
             self.on_display_changed(Util.copyTable(self.device_prefs))
         end
         return true, nil
+    end
+
+    function SettingsView:setIconLabelMode(mode)
+        return self:setDevicePref("icon_label_mode", mode)
     end
 
     function SettingsView:toggleInsecureTls(flag)

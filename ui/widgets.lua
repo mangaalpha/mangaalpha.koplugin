@@ -15,6 +15,7 @@ cards), dashed cold-cover placeholder box, coalesced dirty-rect refresh schedule
 -- INVARIANT(§1.1, §1.6)
 
 local Theme = require("ui.theme")
+local Icons = Theme.safeRequire("ui.icons") or Theme.safeRequire("ui/icons")
 local I18n = Theme.safeRequire("ui.i18n") or Theme.safeRequire("ui/i18n")
 local _ = (type(Theme.tr) == "function" and Theme.tr)
     or (type(I18n) == "table" and type(I18n.t) == "function" and I18n.t)
@@ -881,7 +882,7 @@ end
 Widgets.StaticGrid = StaticGrid
 
 -- ============================================================================
--- 5. EinkPagerBar ([上一页] [第 X / Y 页] [下一页])
+-- 5. EinkPagerBar ([«] [‹] [第 X / Y 页] [›] [»])
 -- ============================================================================
 
 local EinkPagerBar = Theme.BaseWidget:extend{
@@ -891,9 +892,12 @@ local EinkPagerBar = Theme.BaseWidget:extend{
     height = nil,
     text_scale = 1.0,
     screen = nil,
+    on_first = nil,
     on_prev = nil,
     on_next = nil,
+    on_last = nil,
     on_jump = nil,
+    on_jump_to = nil,
     radius = Theme.RADIUS,
     is_focusable = false,
 }
@@ -904,8 +908,38 @@ function EinkPagerBar:init()
     self.width = math.max(180, math.floor(tonumber(self.width) or 600))
 
     local this = self
+    local pad_v = math.floor(4 * self.text_scale + 0.5)
+    local nav_pad_h = math.floor(6 * self.text_scale + 0.5)
+    local subtle_r = Theme.SUBTLE_RADIUS or 4
+    self.first_button = Theme.MonoButton:new{
+        text = "«",
+        font_size = 15,
+        padding_h = nav_pad_h,
+        padding_v = pad_v,
+        corner_radius = subtle_r,
+        border_token = "border_subtle",
+        text_scale = self.text_scale,
+        enabled = false,
+        screen = self.screen,
+        callback = function()
+            if this.page > 1 then
+                if type(this.on_first) == "function" then
+                    this.on_first(1, this)
+                elseif type(this.on_jump_to) == "function" then
+                    this.on_jump_to(1, this)
+                elseif type(this.on_prev) == "function" then
+                    this.on_prev(1, this)
+                end
+            end
+        end,
+    }
     self.prev_button = Theme.MonoButton:new{
-        text = _("上一页"),
+        text = "‹",
+        font_size = 15,
+        padding_h = nav_pad_h,
+        padding_v = pad_v,
+        corner_radius = subtle_r,
+        border_token = "border_subtle",
         text_scale = self.text_scale,
         enabled = false,
         screen = self.screen,
@@ -917,6 +951,11 @@ function EinkPagerBar:init()
     }
     self.page_button = Theme.MonoButton:new{
         text = "",
+        font_size = 14,
+        padding_h = math.floor(10 * self.text_scale + 0.5),
+        padding_v = pad_v,
+        corner_radius = subtle_r,
+        border_token = "border_subtle",
         text_scale = self.text_scale,
         enabled = true,
         bold = true,
@@ -927,14 +966,42 @@ function EinkPagerBar:init()
             end
         end,
     }
+    self.page_label = self.page_button
     self.next_button = Theme.MonoButton:new{
-        text = _("下一页"),
+        text = "›",
+        font_size = 15,
+        padding_h = nav_pad_h,
+        padding_v = pad_v,
+        corner_radius = subtle_r,
+        border_token = "border_subtle",
         text_scale = self.text_scale,
         enabled = false,
         screen = self.screen,
         callback = function()
             if this.page < this.total_pages and type(this.on_next) == "function" then
                 this.on_next(this.page + 1, this)
+            end
+        end,
+    }
+    self.last_button = Theme.MonoButton:new{
+        text = "»",
+        font_size = 15,
+        padding_h = nav_pad_h,
+        padding_v = pad_v,
+        corner_radius = subtle_r,
+        border_token = "border_subtle",
+        text_scale = self.text_scale,
+        enabled = false,
+        screen = self.screen,
+        callback = function()
+            if this.page < this.total_pages then
+                if type(this.on_last) == "function" then
+                    this.on_last(this.total_pages, this)
+                elseif type(this.on_jump_to) == "function" then
+                    this.on_jump_to(this.total_pages, this)
+                elseif type(this.on_next) == "function" then
+                    this.on_next(this.total_pages, this)
+                end
             end
         end,
     }
@@ -946,13 +1013,15 @@ end
 
 function EinkPagerBar:_recomputeSize()
     local btn_h = math.max(
+        self.first_button:getSize().h,
         self.prev_button:getSize().h,
         self.page_button:getSize().h,
-        self.next_button:getSize().h
+        self.next_button:getSize().h,
+        self.last_button:getSize().h
     )
-    local pad_v = math.floor(8 * self.text_scale + 0.5)
+    local pad_v = math.floor(4 * self.text_scale + 0.5)
     local h = math.floor(self.height or (btn_h + 2 * pad_v + Theme.BORDER_THIN))
-    self._size = Theme.newGeom(0, 0, self.width, math.max(40, h))
+    self._size = Theme.newGeom(0, 0, self.width, math.max(36, h))
     if not self.dimen then
         self.dimen = self._size:copy()
     else
@@ -974,10 +1043,14 @@ function EinkPagerBar:setPage(page, total_pages)
     self.page = p
     self.total_pages = tp
 
-    self.prev_button:setText(_("上一页"))
+    self.first_button:setText("«")
+    self.first_button:setEnabled(p > 1)
+    self.prev_button:setText("‹")
     self.prev_button:setEnabled(p > 1)
-    self.next_button:setText(_("下一页"))
+    self.next_button:setText("›")
     self.next_button:setEnabled(p < tp)
+    self.last_button:setText("»")
+    self.last_button:setEnabled(p < tp)
     self.page_button:setEnabled(true)
     self.page_button:setText(string.format(_("第 %d / %d 页"), p, tp))
 end
@@ -985,14 +1058,12 @@ end
 -- Guaranteed to return a non-empty button row (page_button is always focusable).
 function EinkPagerBar:getFocusRow()
     local row = {}
-    if self.prev_button and self.prev_button.is_focusable then
-        row[#row + 1] = self.prev_button
-    end
-    if self.page_button and self.page_button.is_focusable then
-        row[#row + 1] = self.page_button
-    end
-    if self.next_button and self.next_button.is_focusable then
-        row[#row + 1] = self.next_button
+    local buttons = { self.first_button, self.prev_button, self.page_button, self.next_button, self.last_button }
+    for i = 1, #buttons do
+        local btn = buttons[i]
+        if btn and btn.is_focusable then
+            row[#row + 1] = btn
+        end
     end
     return row
 end
@@ -1010,7 +1081,7 @@ function EinkPagerBar:onTap(ges, maybe_ges)
     if type(ev) ~= "table" or type(ev.pos) ~= "table" then
         return false
     end
-    local buttons = { self.prev_button, self.page_button, self.next_button }
+    local buttons = { self.first_button, self.prev_button, self.page_button, self.next_button, self.last_button }
     for i = 1, #buttons do
         local btn = buttons[i]
         if btn and btn.enabled ~= false and Theme.rectContainsPoint(btn.dimen, ev.pos) then
@@ -1031,43 +1102,231 @@ function EinkPagerBar:paintTo(bb, x, y)
     local ry = math.floor(y or 0)
     local scr = self.screen
     local surface = Theme.surface(scr)
-    local ink = Theme.ink(scr)
+    local tokens = type(Theme.resolvePaletteTokens) == "function" and Theme.resolvePaletteTokens(scr) or nil
+    local divider = (tokens and type(tokens.divider) ~= "nil") and tokens.divider or Theme.ink(scr)
     self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
 
     Theme.paintRect(bb, rx, ry, sz.w, sz.h, surface)
-    Theme.paintRect(bb, rx, ry, sz.w, Theme.BORDER_THIN, ink)
+    Theme.paintRect(bb, rx, ry, sz.w, Theme.BORDER_THIN, divider)
 
-    local pad_x = math.floor(12 * self.text_scale + 0.5)
-    local gap = 8
-    local inner_w = math.max(60, sz.w - 2 * pad_x - 2 * gap)
-    local side_w = math.max(56, math.floor(inner_w * 0.28))
-    local mid_w = math.max(60, inner_w - 2 * side_w)
-    local btn_h = math.max(28, sz.h - Theme.BORDER_THIN - 12)
+    local pad_x = math.floor(10 * self.text_scale + 0.5)
+    local gap = 6
+    local inner_w = math.max(120, sz.w - 2 * pad_x - 4 * gap)
+    local nav_w = math.max(32, math.min(54, math.floor(inner_w * 0.13)))
+    local mid_w = math.max(72, inner_w - 4 * nav_w)
+    local btn_h = math.max(26, sz.h - Theme.BORDER_THIN - 8)
     local btn_y = ry + Theme.BORDER_THIN + math.floor((sz.h - Theme.BORDER_THIN - btn_h) / 2)
 
-    self.prev_button.screen = scr
-    self.prev_button.width = side_w
-    self.prev_button.height = btn_h
-    self.prev_button:_recomputeSize()
-
-    self.page_button.screen = scr
-    self.page_button.width = mid_w
-    self.page_button.height = btn_h
-    self.page_button:_recomputeSize()
-
-    self.next_button.screen = scr
-    self.next_button.width = side_w
-    self.next_button.height = btn_h
-    self.next_button:_recomputeSize()
-
-    local x1 = rx + pad_x
-    local x2 = x1 + side_w + gap
-    local x3 = x2 + mid_w + gap
-    self.prev_button:paintTo(bb, x1, btn_y)
-    self.page_button:paintTo(bb, x2, btn_y)
-    self.next_button:paintTo(bb, x3, btn_y)
+    local buttons = { self.first_button, self.prev_button, self.page_button, self.next_button, self.last_button }
+    local widths = { nav_w, nav_w, mid_w, nav_w, nav_w }
+    local cx = rx + pad_x
+    for i = 1, #buttons do
+        local btn = buttons[i]
+        local bw = widths[i]
+        btn.screen = scr
+        btn.width = bw
+        btn.height = btn_h
+        btn:_recomputeSize()
+        btn:paintTo(bb, cx, btn_y)
+        cx = cx + bw + gap
+    end
 end
 
 Widgets.EinkPagerBar = EinkPagerBar
+
+-- ============================================================================
+-- 6. MonoTabButton (1.1A Dual-Mode 6-Tab Bottom Bar Item: icon_text / icon_only)
+-- ============================================================================
+
+local MonoTabButton = Theme.BaseWidget:extend{
+    id = "",
+    icon_id = nil,
+    label = "",
+    text = "",
+    icon_label_mode = "icon_text",
+    selected = false,
+    active = false,
+    enabled = true,
+    width = 100,
+    height = nil,
+    font_size = 12,
+    text_scale = 1.0,
+    screen = nil,
+    callback = nil,
+    border = 0,
+    bold = false,
+    radius = Theme.RADIUS,
+    is_focusable = true,
+    focusable = true,
+    focused = false,
+}
+
+function MonoTabButton:init()
+    self.text_scale = Theme.clampTextScale(self.text_scale)
+    self.icon_label_mode = (type(Theme.normalizeIconLabelMode) == "function")
+        and Theme.normalizeIconLabelMode(self.icon_label_mode)
+        or ((self.icon_label_mode == "icon_only") and "icon_only" or "icon_text")
+    self.selected = (self.selected == true) or (self.active == true)
+    self.active = self.selected
+    self.bold = self.selected
+    self.border = 0
+    self.label = tostring(self.label ~= "" and self.label or self.text or "")
+    self.text = (self.icon_label_mode == "icon_only") and "" or self.label
+    if self.enabled == nil then
+        self.enabled = true
+    end
+    self.is_focusable = self.enabled
+    self.focusable = self.enabled
+    self:_recomputeSize()
+    Theme.bindTapHoldGestures(self)
+end
+
+function MonoTabButton:_resolveIconSize()
+    local metrics = Theme.getScreenMetrics(self.screen)
+    local dpi = metrics and metrics.dpi or 160
+    local scale = math.max(1.0, math.min(1.5, dpi / 160))
+    local base = (self.icon_label_mode == "icon_only") and 24 or 22
+    return math.floor(base * scale + 0.5), dpi
+end
+
+function MonoTabButton:_recomputeSize()
+    local icon_sz, dpi = self:_resolveIconSize()
+    local bar_h = math.max(Theme.ACTIVE_BAR_H or 3, math.min(6, math.floor(3 * dpi / 160 + 0.5)))
+    local h = self.height
+    if not h then
+        if self.icon_label_mode == "icon_only" then
+            h = math.max(40, Theme.BORDER_THIN + 6 + icon_sz + 5 + bar_h + 2)
+        else
+            local pt = Theme.scaleFont(self.font_size or 12, self.text_scale)
+            local lh = Theme.lineHeight(pt, true)
+            h = math.max(52, Theme.BORDER_THIN + 5 + icon_sz + 2 + lh + 3 + bar_h + 2)
+        end
+    end
+    local w = math.max(36, math.floor(tonumber(self.width) or 100))
+    self._icon_size = icon_sz
+    self._bar_h = bar_h
+    self._size = Theme.newGeom(0, 0, w, math.floor(h))
+    if not self.dimen then
+        self.dimen = self._size:copy()
+    else
+        self.dimen.w = self._size.w
+        self.dimen.h = self._size.h
+    end
+end
+
+function MonoTabButton:getSize()
+    if not self._size then
+        self:_recomputeSize()
+    end
+    return self._size:copy()
+end
+
+function MonoTabButton:onFocus()
+    if not self.is_focusable or self.enabled == false then
+        return false
+    end
+    self.focused = true
+    return true
+end
+
+function MonoTabButton:onUnfocus()
+    self.focused = false
+    return true
+end
+
+function MonoTabButton:onTap(_ges)
+    if self.enabled == false then
+        return false
+    end
+    if type(self.callback) == "function" then
+        self.callback(self)
+    end
+    return true
+end
+
+function MonoTabButton:onTapSelect(arg, ges)
+    return self:onTap(Theme.extractGesture(arg, ges))
+end
+
+function MonoTabButton:paintTo(bb, x, y)
+    local sz = self:getSize()
+    local rx = math.floor(x or 0)
+    local ry = math.floor(y or 0)
+    self.dimen = Theme.newGeom(rx, ry, sz.w, sz.h)
+
+    local scr = self.screen
+    local tokens = type(Theme.resolvePaletteTokens) == "function" and Theme.resolvePaletteTokens(scr) or nil
+    local bg = (tokens and type(tokens.surface) ~= "nil") and tokens.surface or Theme.surface(scr)
+    local active_fg = (tokens and type(tokens.ink) ~= "nil") and tokens.ink or Theme.ink(scr)
+    local muted_fg = (tokens and type(tokens.ink_muted) ~= "nil") and tokens.ink_muted or active_fg
+    local fg = self.selected and active_fg or muted_fg
+    self.bg = bg
+    self.fg = fg
+
+    Theme.paintRect(bb, rx, ry, sz.w, sz.h, bg)
+    if type(Theme.paintSubtleDivider) == "function" then
+        Theme.paintSubtleDivider(bb, rx, ry, sz.w, scr)
+    else
+        Theme.paintRect(bb, rx, ry, sz.w, Theme.BORDER_THIN, active_fg)
+    end
+
+    local icon_sz = self._icon_size or 22
+    local bar_h = self._bar_h or (Theme.ACTIVE_BAR_H or 3)
+    local eff_icon = self.icon_id
+    if eff_icon == "collections" and self.selected then
+        eff_icon = "collections_active"
+    end
+
+    local content_top = ry + Theme.BORDER_THIN
+    local content_bottom = ry + sz.h - bar_h - 2
+    local content_h = math.max(icon_sz, content_bottom - content_top)
+
+    if self.icon_label_mode == "icon_only" then
+        local ix = rx + math.floor((sz.w - icon_sz) / 2)
+        local iy = content_top + math.max(2, math.floor((content_h - icon_sz) / 2))
+        if type(Icons) == "table" and type(Icons.paint) == "function" and type(eff_icon) == "string" and eff_icon ~= "" then
+            Icons.paint(bb, eff_icon, ix, iy, icon_sz, fg, bg)
+        end
+    else
+        local pt = Theme.scaleFont(self.font_size or 12, self.text_scale)
+        local lh = Theme.lineHeight(pt, self.selected)
+        local gap = 2
+        local block_h = icon_sz + gap + lh
+        local top_y = content_top + math.max(2, math.floor((content_h - block_h) / 2))
+        local ix = rx + math.floor((sz.w - icon_sz) / 2)
+        if type(Icons) == "table" and type(Icons.paint) == "function" and type(eff_icon) == "string" and eff_icon ~= "" then
+            Icons.paint(bb, eff_icon, ix, top_y, icon_sz, fg, bg)
+        end
+        local text_y = top_y + icon_sz + gap
+        Theme.paintText(bb, rx + 2, text_y, math.max(1, sz.w - 4), lh, self.label, pt, {
+            fg = fg,
+            bg = bg,
+            bold = self.selected,
+            align = "center",
+        })
+    end
+
+    if self.selected then
+        if type(Theme.paintActiveIndicatorBar) == "function" then
+            self._active_bar_rect = Theme.paintActiveIndicatorBar(bb, rx, ry + sz.h - bar_h - 1, sz.w, scr, {
+                height = bar_h,
+            })
+        else
+            local bw = math.min(44, math.max(24, math.floor(sz.w * 0.44)))
+            local bx = rx + math.floor((sz.w - bw) / 2)
+            local by = ry + sz.h - bar_h - 1
+            Theme.paintRect(bb, bx, by, bw, bar_h, active_fg)
+            self._active_bar_rect = { x = bx, y = by, w = bw, h = bar_h, color = active_fg }
+        end
+    else
+        self._active_bar_rect = nil
+    end
+
+    if self.focused then
+        Theme.paintBorder(bb, rx + 1, ry + 1, math.max(1, sz.w - 2), math.max(1, sz.h - 2), Theme.BORDER_THICK, active_fg)
+    end
+end
+
+Widgets.MonoTabButton = MonoTabButton
 
 return Widgets

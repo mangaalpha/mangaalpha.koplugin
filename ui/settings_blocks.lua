@@ -547,6 +547,10 @@ function Util.resolveTheme(injected)
             return white
         end,
         normalizeThemeMode = type(mod.normalizeThemeMode) == "function" and mod.normalizeThemeMode or normMode,
+        normalizeIconLabelMode = type(mod.normalizeIconLabelMode) == "function" and mod.normalizeIconLabelMode or function(v)
+            return (v == "icon_only") and "icon_only" or "icon_text"
+        end,
+        resolvePaletteTokens = type(mod.resolvePaletteTokens) == "function" and mod.resolvePaletteTokens or nil,
         getThemeModeLabel = type(mod.getThemeModeLabel) == "function" and mod.getThemeModeLabel or function(m)
             local nm = normMode(m)
             if nm == "light" then return _("白天") end
@@ -1388,6 +1392,14 @@ local function buildDisplayBlocks(view, content_w)
     view._theme_mode_chips = addChipGroupBlock(blocks, view, "display_theme_mode", "界面主题",
         view.THEME_MODE_OPTIONS, function(opt) return cur_theme == opt.key end, content_w,
         function(opt) view:setThemeMode(opt.key) end)
+
+    -- D-1b: Dual-Mode Tab Icon Labels (1.1A: icon_text default / icon_only)
+    local cur_icon_mode = (type(view.theme.normalizeIconLabelMode) == "function")
+        and view.theme.normalizeIconLabelMode(prefs.icon_label_mode)
+        or ((prefs.icon_label_mode == "icon_only") and "icon_only" or "icon_text")
+    view._icon_label_mode_chips = addChipGroupBlock(blocks, view, "display_icon_label_mode", "图标标签模式",
+        view.ICON_LABEL_MODE_OPTIONS, function(opt) return cur_icon_mode == opt.key end, content_w,
+        function(opt) view:setDevicePref("icon_label_mode", opt.key) end)
 
     -- D-2: Server Offload status + Offload Preset
     local offload_caps = view:getOffloadCapabilities()

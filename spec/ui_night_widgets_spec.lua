@@ -559,10 +559,11 @@ describe("ui.widgets cover invertRect compensation and night polarity", function
             width = 600,
             screen = screen,
         }
+        local tokens = Theme.resolvePaletteTokens(screen)
         local bb_bar = makeOrderedMockBlitbuffer(600, 800)
         bar:paintTo(bb_bar, 0, 740)
         assert.are.equal(Theme.BLACK, bb_bar.rects[1].color)
-        assert.are.equal(Theme.WHITE, bb_bar.rects[2].color)
+        assert.are.equal(tokens.divider, bb_bar.rects[2].color)
         for i = 1, #bb_bar.texts do
             assert.are.equal(Theme.WHITE, bb_bar.texts[i].opts.fg)
             assert.are.equal(Theme.BLACK, bb_bar.texts[i].opts.bg)

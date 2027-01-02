@@ -1652,9 +1652,10 @@ describe("Wave K-2 SetupLoginView & EinkShell", function()
             assert.is_not_nil(shell._embedded_settings._exit_app_button)
             local focus_rows = shell:getFocusLayout()
             assertFocusLayoutNoEmptyRows(focus_rows)
-            -- Top row is SettingsView action row; bottom row is 6-Tab bar.
-            assert.are.equal(shell._embedded_settings._search_action_button, focus_rows[1][1])
-            assert.are.equal(shell._embedded_settings._exit_app_button, focus_rows[1][2])
+            -- Top row is StatusBarWidget search capsule; row 2 is SettingsView action row; bottom row is 6-Tab bar.
+            assert.are.equal(shell.search_button, focus_rows[1][1])
+            assert.are.equal(shell._embedded_settings._search_action_button, focus_rows[2][1])
+            assert.are.equal(shell._embedded_settings._exit_app_button, focus_rows[2][2])
             assert.are.equal(6, #focus_rows[#focus_rows])
 
             -- Toggling lockscreen_manga_cover = false inside embedded SettingsView notifies plugin:restoreLockscreenCover().
