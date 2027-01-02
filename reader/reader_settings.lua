@@ -68,6 +68,8 @@ ReaderSettings.DEFAULTS = {
     invert_hw_keys = false,
     refresh_policy = "every_1",
     swipe_mode = "off",
+    panel_zoom_enabled = true,
+    panel_zoom_autorotate = true,
 
     -- Tab 2: Color & levels filter
     level_enabled = false,

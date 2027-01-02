@@ -611,6 +611,7 @@ ImagePipeline.buildLevelsLut = Transforms.buildLevelsLut
 ImagePipeline.applyLutInPlace = Transforms.applyLutInPlace
 ImagePipeline.detectAutoCropRect = Transforms.detectAutoCropRect
 ImagePipeline.scaleBlitbufferCopy = Transforms.scaleBlitbufferCopy
+ImagePipeline.rotateBlitbufferCopy = Transforms.rotateBlitbufferCopy
 
 local Decoders = ImageDecoders.create({
     pipeline = ImagePipeline,

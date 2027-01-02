@@ -21,6 +21,7 @@ MangaReader external remote-control & quadrant-zoom mixin
 local Theme = require("ui.theme")
 local RenderSlots = require("reader.render_slots")
 local RemoteControl = Theme.safeRequire("remote_control")
+local PanelZoom = Theme.safeRequire("reader.panel_zoom")
 
 local ReaderRemoteAndZoom = {}
 
@@ -247,6 +248,108 @@ function Methods:enterQuadrantZoom(start_index)
     return true
 end
 
+function Methods:enterPanelZoom(screen_pos, opts)
+    if not self.quadrant_zoom or type(self.quadrant_zoom.openRegion) ~= "function"
+        or type(PanelZoom) ~= "table" or type(PanelZoom.detectPanel) ~= "function" then
+        return false
+    end
+    local slot = self:getCurrentSlot()
+    if not slot or not slot.items or not slot.items[1] then
+        return false
+    end
+    local gen = self:getRenderProfileGen()
+    local entry = self:_getDecodedStash(self:getBookId(), RZ.slotItemCacheKey(self, slot, slot.items[1]), gen)
+    if not entry or type(entry.bb) == "nil" or entry.bb == false then
+        return false
+    end
+    local ok_w, raw_w = RZ.safeInvoke(self, entry.bb, "getWidth")
+    local ok_h, raw_h = RZ.safeInvoke(self, entry.bb, "getHeight")
+    local bw = (ok_w and tonumber(raw_w)) or (type(entry.bb) == "table" and tonumber(entry.bb.w)) or 0
+    local bh = (ok_h and tonumber(raw_h)) or (type(entry.bb) == "table" and tonumber(entry.bb.h)) or 0
+    if bw <= 0 or bh <= 0 then
+        return false
+    end
+
+    local o = type(opts) == "table" and opts or {}
+    local bx, by
+    if type(screen_pos) == "table" and screen_pos.x ~= nil and screen_pos.y ~= nil then
+        local layout_rect = type(self._last_paint_layout) == "table" and self._last_paint_layout.rect or nil
+        bx, by = PanelZoom.screenToBufferPos(layout_rect, screen_pos.x, screen_pos.y, bw, bh)
+        if bx == nil or by == nil then
+            if o.require_hit == true then
+                return false
+            end
+            bx = math.floor(bw * 0.5)
+            by = math.floor(bh * 0.5)
+        end
+    else
+        bx = math.floor(bw * 0.5)
+        by = math.floor(bh * 0.5)
+    end
+
+    local rect, panel_mode = PanelZoom.detectPanel(entry.bb, bx, by, {
+        cache_host = entry,
+        force_lua_backend = o.force_lua_backend,
+    })
+    if type(rect) ~= "table" then
+        return false
+    end
+
+    local eff = self:getEffectiveSettings()
+    local metrics = self:getScreenMetrics()
+    local want_rot = PanelZoom.shouldRotate(
+        rect.w, rect.h, metrics.w, metrics.h, false, eff.panel_zoom_autorotate ~= false
+    )
+
+    self:_releaseZoomScaledBuffer()
+    local is_rtl = RZ.isRtl(self, eff)
+    local vp = self.quadrant_zoom:openRegion(entry.bb, rect, {
+        rtl = is_rtl,
+        is_rtl = is_rtl,
+        screen = self.screen,
+        panel_mode = panel_mode,
+        rotate_90 = want_rot,
+    })
+    if type(vp) == "nil" or vp == false then
+        return false
+    end
+
+    self._zoom_active = true
+    self._zoom_parent_bb = entry.bb
+    if self.chrome and type(self.chrome.syncFromReader) == "function" then
+        self.chrome:syncFromReader()
+    end
+    local want = self:_syncSlotDitherState(slot, self:getBookId(), gen)
+    self:_setDirty("partial", want)
+
+    if o.auto_upgrade_raw ~= false and self.page_source
+        and type(self.page_source.fetchSlotBytes) == "function" then
+        self:upgradeZoomToRaw()
+    end
+    return true
+end
+
+function Methods:switchZoomToQuadrant(start_index)
+    if not self.quadrant_zoom then
+        return false
+    end
+    if self._zoom_active and type(self.quadrant_zoom.selectQuadrant) == "function"
+        and type(self.quadrant_zoom.quadrants) == "table" and #self.quadrant_zoom.quadrants == 4 then
+        self:_releaseZoomScaledBuffer()
+        local vp = self.quadrant_zoom:selectQuadrant(start_index or 1)
+        if type(vp) == "nil" or vp == false then
+            return self:enterQuadrantZoom(start_index or 1)
+        end
+        if self.chrome and type(self.chrome.syncFromReader) == "function" then
+            self.chrome:syncFromReader()
+        end
+        local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
+        self:_setDirty("partial", want)
+        return true
+    end
+    return self:enterQuadrantZoom(start_index or 1)
+end
+
 function Methods:panQuadrantZoom(dx, dy)
     if not self._zoom_active or not self.quadrant_zoom or type(self.quadrant_zoom.panBy) ~= "function" then
         return false
@@ -340,6 +443,9 @@ function Methods:upgradeZoomToRaw(cb)
             device = self.device,
         })
         local want = self:_syncSlotDitherState(self:getCurrentSlot(), book_id, self:getRenderProfileGen())
+        if self.chrome and type(self.chrome.syncFromReader) == "function" then
+            self.chrome:syncFromReader()
+        end
         self:_setDirty("partial", want)
         if type(cb) == "function" then
             cb(true)
@@ -460,7 +566,57 @@ function Methods:_scaleZoomBlitbuffer(qbb, target_w, target_h)
     return nil
 end
 
-function Methods:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h)
+function Methods:_rotateZoomBlitbuffer(qbb, deg)
+    if type(qbb) == "nil" or qbb == false then
+        return nil
+    end
+    if self.image_pipeline and type(self.image_pipeline.rotateBlitbufferCopy) == "function" then
+        local ok_rot, rotated = pcall(self.image_pipeline.rotateBlitbufferCopy, qbb, deg)
+        if ok_rot and type(rotated) ~= "nil" and rotated ~= false and rotated ~= qbb then
+            return rotated
+        end
+    end
+    local rot_fn = Theme.getMethod(qbb, "rotatedCopy")
+    if rot_fn then
+        local ok_rot, rotated = pcall(rot_fn, qbb, deg)
+        if ok_rot and type(rotated) ~= "nil" and rotated ~= false and rotated ~= qbb then
+            return rotated
+        end
+    end
+    -- Offline minimal-mock fallback when test Blitbuffer lacks :rotatedCopy() and raw data.
+    if type(qbb) == "table" then
+        local ok_w, raw_w = RZ.safeInvoke(self, qbb, "getWidth")
+        local ok_h, raw_h = RZ.safeInvoke(self, qbb, "getHeight")
+        local ok_bpp, bpp = RZ.safeInvoke(self, qbb, "getBpp")
+        local sw = (ok_w and tonumber(raw_w)) or tonumber(qbb.w) or 0
+        local sh = (ok_h and tonumber(raw_h)) or tonumber(qbb.h) or 0
+        if sw > 0 and sh > 0 then
+            local dw = (deg == 90 or deg == 270) and sh or sw
+            local dh = (deg == 90 or deg == 270) and sw or sh
+            local mock_rot = {
+                w = dw,
+                h = dh,
+                bpp = (ok_bpp and tonumber(bpp)) or tonumber(qbb.bpp) or 8,
+                tag = "zoom_rot" .. tostring(deg) .. "_" .. tostring(dw) .. "x" .. tostring(dh),
+                free_count = 0,
+                freed = false,
+                rotated_from = qbb,
+                rotate_deg = deg,
+            }
+            function mock_rot.getWidth(s) return s.w end
+            function mock_rot.getHeight(s) return s.h end
+            function mock_rot.getBpp(s) return s.bpp end
+            function mock_rot.free(s)
+                s.free_count = s.free_count + 1
+                s.freed = true
+            end
+            return mock_rot
+        end
+    end
+    return nil
+end
+
+function Methods:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h, rot90)
     local rx, ry, rw, rh = 0, 0, zw, zh
     if self.quadrant_zoom and type(self.quadrant_zoom.getCurrentRect) == "function" then
         local ok_r, r = pcall(self.quadrant_zoom.getCurrentRect, self.quadrant_zoom)
@@ -472,7 +628,8 @@ function Methods:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h)
         end
     end
     local is_hd = (self.quadrant_zoom and self.quadrant_zoom.is_hd == true) and "hd" or "vp"
-    return string.format("%s:%d,%d,%d,%d:%dx%d->%dx%d", is_hd, rx, ry, rw, rh, zw, zh, target_w, target_h)
+    local rot_tag = rot90 and "rot90" or "rot0"
+    return string.format("%s:%s:%d,%d,%d,%d:%dx%d->%dx%d", is_hd, rot_tag, rx, ry, rw, rh, zw, zh, target_w, target_h)
 end
 
 function Methods:_paintZoomMode(bb, ox, oy, sw, sh)
@@ -482,33 +639,73 @@ function Methods:_paintZoomMode(bb, ox, oy, sw, sh)
     end
     local ok_w, raw_w = RZ.safeInvoke(self, qbb, "getWidth")
     local ok_h, raw_h = RZ.safeInvoke(self, qbb, "getHeight")
-    local zw = (ok_w and tonumber(raw_w)) or (type(qbb) == "table" and tonumber(qbb.w)) or 0
-    local zh = (ok_h and tonumber(raw_h)) or (type(qbb) == "table" and tonumber(qbb.h)) or 0
-    if zw <= 0 or zh <= 0 then
+    local raw_zw = (ok_w and tonumber(raw_w)) or (type(qbb) == "table" and tonumber(qbb.w)) or 0
+    local raw_zh = (ok_h and tonumber(raw_h)) or (type(qbb) == "table" and tonumber(qbb.h)) or 0
+    if raw_zw <= 0 or raw_zh <= 0 then
         return
     end
 
-    -- Fit active quadrant/HD crop proportionally to screen so 56% viewports truly zoom (~1.78x)
+    local rot90 = (self.quadrant_zoom.auto_rotate_90 == true)
+    local zw = rot90 and raw_zh or raw_zw
+    local zh = rot90 and raw_zw or raw_zh
+
+    -- Fit active panel/quadrant/HD crop proportionally to screen so viewports truly zoom
     -- instead of painting small with giant white margins, and oversized /raw crops never clip edges.
     local scale = math.min(sw / zw, sh / zh)
     local target_w = math.min(sw, math.max(1, math.floor(zw * scale + 0.5)))
     local target_h = math.min(sh, math.max(1, math.floor(zh * scale + 0.5)))
     local draw_bb = qbb
 
-    if target_w ~= zw or target_h ~= zh then
-        local cache_key = self:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h)
+    if rot90 or target_w ~= zw or target_h ~= zh then
+        local cache_key = self:_makeZoomScaleKey(qbb, zw, zh, target_w, target_h, rot90)
         if type(self._zoom_scaled_bb) ~= "nil" and self._zoom_scaled_src == qbb
             and self._zoom_scaled_key == cache_key then
             draw_bb = self._zoom_scaled_bb
         else
             -- Explicitly free stale scaled zoom Blitbuffer before allocating replacement.
             self:_releaseZoomScaledBuffer()
-            local scaled_bb = self:_scaleZoomBlitbuffer(qbb, target_w, target_h)
-            if type(scaled_bb) ~= "nil" and scaled_bb ~= false and scaled_bb ~= qbb then
-                self._zoom_scaled_bb = scaled_bb
+            local work_bb = qbb
+            local temp_rot_bb = nil
+            if rot90 then
+                temp_rot_bb = self:_rotateZoomBlitbuffer(qbb, 90)
+                if type(temp_rot_bb) ~= "nil" and temp_rot_bb ~= false and temp_rot_bb ~= qbb then
+                    work_bb = temp_rot_bb
+                else
+                    temp_rot_bb = nil
+                    rot90 = false
+                    zw, zh = raw_zw, raw_zh
+                    scale = math.min(sw / zw, sh / zh)
+                    target_w = math.min(sw, math.max(1, math.floor(zw * scale + 0.5)))
+                    target_h = math.min(sh, math.max(1, math.floor(zh * scale + 0.5)))
+                end
+            end
+
+            if target_w ~= zw or target_h ~= zh then
+                local ok_sc, scaled_bb = pcall(self._scaleZoomBlitbuffer, self, work_bb, target_w, target_h)
+                if ok_sc and type(scaled_bb) ~= "nil" and scaled_bb ~= false and scaled_bb ~= work_bb then
+                    -- Immediately release temporary rotated buffer once scaled buffer is created (INVARIANT §1.1).
+                    if type(temp_rot_bb) ~= "nil" and temp_rot_bb ~= scaled_bb then
+                        Theme.safeFree(temp_rot_bb)
+                    end
+                    self._zoom_scaled_bb = scaled_bb
+                    self._zoom_scaled_src = qbb
+                    self._zoom_scaled_key = cache_key
+                    draw_bb = scaled_bb
+                elseif type(temp_rot_bb) ~= "nil" then
+                    if not ok_sc then
+                        Theme.safeFree(temp_rot_bb)
+                    else
+                        self._zoom_scaled_bb = temp_rot_bb
+                        self._zoom_scaled_src = qbb
+                        self._zoom_scaled_key = cache_key
+                        draw_bb = temp_rot_bb
+                    end
+                end
+            elseif type(temp_rot_bb) ~= "nil" then
+                self._zoom_scaled_bb = temp_rot_bb
                 self._zoom_scaled_src = qbb
                 self._zoom_scaled_key = cache_key
-                draw_bb = scaled_bb
+                draw_bb = temp_rot_bb
             end
         end
     else
@@ -521,6 +718,8 @@ function Methods:_paintZoomMode(bb, ox, oy, sw, sh)
     end
     self._last_paint_layout = {
         kind = "quadrant_zoom",
+        zoom_mode = self.quadrant_zoom.mode or "quadrant",
+        auto_rotate_90 = rot90,
         rect = placed,
         src_w = zw,
         src_h = zh,

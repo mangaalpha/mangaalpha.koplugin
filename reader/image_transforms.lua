@@ -1204,30 +1204,57 @@ local function scaleBlitbuffer(deps, bb, dst_w, dst_h)
     return out, true
 end
 
-local function rotateBlitbuffer(deps, bb, deg)
+--- Non-destructive Blitbuffer rotation (returns newly allocated rotated Blitbuffer, NEVER frees `bb`).
+local function rotateBlitbufferCopy(deps, bb, deg)
     local rot = normalizeRotation(deg)
     if rot == 0 or type(bb) == "nil" then
-        return bb, false
+        return bb
     end
 
     if type(bb.rotatedCopy) == "function" then
-        local rotated = bb:rotatedCopy(rot)
-        if type(rotated) ~= "nil" and rotated ~= bb then
-            safeFree(bb)
-            return rotated, true
+        local ok_rot, rotated = pcall(bb.rotatedCopy, bb, rot)
+        if ok_rot and type(rotated) ~= "nil" and rotated ~= bb then
+            return rotated
         end
     end
 
     local info = inspectBlitbuffer(deps, bb)
     if not info then
-        return bb, false
+        return nil
     end
     local sw, sh = info.w, info.h
     local dw = (rot == 90 or rot == 270) and sh or sw
     local dh = (rot == 90 or rot == 270) and sw or sh
     local out = allocLikeBlitbuffer(deps, bb, dw, dh, info.bb_type, info.bpp, info.is_rgb)
 
-    if info.is_table_bytes then
+    if info.is_cdata and ffi and type(out.data) == "cdata" then
+        local src_base = ffi.cast("uint8_t *", bb.data)
+        local dst_base = ffi.cast("uint8_t *", out.data)
+        local bpp = info.bpp
+        local sstride = info.stride
+        local dstride = out.stride
+        for sy = 0, sh - 1 do
+            local srow = src_base + sy * sstride
+            for sx = 0, sw - 1 do
+                local dx, dy
+                if rot == 90 then
+                    dx = sh - 1 - sy
+                    dy = sx
+                elseif rot == 180 then
+                    dx = sw - 1 - sx
+                    dy = sh - 1 - sy
+                else -- 270
+                    dx = sy
+                    dy = sw - 1 - sx
+                end
+                local soff = sx * bpp
+                local doff = dy * dstride + dx * bpp
+                for ch = 0, bpp - 1 do
+                    dst_base[doff + ch] = srow[soff + ch]
+                end
+            end
+        end
+    elseif info.is_table_bytes then
         local sdata = bb.data
         local ddata = out.data
         local bpp = info.bpp
@@ -1251,6 +1278,20 @@ local function rotateBlitbuffer(deps, bb, deg)
                 end
             end
         end
+    end
+
+    return out
+end
+
+local function rotateBlitbuffer(deps, bb, deg)
+    local rot = normalizeRotation(deg)
+    if rot == 0 or type(bb) == "nil" then
+        return bb, false
+    end
+
+    local out = rotateBlitbufferCopy(deps, bb, rot)
+    if type(out) == "nil" or out == bb then
+        return bb, false
     end
 
     -- Explicitly free superseded Blitbuffer immediately.
@@ -1306,6 +1347,9 @@ function ImageTransforms.create(deps)
         end,
         scaleBlitbuffer = function(bb, dst_w, dst_h)
             return scaleBlitbuffer(deps, bb, dst_w, dst_h)
+        end,
+        rotateBlitbufferCopy = function(bb, deg)
+            return rotateBlitbufferCopy(deps, bb, deg)
         end,
         rotateBlitbuffer = function(bb, deg)
             return rotateBlitbuffer(deps, bb, deg)

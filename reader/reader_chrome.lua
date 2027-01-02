@@ -539,13 +539,22 @@ function Chrome:_handleZoomHdAction()
     end
     local zoomed = type(self.reader.isQuadrantZoomActive) == "function" and self.reader:isQuadrantZoomActive()
     if zoomed then
+        local qz = self.reader.quadrant_zoom
+        if type(qz) == "table" and qz.mode == "panel" and qz.is_hd == true
+            and type(self.reader.switchZoomToQuadrant) == "function" then
+            return self.reader:switchZoomToQuadrant(1)
+        end
         if type(self.reader.upgradeZoomToRaw) == "function" then
             return self.reader:upgradeZoomToRaw()
         end
         return false
     end
     local entered = false
-    if type(self.reader.enterQuadrantZoom) == "function" then
+    local eff = self:_getEffectiveSettings()
+    if eff.panel_zoom_enabled ~= false and type(self.reader.enterPanelZoom) == "function" then
+        entered = self.reader:enterPanelZoom() == true
+    end
+    if not entered and type(self.reader.enterQuadrantZoom) == "function" then
         entered = self.reader:enterQuadrantZoom(1) == true
     end
     if entered then
@@ -683,6 +692,15 @@ function Chrome:buildLongPressMenuItems(opts)
         { id = "reload", value = "reload", label = _("重新加载当前页") },
         { id = "jump", value = "jump", label = _("跳转到指定页码") },
     }
+    local zoomed = self.reader and type(self.reader.isQuadrantZoomActive) == "function"
+        and self.reader:isQuadrantZoomActive()
+    if zoomed then
+        local qz = self.reader.quadrant_zoom
+        if type(qz) == "table" and qz.mode == "panel" then
+            items[#items + 1] = { id = "switch_quadrant", value = "switch_quadrant", label = _("切换传统四象限") }
+        end
+        items[#items + 1] = { id = "exit_zoom", value = "exit_zoom", label = _("退出放大模式") }
+    end
     if is_admin then
         items[#items + 1] = { id = "set_cover", value = "set_cover", label = _("设为作品封面") }
     end
@@ -710,6 +728,15 @@ function Chrome:showPageLongPressMenu(opts)
             end
             if action_id == "zoom" then
                 this:_handleZoomHdAction()
+            elseif action_id == "switch_quadrant" then
+                if this.reader and type(this.reader.switchZoomToQuadrant) == "function" then
+                    this.reader:switchZoomToQuadrant(1)
+                end
+            elseif action_id == "exit_zoom" then
+                if this.reader and type(this.reader.exitQuadrantZoom) == "function" then
+                    this.reader:exitQuadrantZoom()
+                    this:_setDirty("partial")
+                end
             elseif action_id == "full_refresh" then
                 if this.reader and type(this.reader.triggerFullRefresh) == "function" then
                     this.reader:triggerFullRefresh()

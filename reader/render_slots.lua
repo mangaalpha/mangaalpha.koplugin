@@ -92,6 +92,8 @@ RenderSlots.DEFAULT_SETTINGS = {
     grayscale_mode = false,
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
+    panel_zoom_enabled = true,
+    panel_zoom_autorotate = true,
 }
 
 local SETTING_ALIAS_PAIRS = {

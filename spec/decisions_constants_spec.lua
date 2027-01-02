@@ -1,4 +1,4 @@
--- Verify Day-0 plugin metadata and all AT-01 ~ AT-17 constants (50 bindings) defined in docs/DECISIONS.md.
+-- Verify Day-0 plugin metadata and all AT-01 ~ AT-18 constants (53 bindings) defined in docs/DECISIONS.md.
 
 package.preload["gettext"] = function()
     return function(s)
@@ -127,5 +127,13 @@ describe("Day-0 plugin metadata and DECISIONS.md AT-* constants", function()
         local OfflineDownloader = require("offline.offline_downloader")
         assert.are.equal(33554432, OfflineStore.OFFLINE_MIN_FREE_MARGIN_BYTES)
         assert.are.equal(0.12, OfflineDownloader.OFFLINE_PROGRESS_THROTTLE_SEC)
+    end)
+
+    it("matches AT-18 constants in reader/panel_zoom.lua and reader/png_band_decoder.lua", function()
+        local PanelZoom = require("reader.panel_zoom")
+        local PngBandDecoder = require("reader.png_band_decoder")
+        assert.are.equal(768, PanelZoom.PANEL_DETECT_MAX_SIDE)
+        assert.are.equal(4194304, PngBandDecoder.STREAM_PNG_BAND_BYTES)
+        assert.are.equal(536870912, PngBandDecoder.STREAM_PNG_MAX_PIXELS)
     end)
 end)

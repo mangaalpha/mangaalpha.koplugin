@@ -782,6 +782,9 @@ function MangaReader:nextSlot()
         if type(self.quadrant_zoom.nextQuadrant) == "function" then
             self:_releaseZoomScaledBuffer()
             self.quadrant_zoom:nextQuadrant()
+            if self.chrome and type(self.chrome.syncFromReader) == "function" then
+                self.chrome:syncFromReader()
+            end
             local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
             self:_setDirty("partial", want)
             return true
@@ -834,6 +837,9 @@ function MangaReader:prevSlot()
         if type(self.quadrant_zoom.prevQuadrant) == "function" then
             self:_releaseZoomScaledBuffer()
             self.quadrant_zoom:prevQuadrant()
+            if self.chrome and type(self.chrome.syncFromReader) == "function" then
+                self.chrome:syncFromReader()
+            end
             local want = self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
             self:_setDirty("partial", want)
             return true
@@ -1099,6 +1105,21 @@ function MangaReader:onHoldReader(arg, ges)
     if self.chrome and type(self.chrome.handleHold) == "function" then
         if self.chrome:handleHold(g) then
             return true
+        end
+    end
+    local bars_visible = self.chrome and type(self.chrome.isBarsVisible) == "function"
+        and self.chrome:isBarsVisible()
+    if not bars_visible and not self._zoom_active
+        and type(g) == "table" and type(g.pos) == "table"
+        and type(self.enterPanelZoom) == "function" then
+        local eff = self:getEffectiveSettings()
+        if eff.panel_zoom_enabled ~= false then
+            local layout_rect = type(self._last_paint_layout) == "table" and self._last_paint_layout.rect or nil
+            if type(layout_rect) == "table" and Theme.rectContainsPoint(layout_rect, g.pos) then
+                if self:enterPanelZoom(g.pos, { require_hit = true }) then
+                    return true
+                end
+            end
         end
     end
     if self.chrome and type(self.chrome.showPageLongPressMenu) == "function" then

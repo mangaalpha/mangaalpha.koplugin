@@ -7,7 +7,7 @@
 | 模块 | 职责与边界 |
 | :--- | :--- |
 | `stream_reader.lua` | `StreamReader` 门面（保留 `AT-04`/`AT-05` 常量字面量并重导出纯函数）、`MangaReader` 生命周期、翻页/手势分发、双页零合成 `paintTo` 与销毁清理 |
-| `reader_remote_and_zoom.lua` | `MangaReader` 外部遥控绑定分发（`_bindRemoteControl`）与四象限放大 / `/raw` 原图升级渲染混入 |
+| `reader_remote_and_zoom.lua` | `MangaReader` 外部遥控绑定分发（`_bindRemoteControl`）与分镜智能放大 / 四象限放大 / `/raw` 原图升级渲染混入 |
 | `render_slots.lua` | 纯函数 `detectRamTier`、`isRtl`、`buildRenderSlots`（单页/切半/双页/85% 长图）与 5 套点击区方案 + RTL 镜像 + 4 向翻转计算 |
 | `reader_session_io.lua` | `MangaReader` 双层缓存（`raw_cache` + `decoded_stash`）、预取、Wi-Fi 保活/重连、清单与宽图探测混入 |
 | `reader_progress_and_covers.lua` | `MangaReader` 10s 进度防抖与原子发件箱回写、锁屏封面同步、423 解锁、管理员设封面与错误脱敏混入 |
@@ -19,7 +19,7 @@
 | `reader_chrome.lua` / `reader_bars.lua` / `reader_drawer_blocks.lua` | 唤醒顶底栏与双模 5 键 SVG 栏+5 项语义长按面板、跳页/长按/解锁弹窗与手势栈；自适应高度 3-Tab 抽屉组装 |
 | `page_source.lua` / `reader_settings.lua` | `PageDataSource` 契约与远程页源（预留离线切换点）；三层配置空间（`global`/`series`/`device`）与旧服 400 本地降级 |
 | `offload_client.lua` | 服务端算力卸载 v1（`eink_offload_v1`）能力解析、设备 ID 清洗、每槽卸载参数/缓存键规划与 `X-MA-*` 响应头解析 |
-| `eink_swipe_governor.lua` / `quadrant_zoom.lua` / `native_epub_bridge.lua` | `24×32` 残影全刷与非 MTK 扫页治理；四象限 + `/raw` 局部放大；在线 EPUB 移交 `ReaderUI` 与 `onEndOfBook` 续读 |
+| `eink_swipe_governor.lua` / `quadrant_zoom.lua` / `panel_zoom.lua` / `native_epub_bridge.lua` | `24×32` 残影全刷与非 MTK 扫页治理；四象限与分镜区域 `/raw` 局部放大；低内存连通域漫画分镜智能放大（`liblept` + 纯 LuaJIT 双引擎）；在线 EPUB 移交 `ReaderUI` 与 `onEndOfBook` 续读 |
 
 ## 五条硬红线
 

@@ -843,7 +843,15 @@ function ReaderBars.build(deps)
 
             local zoomed = self.reader and type(self.reader.isQuadrantZoomActive) == "function"
                 and self.reader:isQuadrantZoomActive()
-            local zoom_label = zoomed and tr("HD 原图") or tr("看大图")
+            local qz = self.reader and self.reader.quadrant_zoom or nil
+            local zoom_label = tr("看大图")
+            if zoomed then
+                if type(qz) == "table" and qz.mode == "panel" and qz.is_hd == true then
+                    zoom_label = tr("四象限")
+                else
+                    zoom_label = tr("HD 原图")
+                end
+            end
             local rot_label = tr("旋转")
             local crop_label = tr("裁白边")
             local set_label = tr("设置")

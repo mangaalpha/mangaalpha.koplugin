@@ -345,6 +345,9 @@ function QuadrantZoom.new(opts)
         parent_w = 0,
         parent_h = 0,
         quadrants = nil,
+        mode = "quadrant", -- "quadrant" | "panel"
+        panel_mode = nil,
+        auto_rotate_90 = false,
         current_index = nil,
         current_rect = nil,
         viewport_bb = nil, -- Owned zero-copy viewport handle (allocated == 0).
@@ -428,9 +431,64 @@ function QuadrantZoom:openQuadrant(parent_bb, start_index, opts)
     self.parent_w = pw
     self.parent_h = ph
     self.quadrants = QuadrantZoom.computeQuadrantRects(pw, ph, self.rtl, self.overlap_ratio)
+    self.mode = "quadrant"
+    self.panel_mode = nil
+    self.auto_rotate_90 = false
     self.active = true
 
     return self:selectQuadrant(start_index or 1)
+end
+
+--- Open an arbitrary panel region on a borrowed parent Blitbuffer using zero-copy viewport().
+--- Pre-computes traditional quadrants so nextQuadrant/prevQuadrant or switch-to-quadrant
+--- transitions smoothly to 1->2->3->4 without reopening parent_bb (UD-06, INVARIANT §1.1).
+-- @tparam BlitBuffer parent_bb borrowed parent buffer (must outlive open viewport)
+-- @tparam table rect { x, y, w, h } in parent_bb coordinates
+-- @tparam table|nil opts { rtl, is_rtl, overlap_ratio, panel_mode, rotate_90 }
+-- @treturn BlitBuffer|nil viewport_bb
+-- @treturn table|nil rect
+function QuadrantZoom:openRegion(parent_bb, rect, opts)
+    if parent_bb == nil then
+        return nil, "parent Blitbuffer required"
+    end
+    if type(rect) ~= "table" then
+        return nil, "region rect required"
+    end
+    if type(parent_bb.getWidth) ~= "function" or type(parent_bb.getHeight) ~= "function"
+        or type(parent_bb.viewport) ~= "function" then
+        return nil, "parent Blitbuffer missing required geometry/viewport methods"
+    end
+
+    local pw = math.floor(tonumber(parent_bb:getWidth()) or 0)
+    local ph = math.floor(tonumber(parent_bb:getHeight()) or 0)
+    if pw <= 0 or ph <= 0 then
+        return nil, "invalid parent Blitbuffer dimensions"
+    end
+
+    -- Release any previously owned viewport/HD buffers before switching borrowed parent.
+    self:_releaseOwnedBuffers()
+
+    local o = type(opts) == "table" and opts or {}
+    if o.rtl ~= nil then
+        self.rtl = (o.rtl == true)
+    elseif o.is_rtl ~= nil then
+        self.rtl = (o.is_rtl == true)
+    end
+    if o.overlap_ratio ~= nil then
+        self.overlap_ratio = tonumber(o.overlap_ratio) or QuadrantZoom.QUAD_ZOOM_OVERLAP_RATIO
+    end
+
+    self.parent_bb = parent_bb
+    self.parent_w = pw
+    self.parent_h = ph
+    self.quadrants = QuadrantZoom.computeQuadrantRects(pw, ph, self.rtl, self.overlap_ratio)
+    self.mode = "panel"
+    self.panel_mode = o.panel_mode or "panel"
+    self.auto_rotate_90 = (o.rotate_90 == true)
+    self.current_index = nil
+    self.active = true
+
+    return self:_bindViewport(rect)
 end
 
 --- Switch directly to quadrant 1..4, releasing previous viewport/HD buffers first.
@@ -443,18 +501,26 @@ function QuadrantZoom:selectQuadrant(idx)
     end
     local q_idx = clampInt(idx or 1, 1, 4)
     local q = self.quadrants[q_idx]
+    self.mode = "quadrant"
+    self.panel_mode = nil
+    self.auto_rotate_90 = false
     self.current_index = q_idx
     return self:_bindViewport(q)
 end
 
 --- Step forward through quadrants 1 -> 2 -> 3 -> 4 (bound to page-forward keys).
+--- When in panel zoom mode (current_index == nil), smoothly transitions into quadrant 1.
 -- @tparam table|nil opts { wrap = boolean }
 -- @treturn BlitBuffer|nil viewport_bb
 -- @treturn table|string rect or "boundary_end" when already at quadrant 4 without wrap
 -- @treturn int|nil new_index
 function QuadrantZoom:nextQuadrant(opts)
-    if not self.active or not self.current_index then
+    if not self.active then
         return nil, "quadrant zoom not open"
+    end
+    if self.mode == "panel" or not self.current_index then
+        local vp, rect = self:selectQuadrant(1)
+        return vp, rect, self.current_index
     end
     local wrap = type(opts) == "table" and (opts.wrap == true)
     if self.current_index >= 4 then
@@ -469,13 +535,18 @@ function QuadrantZoom:nextQuadrant(opts)
 end
 
 --- Step backward through quadrants 4 -> 3 -> 2 -> 1 (bound to page-back keys).
+--- When in panel zoom mode (current_index == nil), smoothly transitions into quadrant 4.
 -- @tparam table|nil opts { wrap = boolean }
 -- @treturn BlitBuffer|nil viewport_bb
 -- @treturn table|string rect or "boundary_start" when already at quadrant 1 without wrap
 -- @treturn int|nil new_index
 function QuadrantZoom:prevQuadrant(opts)
-    if not self.active or not self.current_index then
+    if not self.active then
         return nil, "quadrant zoom not open"
+    end
+    if self.mode == "panel" or not self.current_index then
+        local vp, rect = self:selectQuadrant(4)
+        return vp, rect, self.current_index
     end
     local wrap = type(opts) == "table" and (opts.wrap == true)
     if self.current_index <= 1 then
@@ -624,10 +695,16 @@ function QuadrantZoom:getCurrentRect()
     return copyRect(self.current_rect)
 end
 
---- Return concise status badge text (e.g. "象限 1/4" or "HD 原图 2.0x").
+--- Return concise status badge text (e.g. "象限 1/4", "HD 原图 2.0x", "分镜放大", "分镜 HD 原图 2.0x").
 function QuadrantZoom:getStatusText()
     if not self.active then
         return ""
+    end
+    if self.mode == "panel" then
+        if self.is_hd then
+            return string.format(_("分镜 HD 原图 %.1fx"), self.zoom_factor or 1.0)
+        end
+        return _("分镜放大")
     end
     if self.is_hd then
         return string.format(_("HD 原图 %.1fx"), self.zoom_factor or 1.0)
@@ -646,6 +723,9 @@ function QuadrantZoom:close()
     self.parent_w = 0
     self.parent_h = 0
     self.quadrants = nil
+    self.mode = "quadrant"
+    self.panel_mode = nil
+    self.auto_rotate_90 = false
     self.current_index = nil
     self.current_rect = nil
     self.zoom_factor = 1.0
