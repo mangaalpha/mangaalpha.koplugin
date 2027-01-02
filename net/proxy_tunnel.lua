@@ -1105,6 +1105,38 @@ function PoolRouter:cancel(task_id)
     return false
 end
 
+function PoolRouter:promoteToInteractive(task_id)
+    if task_id == nil then
+        return false, "not_found"
+    end
+    for i = 1, #self._pending do
+        local item = self._pending[i]
+        if item.id == task_id and not item.cancelled then
+            if item.lane == self._h.lane_interactive then
+                return true, "already_interactive"
+            end
+            if item.lane == self._h.lane_prefetch then
+                item.lane = self._h.lane_interactive
+                if type(item.req_opts) == "table" then
+                    item.req_opts.lane = self._h.lane_interactive
+                end
+                table.remove(self._pending, i)
+                local insert_pos = #self._pending + 1
+                for j = 1, #self._pending do
+                    if self._pending[j].lane ~= self._h.lane_interactive then
+                        insert_pos = j
+                        break
+                    end
+                end
+                table.insert(self._pending, insert_pos, item)
+                return true, "promoted_router"
+            end
+            return false, "not_found"
+        end
+    end
+    return false, "not_found"
+end
+
 function PoolRouter:cancelLane(norm_lane)
     local count = 0
     for i = #self._pending, 1, -1 do

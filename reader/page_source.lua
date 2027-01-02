@@ -51,6 +51,23 @@ local function shallowCopy(tbl)
     return out
 end
 
+local function buildInflightKey(book_id, req, is_raw, profile)
+    local p = type(profile) == "table" and profile or {}
+    local method = string.upper(tostring((type(req) == "table" and req.method) or "GET"))
+    local url = tostring((type(req) == "table" and req.url) or "")
+    return table.concat({
+        tostring(book_id or ""),
+        method,
+        url,
+        (is_raw == true) and "raw1" or "raw0",
+        (p.bypass_low_bw == true) and "lbw1" or "lbw0",
+        (p.prefer_high_res == true) and "hr1" or "hr0",
+        (p.force_transcode == true) and "ft1" or "ft0",
+    }, "\0")
+end
+
+PageSource.buildInflightKey = buildInflightKey
+
 local function isLowBandwidthHeader(headers)
     local raw = getHeaderCI(headers, "x-fk115-low-bandwidth")
     if raw == nil then
@@ -177,8 +194,11 @@ function RemotePageSource.new(api_client, opts)
         opts = opts,
         _closed = false,
         _next_handle_id = 0,
+        _next_listener_seq = 0,
         _inflight = {},
+        _inflight_by_key = {},
         _prefetch_tasks = {},
+        _handles = {},
     }, RemotePageSource)
 end
 
@@ -230,17 +250,80 @@ function RemotePageSource:getManifest(book_id, cb)
     end)
 end
 
+function RemotePageSource:_allocListenerHandle(preferred_id)
+    if preferred_id ~= nil and self._handles[preferred_id] == nil then
+        return preferred_id
+    end
+    local hid
+    repeat
+        self._next_listener_seq = self._next_listener_seq + 1
+        hid = "ps_" .. tostring(self._next_listener_seq)
+    until self._handles[hid] == nil
+    return hid
+end
+
 function RemotePageSource:_untrackEntry(entry)
     if not entry then
         return
     end
     self._inflight[entry.id] = nil
     self._prefetch_tasks[entry.id] = nil
+    if entry.key ~= nil and self._inflight_by_key[entry.key] == entry then
+        self._inflight_by_key[entry.key] = nil
+    end
+    if type(entry.listeners) == "table" then
+        for i = 1, #entry.listeners do
+            local hid = entry.listeners[i].handle_id
+            if hid ~= nil and self._handles[hid] and self._handles[hid].listener == entry.listeners[i] then
+                self._handles[hid] = nil
+            end
+        end
+    end
+end
+
+function RemotePageSource:_recomputeEntryPrefetch(entry)
+    local active_total = 0
+    local active_interactive = 0
+    local listeners = entry and entry.listeners or {}
+    for i = 1, #listeners do
+        local l = listeners[i]
+        if not l.cancelled then
+            active_total = active_total + 1
+            if not l.is_prefetch then
+                active_interactive = active_interactive + 1
+            end
+        end
+    end
+    if active_total > 0 then
+        if active_interactive == 0 then
+            entry.is_prefetch = true
+            self._prefetch_tasks[entry.id] = entry
+        else
+            entry.is_prefetch = false
+            self._prefetch_tasks[entry.id] = nil
+        end
+    end
+    return active_total, active_interactive
+end
+
+function RemotePageSource:_fanOut(entry, ok, body, meta, err)
+    local listeners = entry.listeners or {}
+    self:_untrackEntry(entry)
+    for i = 1, #listeners do
+        local l = listeners[i]
+        if not l.cancelled and type(l.cb) == "function" then
+            l.cb(ok, body, shallowCopy(meta), err)
+        end
+    end
 end
 
 function RemotePageSource:_findEntry(task_id)
     if task_id == nil then
         return nil
+    end
+    local binding = self._handles[task_id]
+    if binding and binding.entry then
+        return binding.entry
     end
     local direct = self._inflight[task_id]
     if direct then
@@ -318,15 +401,48 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
         or (type(slot_item) == "table" and slot_item.prefetch == true)
         or (profile.prefetch == true)
     local is_raw = type(slot_item) == "table" and slot_item.raw == true
+    local inflight_key = buildInflightKey(book_id, req, is_raw, profile)
+
+    -- In-flight dedup & prefetch-to-interactive lane promotion: piggyback on any live
+    -- identical request instead of issuing a duplicate HTTP download.
+    local existing = self._inflight_by_key[inflight_key]
+    if existing and not existing.cancelled and self._inflight[existing.id] == existing then
+        local handle_id = self:_allocListenerHandle(nil)
+        local listener = {
+            handle_id = handle_id,
+            cb = cb,
+            is_prefetch = is_prefetch,
+            cancelled = false,
+        }
+        existing.listeners[#existing.listeners + 1] = listener
+        self._handles[handle_id] = { entry = existing, listener = listener }
+        if (not is_prefetch) and existing.is_prefetch then
+            existing.is_prefetch = false
+            self._prefetch_tasks[existing.id] = nil
+            if type(pool.promoteToInteractive) == "function" and existing.pool_task_id ~= nil then
+                pcall(pool.promoteToInteractive, pool, existing.pool_task_id)
+            end
+        end
+        return handle_id
+    end
 
     self._next_handle_id = self._next_handle_id + 1
-    local entry = {
-        id = self._next_handle_id,
-        pool_task_id = nil,
+    local first_listener = {
+        handle_id = nil,
+        cb = cb,
         is_prefetch = is_prefetch,
         cancelled = false,
     }
+    local entry = {
+        id = self._next_handle_id,
+        key = inflight_key,
+        pool_task_id = nil,
+        is_prefetch = is_prefetch,
+        cancelled = false,
+        listeners = { first_listener },
+    }
     self._inflight[entry.id] = entry
+    self._inflight_by_key[inflight_key] = entry
     if is_prefetch then
         self._prefetch_tasks[entry.id] = entry
     end
@@ -373,34 +489,40 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
                 and (profile.bypass_low_bw ~= true or is_eink_req) then
                 local retry_profile = shallowCopy(profile)
                 retry_profile.bypass_low_bw = true
+                if not entry.is_prefetch then
+                    retry_profile.lane = "interactive"
+                    retry_profile.prefetch = false
+                end
                 if is_eink_req then
                     retry_profile.offload_plan = nil
                 end
-                local retry_req, retry_err = self.api_client:buildPageRequest(book_id, slot_item, retry_profile)
+                local retry_slot = slot_item
+                if not entry.is_prefetch and type(slot_item) == "table"
+                    and (slot_item.lane == "prefetch" or slot_item.prefetch == true) then
+                    retry_slot = shallowCopy(slot_item)
+                    retry_slot.lane = "interactive"
+                    retry_slot.prefetch = false
+                end
+                local retry_req, retry_err = self.api_client:buildPageRequest(book_id, retry_slot, retry_profile)
                 if retry_req then
                     dispatchAttempt(retry_req, 2)
                     return
                 end
-                self:_untrackEntry(entry)
-                if type(cb) == "function" then
-                    cb(false, nil, {
-                        status = res.status,
-                        headers = headers,
-                        applied_ops = offload_meta.applied_ops,
-                        orig_size = offload_meta.orig_size,
-                        crop_rect = offload_meta.crop_rect,
-                        out_size = offload_meta.out_size,
-                        offload_preset = offload_meta.offload_preset,
-                        offload_fallback = offload_fallback,
-                        offload_applied = offload_applied,
-                        low_bandwidth = true,
-                        archive_locked = false,
-                    }, retry_err or "retry_request_build_failed")
-                end
+                self:_fanOut(entry, false, nil, {
+                    status = res.status,
+                    headers = headers,
+                    applied_ops = offload_meta.applied_ops,
+                    orig_size = offload_meta.orig_size,
+                    crop_rect = offload_meta.crop_rect,
+                    out_size = offload_meta.out_size,
+                    offload_preset = offload_meta.offload_preset,
+                    offload_fallback = offload_fallback,
+                    offload_applied = offload_applied,
+                    low_bandwidth = true,
+                    archive_locked = false,
+                }, retry_err or "retry_request_build_failed")
                 return
             end
-
-            self:_untrackEntry(entry)
 
             local meta = {
                 status = res.status,
@@ -420,9 +542,7 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
 
             if archive_locked then
                 local lock_err = res.error or "ARCHIVE_LOCKED"
-                if type(cb) == "function" then
-                    cb(false, nil, meta, lock_err)
-                end
+                self:_fanOut(entry, false, nil, meta, lock_err)
                 return
             end
 
@@ -431,15 +551,11 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
                 if type(err_msg) ~= "string" or err_msg == "" then
                     err_msg = res.status and ("HTTP " .. tostring(res.status)) or "page_fetch_failed"
                 end
-                if type(cb) == "function" then
-                    cb(false, nil, meta, err_msg)
-                end
+                self:_fanOut(entry, false, nil, meta, err_msg)
                 return
             end
 
-            if type(cb) == "function" then
-                cb(true, res.body, meta, nil)
-            end
+            self:_fanOut(entry, true, res.body, meta, nil)
         end
 
         local returned_tid = pool:enqueue(cur_req, onDone)
@@ -450,9 +566,12 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
     end
 
     local first_tid = dispatchAttempt(req, 1)
-    if first_tid ~= nil and self._inflight[entry.id] then
-        -- Expose the underlying pool task id when available so callers can pass either handle cleanly.
-        return first_tid
+    if self._inflight[entry.id] == entry and not entry.cancelled then
+        -- Prefer underlying pool task id for the initial listener for backward compatibility.
+        local handle_id = self:_allocListenerHandle(first_tid)
+        first_listener.handle_id = handle_id
+        self._handles[handle_id] = { entry = entry, listener = first_listener }
+        return handle_id
     end
     return entry.id
 end
@@ -461,8 +580,49 @@ function RemotePageSource:cancelPrefetch(task_id_or_nil)
     local pool = self.api_client and self.api_client.pool
 
     if task_id_or_nil ~= nil then
+        local binding = self._handles[task_id_or_nil]
+        if binding then
+            self._handles[task_id_or_nil] = nil
+            local entry = binding.entry
+            local listener = binding.listener
+            if listener.cancelled then
+                return false
+            end
+            listener.cancelled = true
+            local active_total = self:_recomputeEntryPrefetch(entry)
+            if active_total == 0 then
+                entry.cancelled = true
+                local pid = entry.pool_task_id
+                self:_untrackEntry(entry)
+                if pool and type(pool.cancel) == "function" and pid ~= nil then
+                    return pool:cancel(pid) == true
+                end
+                return true
+            end
+            return true
+        end
+
         local entry = self:_findEntry(task_id_or_nil)
         if entry then
+            local active_interactive = select(2, self:_recomputeEntryPrefetch(entry))
+            if active_interactive > 0 then
+                local cancelled_any = false
+                for i = 1, #entry.listeners do
+                    local l = entry.listeners[i]
+                    if l.is_prefetch and not l.cancelled then
+                        l.cancelled = true
+                        if l.handle_id ~= nil and self._handles[l.handle_id]
+                            and self._handles[l.handle_id].listener == l then
+                            self._handles[l.handle_id] = nil
+                        end
+                        cancelled_any = true
+                    end
+                end
+                return cancelled_any
+            end
+            for i = 1, #entry.listeners do
+                entry.listeners[i].cancelled = true
+            end
             entry.cancelled = true
             local pid = entry.pool_task_id
             self:_untrackEntry(entry)
@@ -478,12 +638,20 @@ function RemotePageSource:cancelPrefetch(task_id_or_nil)
     end
 
     local to_cancel = {}
-    for _k, entry in pairs(self._prefetch_tasks) do
-        to_cancel[#to_cancel + 1] = entry
+    local mixed_entries = {}
+    for _k, entry in pairs(self._inflight) do
+        if entry.is_prefetch then
+            to_cancel[#to_cancel + 1] = entry
+        else
+            mixed_entries[#mixed_entries + 1] = entry
+        end
     end
     local count = 0
     for i = 1, #to_cancel do
         local entry = to_cancel[i]
+        for j = 1, #entry.listeners do
+            entry.listeners[j].cancelled = true
+        end
         entry.cancelled = true
         local pid = entry.pool_task_id
         self:_untrackEntry(entry)
@@ -491,6 +659,20 @@ function RemotePageSource:cancelPrefetch(task_id_or_nil)
             pcall(pool.cancel, pool, pid)
         end
         count = count + 1
+    end
+    -- On mixed/promoted entries, detach only prefetch listeners without touching the live interactive request.
+    for i = 1, #mixed_entries do
+        local entry = mixed_entries[i]
+        for j = 1, #entry.listeners do
+            local l = entry.listeners[j]
+            if l.is_prefetch and not l.cancelled then
+                l.cancelled = true
+                if l.handle_id ~= nil and self._handles[l.handle_id]
+                    and self._handles[l.handle_id].listener == l then
+                    self._handles[l.handle_id] = nil
+                end
+            end
+        end
     end
     return count
 end
@@ -511,10 +693,17 @@ function RemotePageSource:close()
         to_cancel[#to_cancel + 1] = entry
     end
     self._inflight = {}
+    self._inflight_by_key = {}
     self._prefetch_tasks = {}
+    self._handles = {}
     for i = 1, #to_cancel do
         local entry = to_cancel[i]
         entry.cancelled = true
+        if type(entry.listeners) == "table" then
+            for j = 1, #entry.listeners do
+                entry.listeners[j].cancelled = true
+            end
+        end
         if pool and type(pool.cancel) == "function" and entry.pool_task_id ~= nil then
             pcall(pool.cancel, pool, entry.pool_task_id)
         end

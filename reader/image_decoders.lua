@@ -31,6 +31,8 @@ if not ok_bit then
     bit_mod = nil
 end
 
+local PngBandDecoder = require("reader.png_band_decoder")
+
 local ImageDecoders = {}
 
 -- Precomputed BT.601 studio-range [16, 235] -> full-range [0, 255] table for libwebp MODE_YUV.
@@ -1025,9 +1027,26 @@ local function decodeViaKoMupdf(deps, bytes, opts)
 end
 
 local function decodePngSafe(deps, bytes, opts)
+    local cap_ok, cap_err = deps.checkWorkMemoryCap(bytes, opts)
     local valid, verr = validatePngIntegrity(bytes)
     if not valid then
+        if not cap_ok then
+            return nil, nil, cap_err or "image_exceeds_work_memory_cap"
+        end
         return nil, nil, verr or "invalid PNG"
+    end
+
+    if not cap_ok then
+        if opts.want_color ~= true then
+            local sbb, smeta, serr, sattempted = PngBandDecoder.decode(deps, bytes, opts)
+            if type(sbb) ~= "nil" then
+                return sbb, smeta, nil
+            end
+            if sattempted then
+                return nil, nil, serr or "PNG band decode failed"
+            end
+        end
+        return nil, nil, cap_err or "image_exceeds_work_memory_cap"
     end
 
     local bb, meta, err, attempted = decodeViaKoMupdf(deps, bytes, opts)

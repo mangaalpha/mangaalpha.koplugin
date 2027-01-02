@@ -26,6 +26,8 @@ if not ok_ffi then
     ffi = nil
 end
 
+local FastGrayScaler = require("reader.fast_gray_scaler")
+
 local ImageTransforms = {}
 
 -- ============================================================================
@@ -1033,6 +1035,16 @@ local function scaleBlitbufferCopy(deps, bb, dst_w, dst_h)
         end)
         if ok_sc and type(scaled) ~= "nil" then
             return scaled
+        end
+    end
+
+    if info.is_cdata and ffi and bpp == 1 and rot == 0
+        and tw <= sw and th <= sh and (tw < sw or th < sh) then
+        local fast_out = FastGrayScaler.scaleDown(bb, tw, th, {
+            bb_mod = deps.getBlitbuffer(),
+        })
+        if type(fast_out) ~= "nil" then
+            return fast_out
         end
     end
 

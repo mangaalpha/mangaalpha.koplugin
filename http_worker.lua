@@ -708,6 +708,51 @@ function Pool:enqueue(req_opts, on_done, on_progress)
     return self._proxy_router:enqueue(lane, req_opts, on_done, on_progress or req_opts.on_progress)
 end
 
+--- Promote an in-flight or queued prefetch task in-place to `LANE_INTERACTIVE`.
+function Pool:promoteToInteractive(task_id)
+    if self._closed or task_id == nil then return false, "not_found" end
+    local active_job = self._active[task_id]
+    if active_job and not active_job.done and not active_job.cancelled then
+        if active_job.lane == HttpWorker.LANE_INTERACTIVE then return true, "already_interactive" end
+        if active_job.lane == HttpWorker.LANE_PREFETCH then
+            self._active_by_lane[HttpWorker.LANE_PREFETCH] = math.max(
+                0, (self._active_by_lane[HttpWorker.LANE_PREFETCH] or 1) - 1
+            )
+            self._active_by_lane[HttpWorker.LANE_INTERACTIVE] =
+                (self._active_by_lane[HttpWorker.LANE_INTERACTIVE] or 0) + 1
+            active_job.lane = HttpWorker.LANE_INTERACTIVE
+            if type(active_job.req_opts) == "table" then active_job.req_opts.lane = HttpWorker.LANE_INTERACTIVE end
+            return true, "promoted_active"
+        end
+        return false, "not_found"
+    end
+    local pf_q = self._queues[HttpWorker.LANE_PREFETCH]
+    for idx = 1, #pf_q do
+        if pf_q[idx].id == task_id then
+            local job = table.remove(pf_q, idx)
+            if job.done or job.cancelled then return false, "not_found" end
+            job.lane = HttpWorker.LANE_INTERACTIVE
+            if type(job.req_opts) == "table" then job.req_opts.lane = HttpWorker.LANE_INTERACTIVE end
+            local iq = self._queues[HttpWorker.LANE_INTERACTIVE]
+            iq[#iq + 1] = job
+            self:_dispatch()
+            self:_ensurePollScheduled()
+            return true, "promoted_queued"
+        end
+    end
+    local iq = self._queues[HttpWorker.LANE_INTERACTIVE]
+    for idx = 1, #iq do
+        if iq[idx].id == task_id and not iq[idx].done and not iq[idx].cancelled then
+            return true, "already_interactive"
+        end
+    end
+    if self._proxy_router and type(self._proxy_router.promoteToInteractive) == "function" then
+        local ok_r, reason_r = self._proxy_router:promoteToInteractive(task_id)
+        if ok_r then return true, reason_r end
+    end
+    return false, "not_found"
+end
+
 --- Round-Robin pipe drain loop sharing a single `PIPE_POLL_BUDGET_SEC` (2ms) budget across all active workers.
 function Pool:pollOnce()
     local posix = self._posix or Posix.getCached()

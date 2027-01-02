@@ -667,12 +667,7 @@ local function dispatchDecode(bytes, fmt, dec_opts, custom_decoders)
             end
         end
     elseif fmt == "png" then
-        local cap_ok, cap_err = checkWorkMemoryCap(bytes, dec_opts)
-        if not cap_ok then
-            err = cap_err
-        else
-            bb, meta, err = Decoders.decodePngSafe(bytes, dec_opts)
-        end
+        bb, meta, err = Decoders.decodePngSafe(bytes, dec_opts)
     elseif fmt == "webp" then
         -- Prefer libwebp.so.7 direct scaling/cropping; fall back to KOReader's ffi/webp
         -- (WebPAnimDecoder*, exported in Android libkoreader-monolibtic.so) ONLY when direct

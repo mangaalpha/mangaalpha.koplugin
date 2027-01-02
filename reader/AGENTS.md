@@ -13,7 +13,9 @@
 | `reader_progress_and_covers.lua` | `MangaReader` 10s 进度防抖与原子发件箱回写、锁屏封面同步、423 解锁、管理员设封面与错误脱敏混入 |
 | `image_pipeline.lua` | `ImagePipeline` 门面（保留 `AT-03` 常量）、FFI 库探测、魔数与头尺寸探测、解码路由、`decodeAndTransform` 与 `decodeRegionCrop` |
 | `image_transforms.lua` | 字节预算与 Step 6 显示视口放大规划（`computeDisplayTarget`）、256B 色阶/反色 LUT、保守贴边裁白边、`Blitbuffer` 变换与 `safeFree` |
-| `image_decoders.lua` | 四大原生解码器（`libturbojpeg`、`libpng16` 校验 + MuPDF、`libwebp`、`32 MiB` 独立 MuPDF `fz_context` 兜底） |
+| `fast_gray_scaler.lua` | 无卸载 `TYPE_BB8` 定点流式 `k×k` 盒式抗摩尔纹 + 双线性快缩（仅单行 `~2~4 KiB` 缓冲）及裸灰阶条带直缩 |
+| `png_band_decoder.lua` | 超 `work_max_bytes` 大尺寸灰阶 PNG `<= 4 MiB` 水平条带流式解码（先纯 Lua CRC + `libz` 预校验护盾，零 `fork()`、零 `/tmp`） |
+| `image_decoders.lua` | 四大原生解码器（`libturbojpeg`、`libpng16` 校验 + 条带流/MuPDF、`libwebp`、`32 MiB` 独立 MuPDF `fz_context` 兜底） |
 | `reader_chrome.lua` / `reader_bars.lua` / `reader_drawer_blocks.lua` | 唤醒顶底栏与双模 5 键 SVG 栏+5 项语义长按面板、跳页/长按/解锁弹窗与手势栈；自适应高度 3-Tab 抽屉组装 |
 | `page_source.lua` / `reader_settings.lua` | `PageDataSource` 契约与远程页源（预留离线切换点）；三层配置空间（`global`/`series`/`device`）与旧服 400 本地降级 |
 | `offload_client.lua` | 服务端算力卸载 v1（`eink_offload_v1`）能力解析、设备 ID 清洗、每槽卸载参数/缓存键规划与 `X-MA-*` 响应头解析 |
