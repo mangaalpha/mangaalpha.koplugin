@@ -493,9 +493,10 @@ describe("QuadrantZoom panel region mode, /raw HD upgrade & 1->2->3->4 transitio
         assert.are.equal(hd_bb, qz:getCurrentBlitbuffer())
         assert.are.same({ x = 200, y = 300, w = 1600, h = 800 }, captured_regions[1])
         assert.is_true(qz.auto_rotate_90) -- preserved through HD upgrade!
-        assert.are.equal("分镜 HD 原图 1.2x", qz:getStatusText())
+        assert.are.equal(1.25, qz.zoom_factor)
+        assert.are.equal(string.format("分镜 HD 原图 %.1fx", 1.25), qz:getStatusText())
         I18n.setLanguageMode("en")
-        assert.are.equal("Panel HD 1.2x", qz:getStatusText())
+        assert.are.equal(string.format("Panel HD %.1fx", 1.25), qz:getStatusText())
         I18n.setLanguageMode("zh_CN")
 
         -- nextQuadrant() from panel mode transitions cleanly into Quadrant 1, frees vp_panel & hd_bb, clears auto_rotate_90
