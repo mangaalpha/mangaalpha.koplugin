@@ -714,8 +714,9 @@ function Icons.paint(bb, icon_id, x, y, size, fg_color, bg_color, opts)
     local rx = math.floor(x or 0)
     local ry = math.floor(y or 0)
 
+    local ok_paint = true
     if type(bb) == "table" and type(bb.paintIcon) == "function" then
-        bb:paintIcon(rx, ry, sz, tostring(icon_id or ""), fg_color, bg_color, stamp)
+        ok_paint = pcall(bb.paintIcon, bb, rx, ry, sz, tostring(icon_id or ""), fg_color, bg_color, stamp)
     end
     local blit_fn = getMethod(bb, "blitFrom")
     if blit_fn then
@@ -725,7 +726,11 @@ function Icons.paint(bb, icon_id, x, y, size, fg_color, bg_color, opts)
         local sh = get_h and math.floor(tonumber(get_h(stamp)) or sz) or sz
         pcall(blit_fn, bb, stamp, rx, ry, 0, 0, sw, sh)
     end
-    return true
+    if type(opts) == "table" and opts.no_cache == true then
+        safeFree(stamp)
+        _stats.freed = _stats.freed + 1
+    end
+    return ok_paint
 end
 
 -- Explicit full cache teardown (§1.1): frees every cached Blitbuffer immediately.

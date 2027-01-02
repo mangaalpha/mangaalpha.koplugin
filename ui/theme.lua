@@ -76,6 +76,7 @@ Theme.DEFAULT_THEME_MODE = "follow_host"
 Theme.LOCAL_STATES = {
     NONE = "none",
     QUEUED = "queued",
+    DOWNLOADING = "downloading",
     READY = "ready",
 }
 
@@ -662,7 +663,8 @@ function Theme.getScreenMetrics(screen)
 end
 
 local function normalizeLocalState(raw)
-    if raw == Theme.LOCAL_STATES.READY or raw == Theme.LOCAL_STATES.QUEUED or raw == Theme.LOCAL_STATES.NONE then
+    if raw == Theme.LOCAL_STATES.READY or raw == Theme.LOCAL_STATES.DOWNLOADING
+        or raw == Theme.LOCAL_STATES.QUEUED or raw == Theme.LOCAL_STATES.NONE then
         return raw
     end
     return Theme.LOCAL_STATES.NONE
@@ -796,6 +798,11 @@ function Theme.formatItemBadge(item)
             return base .. " · " .. _("离线"), local_state
         end
         return _("离线"), local_state
+    elseif local_state == Theme.LOCAL_STATES.DOWNLOADING then
+        if base ~= "" then
+            return base .. " · " .. _("下载中"), local_state
+        end
+        return _("下载中"), local_state
     end
     return base, local_state
 end

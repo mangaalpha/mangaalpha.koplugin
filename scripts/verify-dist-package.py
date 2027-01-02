@@ -45,7 +45,7 @@ INCLUDE_TOP_FILES: tuple[str, ...] = (
     "remote_control.lua",
 )
 
-INCLUDE_LUA_DIRS: tuple[str, ...] = ("net", "ui", "reader")
+INCLUDE_LUA_DIRS: tuple[str, ...] = ("net", "ui", "reader", "offline")
 
 FORBIDDEN_DIRS: frozenset[str] = frozenset({
     "scripts",

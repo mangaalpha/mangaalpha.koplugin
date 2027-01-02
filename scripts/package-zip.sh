@@ -31,7 +31,7 @@ INCLUDE_TOP_FILES = [
     "diag_logger.lua",
     "remote_control.lua",
 ]
-INCLUDE_DIRS = ["net", "ui", "reader"]
+INCLUDE_DIRS = ["net", "ui", "reader", "offline"]
 
 files = []
 for name in INCLUDE_TOP_FILES:

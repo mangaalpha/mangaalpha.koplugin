@@ -1575,6 +1575,17 @@ local function buildPluginBlocks(view, content_w)
     addInfoBlock(blocks, view, "plugin_storage_cache", "临时缓存 (cache)", cache_summary, content_w)
     addInfoBlock(blocks, view, "plugin_storage_downloads", "离线下载 (downloads)", downloads_summary, content_w)
 
+    view._offline_manager_button = addButtonBlock(blocks, view, "plugin_offline_manage", "离线缓存管理", content_w,
+        function() view:openOfflineManager() end, { base_h = 62 })
+    view._clear_read_offline_button = addButtonBlock(blocks, view, "plugin_clear_read_offline", "清理已读离线缓存", content_w,
+        function() view:clearReadOfflineCache() end, { base_h = 62 })
+    view._auto_delete_read_offline_toggle = addToggleBlock(blocks, view, "plugin_auto_delete_read_offline",
+        "读完自动删离线缓存", prefs.auto_delete_read_offline == true, content_w, function(next_val)
+            local target = (type(next_val) == "boolean") and next_val
+                or (view.device_prefs.auto_delete_read_offline ~= true)
+            view:setDevicePref("auto_delete_read_offline", target)
+        end, { subtitle = "默认关闭，读完且进度安全入箱后自动清理该卷离线缓存" })
+
     local plugin_ver = type(view._formatPluginVersion) == "function"
         and view:_formatPluginVersion() or view.PLUGIN_VERSION
     addInfoBlock(blocks, view, "plugin_version", "插件版本", plugin_ver, content_w)

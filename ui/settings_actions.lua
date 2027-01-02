@@ -167,7 +167,8 @@ function SettingsActions.attach(SettingsView, helpers)
                 return false, "invalid_refresh_interval"
             end
             norm_val = num
-        elseif key == "exit_to_native" or key == "lockscreen_manga_cover" or key == "keep_wifi_alive" then
+        elseif key == "exit_to_native" or key == "lockscreen_manga_cover"
+            or key == "keep_wifi_alive" or key == "auto_delete_read_offline" then
             norm_val = (value == true)
         end
 
@@ -633,6 +634,117 @@ function SettingsActions.attach(SettingsView, helpers)
         self:_markDirty("ui")
         if type(self.on_cache_cleared) == "function" then
             self.on_cache_cleared(res)
+        end
+        return res
+    end
+
+    function SettingsView:_resolveOfflineDownloader()
+        if type(self.offline_downloader_fn) == "function" then
+            local ok_d, dl = pcall(self.offline_downloader_fn)
+            if ok_d and type(dl) == "table" then
+                return dl
+            end
+        end
+        return type(self.offline_downloader) == "table" and self.offline_downloader or nil
+    end
+
+    function SettingsView:_resolveOfflineScopeKey()
+        if type(self.offline_scope_key_fn) == "function" then
+            local ok_s, sk = pcall(self.offline_scope_key_fn)
+            if ok_s and type(sk) == "string" and sk ~= "" then
+                return sk
+            end
+        end
+        if type(self.scope_key) == "string" and self.scope_key ~= "" then
+            return self.scope_key
+        end
+        local OfflineStore = Util.tryRequire("offline/offline_store")
+        local auth = type(self.config) == "table" and type(self.config.auth) == "table" and self.config.auth or {}
+        local origin = (type(auth.server_url) == "string" and auth.server_url ~= "") and auth.server_url
+            or (type(self.api_client) == "table" and self.api_client.server_url)
+            or ""
+        local function nonEmpty(v)
+            return (type(v) == "string" and v ~= "") and v or nil
+        end
+        local uid = nonEmpty(type(self.account) == "table" and self.account.username or nil)
+            or nonEmpty(auth.username)
+            or nonEmpty(type(self.api_client) == "table" and self.api_client.username or nil)
+        if uid == nil and type(self.api_client) == "table"
+            and type(self.api_client.scope_key) == "string" and self.api_client.scope_key ~= "" then
+            return self.api_client.scope_key
+        end
+        if origin ~= "" and type(OfflineStore) == "table" and type(OfflineStore.computeScopeKey) == "function" then
+            return OfflineStore.computeScopeKey(origin, uid or "default")
+        end
+        return nil
+    end
+
+    function SettingsView:openOfflineManager(opts)
+        local OfflineUI = Util.tryRequire("ui/offline_ui")
+        if type(OfflineUI) ~= "table" or type(OfflineUI.openOfflineManager) ~= "function" then
+            self.status_text = _("离线缓存管理模块不可用")
+            self:rebuild()
+            self:_markDirty("ui")
+            return nil, "offline_ui_unavailable"
+        end
+        local options = type(opts) == "table" and opts or {}
+        local scope_key = options.scope_key or self:_resolveOfflineScopeKey()
+        local dlg = OfflineUI.openOfflineManager({
+            offline_store = options.offline_store,
+            downloader = options.downloader or self:_resolveOfflineDownloader(),
+            scope_key = scope_key,
+            storage_opts = self.storage_opts,
+            modal_sheet = self.modal_sheet,
+            theme = self.theme,
+            screen = options.screen or self.screen,
+            ui_manager = options.ui_manager or self.ui_manager,
+            text_scale = self.text_scale,
+            auto_show = options.auto_show,
+            on_open_book = options.on_open_book or self.on_open_offline_book,
+            on_changed = function(action, res)
+                self.storage_usage = self:computeStorageUsage()
+                if action == "clear_read" and type(res) == "table" then
+                    self.status_text = I18n.f(
+                        "已清理已读离线缓存：%d 卷（释放 %s）",
+                        tonumber(res.deleted_count) or 0,
+                        Util.formatBytes(res.freed_bytes or 0)
+                    )
+                end
+                if not self._closed then
+                    self:rebuild()
+                    self:_markDirty("ui")
+                end
+                if type(self.on_offline_changed) == "function" then
+                    self.on_offline_changed(action, res)
+                end
+            end,
+        })
+        self._active_dialog = dlg
+        return dlg, nil
+    end
+
+    function SettingsView:clearReadOfflineCache(opts)
+        local OfflineStore = (type(opts) == "table" and opts.offline_store) or Util.tryRequire("offline/offline_store")
+        if type(OfflineStore) ~= "table" or type(OfflineStore.clearReadOfflineBooks) ~= "function" then
+            self.status_text = _("离线缓存模块不可用")
+            self:rebuild()
+            self:_markDirty("ui")
+            return { deleted_count = 0, freed_bytes = 0 }
+        end
+        local scope_key = (type(opts) == "table" and opts.scope_key) or self:_resolveOfflineScopeKey()
+        local res = (type(scope_key) == "string" and scope_key ~= "")
+            and OfflineStore.clearReadOfflineBooks(scope_key, self.storage_opts)
+            or { deleted_count = 0, freed_bytes = 0 }
+        self.storage_usage = self:computeStorageUsage()
+        self.status_text = I18n.f(
+            "已清理已读离线缓存：%d 卷（释放 %s）",
+            tonumber(res.deleted_count) or 0,
+            Util.formatBytes(res.freed_bytes or 0)
+        )
+        self:rebuild()
+        self:_markDirty("ui")
+        if type(self.on_offline_changed) == "function" then
+            self.on_offline_changed("clear_read", res)
         end
         return res
     end

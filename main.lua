@@ -857,15 +857,24 @@ function MangaAlpha:_getApiClient()
             end
         end
         local ram_info = self:_getRamTierInfo()
+        local scope_key = nil
+        if type(auth.server_url) == "string" and auth.server_url ~= "" then
+            local OfflineStore = safeRequire("offline.offline_store")
+            if type(OfflineStore) == "table" and type(OfflineStore.computeScopeKey) == "function" then
+                scope_key = OfflineStore.computeScopeKey(auth.server_url, auth.username)
+            end
+        end
         local ok, inst = pcall(ApiClient.new, {
             server_url = auth.server_url,
             api_key = auth.api_key,
+            username = (type(auth.username) == "string" and auth.username ~= "") and auth.username or nil,
             insecure_tls = auth.insecure_tls == true,
             proxy_mode = auth.proxy_mode,
             proxy_url = auth.proxy_url,
             proxy_username = auth.proxy_username,
             proxy_password = auth.proxy_password,
             device_id = self:_resolveDeviceId(),
+            scope_key = scope_key,
             storage = storage,
             storage_opts = self.storage_opts,
             pool = self.http_pool,
@@ -995,9 +1004,10 @@ function MangaAlpha:syncAuthCapabilitiesAndSettings(opts)
         return false, "unconfigured"
     end
 
-    if self._cloud_sync_server_url ~= server_url then
+    if self._cloud_sync_server_url ~= server_url or self._cloud_sync_api_key ~= api_key then
         self._cloud_sync_done = false
         self._cloud_sync_server_url = server_url
+        self._cloud_sync_api_key = api_key
     end
     if self._cloud_sync_in_flight == true then
         if cb then cb(false, "in_flight") end
@@ -1036,6 +1046,38 @@ function MangaAlpha:syncAuthCapabilitiesAndSettings(opts)
                 this._cloud_sync_in_flight = false
                 if cb then cb(false, status_data, meta) end
                 return
+            end
+            if type(status_data) == "table" and type(status_data.username) == "string"
+                and status_data.username ~= "" then
+                api_client.username = status_data.username
+                if type(api_client.server_url) == "string" and api_client.server_url ~= "" then
+                    local OfflineStore = safeRequire("offline.offline_store")
+                    if type(OfflineStore) == "table" and type(OfflineStore.computeScopeKey) == "function" then
+                        api_client.scope_key = OfflineStore.computeScopeKey(api_client.server_url, status_data.username)
+                    end
+                end
+                local st = this:_getStorage()
+                if type(st) == "table" and type(st.saveAuth) == "function" then
+                    local need_save = true
+                    if type(st.loadConfig) == "function" then
+                        local ok_c, cur_cfg = pcall(st.loadConfig, this.storage_opts)
+                        if ok_c and type(cur_cfg) == "table" and type(cur_cfg.auth) == "table"
+                            and cur_cfg.auth.username == status_data.username then
+                            need_save = false
+                        end
+                    end
+                    if need_save then
+                        pcall(st.saveAuth, { username = status_data.username }, this.storage_opts)
+                    end
+                end
+                if type(this._active_shell) == "table" and this._active_shell._closed ~= true then
+                    if type(this._active_shell.auth) == "table" then
+                        this._active_shell.auth.username = status_data.username
+                    end
+                    if type(this._active_shell._resolveOfflineScopeKey) == "function" then
+                        pcall(this._active_shell._resolveOfflineScopeKey, this._active_shell)
+                    end
+                end
             end
             local caps = (type(status_data) == "table" and type(status_data.parsed_capabilities) == "table")
                 and status_data.parsed_capabilities
@@ -1212,6 +1254,7 @@ function MangaAlpha:init()
     self._cloud_sync_in_flight = false
     self._cloud_sync_done = false
     self._cloud_sync_server_url = nil
+    self._cloud_sync_api_key = nil
     self:_getRamTierInfo()
 
     -- 0. Crash/power-loss safety net: restore any leftover host screensaver backup immediately.
@@ -1242,6 +1285,13 @@ function MangaAlpha:init()
             prune_opts.tmp_max_age_sec = 0
             diag:xpcall("storage.prune_orphan_temps", function()
                 storage.pruneOrphanTempFiles(prune_opts)
+            end)
+        end
+        -- 0d. Lightweight non-blocking sweep of stale orphan .part files under mangaalpha_offline/.
+        local OfflineStore = safeRequire("offline.offline_store")
+        if type(OfflineStore) == "table" and type(OfflineStore.sweepOrphanParts) == "function" then
+            diag:xpcall("offline.sweep_orphan_parts", function()
+                OfflineStore.sweepOrphanParts(self.storage_opts)
             end)
         end
     end
@@ -1318,6 +1368,9 @@ function MangaAlpha:openBookshelf(launch_opts)
         end
         if type(a.api_key) == "string" and a.api_key ~= "" then
             auth_patch.api_key = a.api_key
+        end
+        if type(a.username) == "string" and a.username ~= "" then
+            auth_patch.username = a.username
         end
         if a.insecure_tls ~= nil then
             auth_patch.insecure_tls = a.insecure_tls == true
@@ -1473,6 +1526,7 @@ function MangaAlpha:onCloseWidget()
     self._cloud_sync_in_flight = false
     self._cloud_sync_done = false
     self._cloud_sync_server_url = nil
+    self._cloud_sync_api_key = nil
     if type(self._cloud_reader_settings) == "table" and type(self._cloud_reader_settings.close) == "function" then
         pcall(self._cloud_reader_settings.close, self._cloud_reader_settings)
     end
@@ -1498,6 +1552,10 @@ function MangaAlpha:onExit()
         diag:xpcall("epub_bridge.on_exit", function()
             bridge:onExit()
         end)
+    end
+    local offline_dl = package.loaded["offline.offline_downloader"] or package.loaded["offline/offline_downloader"]
+    if type(offline_dl) == "table" and type(offline_dl.cancelAllActive) == "function" then
+        pcall(offline_dl.cancelAllActive)
     end
     local http_worker = self:_getHttpWorker()
     if http_worker and type(http_worker.closeAll) == "function" then

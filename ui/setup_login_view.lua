@@ -1475,9 +1475,11 @@ function SetupLoginView:submitPasswordLogin(server_url, username, password, inse
                 return
             end
 
+            local verified_user = (type(data.username) == "string" and data.username ~= "") and data.username or uname
             local auth = {
                 server_url = norm_url,
                 api_key = data.api_key,
+                username = verified_user,
                 insecure_tls = use_insecure,
                 proxy_mode = self.proxy_mode,
                 proxy_url = self.proxy_url,
@@ -1602,9 +1604,12 @@ function SetupLoginView:submitApiKeyLogin(server_url, api_key, insecure_tls, cb)
                 return
             end
 
+            local verified_user = (type(status_data.username) == "string" and status_data.username ~= "")
+                and status_data.username or nil
             local auth = {
                 server_url = norm_url,
                 api_key = clean_key,
+                username = verified_user,
                 insecure_tls = use_insecure,
                 proxy_mode = self.proxy_mode,
                 proxy_url = self.proxy_url,

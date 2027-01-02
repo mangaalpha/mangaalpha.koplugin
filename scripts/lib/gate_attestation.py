@@ -67,6 +67,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "net/**",
         "ui/**",
         "reader/**",
+        "offline/**",
         "LICENSE",
         "NOTICE",
         "README.md",
@@ -77,6 +78,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "net/**",
         "ui/**",
         "reader/**",
+        "offline/**",
         "scripts/fuzz/**",
     ),
     "eink_3platform_real_visual": (
@@ -84,6 +86,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "net/**",
         "ui/**",
         "reader/**",
+        "offline/**",
         "scripts/kobo-shim/**",
         "scripts/e2e/**",
     ),
@@ -92,6 +95,7 @@ GATE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "net/**",
         "ui/**",
         "reader/**",
+        "offline/**",
         "scripts/fuzz/**",
         "scripts/kobo-shim/**",
         "scripts/e2e/**",
@@ -114,6 +118,7 @@ KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "remote_control.lua",
         "net/**",
         "reader/**",
+        "offline/**",
         "scripts/fuzz/**",
     ),
     "arm64-lowram-soak": (
@@ -127,6 +132,7 @@ KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "remote_control.lua",
         "net/**",
         "reader/**",
+        "offline/**",
         "scripts/fuzz/**",
     ),
     "arm64-eink-resource-matrix": (
@@ -134,6 +140,7 @@ KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "net/**",
         "ui/**",
         "reader/**",
+        "offline/**",
         "scripts/heavy-verify/**",
     ),
     "arm64-android14-apk": (
@@ -141,6 +148,7 @@ KO_GCP_STAGE_PATH_RULES: dict[str, tuple[str, ...]] = {
         "net/**",
         "ui/**",
         "reader/**",
+        "offline/**",
         "scripts/e2e/**",
     ),
 }

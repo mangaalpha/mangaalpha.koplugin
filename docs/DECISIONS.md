@@ -11,7 +11,7 @@
 - **UD-05（墨水屏在线书架、16阶视觉、直达、EPUB 与离线单卷缓存）**：采用 16 阶墨水屏灰阶层次、微圆角/细分割线与零动画设计复刻电纸书书架、多版本详情与书架设置，**严禁扫 KOReader 本地书**；主屏精简顶栏含系统状态、全局搜索胶囊及具备前光硬件时常驻直显的 `[☀ 亮度]`/`[☀ Light]` 按钮，底置 **6-Tab**（首页 / 书库 / 收藏 / 列表 / 历史 / 设置）默认 `icon_text`（上 SVG 图章+下短字+底部居中 `3dp` 短黑激活条，设置可切 `icon_only`）；支持 `MangaAlpha.mangaalpha` 与 Kobo NickelMenu / KUAL 直达；配对主推 `mangaalpha.txt`（可选 `insecure_tls=1`）导入即焚 + 手输 Key 与账密换签；砍 AI/CV 气泡与连续条漫（长竖图 85% 分段）；`v0.4.0` 起支持写入插件私有隔离目录的单卷/批量流式离线缓存（`LANE_DOWNLOAD` 单并发 `64 KiB` 流式写盘）、离线书架直读及 EPUB 离线交 `ReaderUI`（离线漫画由 `MangaReader` 打开）。
 - **UD-06（墨水屏阅读器、双模底栏、三层配置与巧思）**：采用呼出顶栏（具备前光硬件时常驻直显 `[☀ 亮度]`/`[☀ Light]` + 收藏本页，禁网页阅读器按钮）、紧凑无滑块水平跳页条（RTL 镜像）、底栏 5 键（默认 `icon_text` 可切 `icon_only`，第 4 格「看大图」，5 键配语义长按快捷面板）、长按 5 项菜单、自适应零滚动 3-Tab 抽屉与 256B LUT 净底色阶（彩屏等比缩放）+ 反色；采用 `koreader.reader.global` / `series.<id>` / `device.<id>` 三层配置（本地优先、旧服 400 降级）；支持内存预算内放大全屏、保守裁白边、单页/切半/双页（Cover First）、四象限+`/raw` 局部原图、双路径无闪扫页+`24×32` 残影全刷、实体键/遥控、默认隐藏页码与每页全刷；支持休眠漫画封面锁屏（不改宿主 `lastfile` 自动还原）、亮屏 Wi-Fi 保活、断网重试、离线直读及按 `scope_key` 隔离的进度发件箱重连回放。
 
-## 二、 AI 工程折中透明区（AT-* · 48 常量）
+## 二、 AI 工程折中透明区（AT-* · 50 常量）
 
 | ID | 常量绑定（`file: CONST = value`） | 理由 |
 | :--- | :--- | :--- |
@@ -31,3 +31,4 @@
 | **AT-14** | `reader/offload_client.lua: DEVICE_ID_MAX_LEN = 64` | `koreader.reader.device.<deviceId>` 键长上限与清洗边界 |
 | **AT-15** | `remote_control.lua: REMOTE_MAX_REL_STEP = 50` | 外部远程单次相对翻页步数上限防异常刷屏 |
 | **AT-16** | `storage.lua: ORPHAN_PART_MAX_AGE_SEC = 3600` | 孤儿未完成 .part 临时文件默认过期清扫时长（秒） |
+| **AT-17** | `offline/offline_store.lua: OFFLINE_MIN_FREE_MARGIN_BYTES = 33554432`<br>`offline/offline_downloader.lua: OFFLINE_PROGRESS_THROTTLE_SEC = 0.12` | 离线缓存留 32M 安全裕量；下载进度源头节流 `<= 10 Hz` 且保首尾帧 |

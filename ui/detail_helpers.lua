@@ -1173,10 +1173,19 @@ function Util.buildHeaderFrame(view)
     local pad_h = 14
     local pad_v = 8
     local content_w = math.max(200, metrics.w - pad_h * 2)
-    local cta_sz = view._continue_button and type(view._continue_button.getSize) == "function"
-        and view._continue_button:getSize() or nil
+    local cta_group = HorizontalGroup:new{ align = "center" }
+    if view._offline_button then
+        cta_group[#cta_group + 1] = view._offline_button
+        if HorizontalSpan then
+            cta_group[#cta_group + 1] = HorizontalSpan:new{ width = 8 }
+        end
+    end
+    if view._continue_button then
+        cta_group[#cta_group + 1] = view._continue_button
+    end
+    local cta_sz = type(cta_group.getSize) == "function" and cta_group:getSize() or nil
     local actual_cta_w = (type(cta_sz) == "table" and tonumber(cta_sz.w)) or 0
-    local cta_w = math.max(140, math.floor(content_w * 0.28), actual_cta_w)
+    local cta_w = math.max(140, math.floor(content_w * 0.30), actual_cta_w)
     local gap_w = 12
     local left_w = math.max(120, content_w - cta_w - gap_w)
     local back_sz = view._back_button and type(view._back_button.getSize) == "function"
@@ -1214,7 +1223,7 @@ function Util.buildHeaderFrame(view)
     end
 
     -- FrameContainer in KOReader sizes to child width rather than self.width, so insert an
-    -- explicit HorizontalSpan filler to right-align [继续阅读] and guarantee >= gap_w (12px)
+    -- explicit HorizontalSpan filler to right-align [离线下载][继续阅读] and guarantee >= gap_w (12px)
     -- whitespace even when a cold series has no synopsis TextBoxWidget on narrow 600px screens.
     local left_sz = type(left_col.getSize) == "function" and left_col:getSize() or nil
     local left_nat_w = math.min(left_w, (type(left_sz) == "table" and tonumber(left_sz.w)) or 0)
@@ -1234,7 +1243,7 @@ function Util.buildHeaderFrame(view)
             TextWidget:new{ text = "", face = Font:getFace("smallinfofont", 10), fgcolor = ink },
         }
     end
-    top_row[#top_row + 1] = view._continue_button
+    top_row[#top_row + 1] = cta_group
 
     local header_rows = VerticalGroup:new{ align = "left" }
     header_rows[#header_rows + 1] = top_row

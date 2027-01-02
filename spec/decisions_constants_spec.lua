@@ -1,4 +1,4 @@
--- Verify Day-0 plugin metadata and all AT-01 ~ AT-16 constants (48 bindings) defined in docs/DECISIONS.md.
+-- Verify Day-0 plugin metadata and all AT-01 ~ AT-17 constants (50 bindings) defined in docs/DECISIONS.md.
 
 package.preload["gettext"] = function()
     return function(s)
@@ -120,5 +120,12 @@ describe("Day-0 plugin metadata and DECISIONS.md AT-* constants", function()
     it("matches AT-16 constant in storage.lua", function()
         local Storage = require("storage")
         assert.are.equal(3600, Storage.ORPHAN_PART_MAX_AGE_SEC)
+    end)
+
+    it("matches AT-17 constants in offline/offline_store.lua and offline/offline_downloader.lua", function()
+        local OfflineStore = require("offline.offline_store")
+        local OfflineDownloader = require("offline.offline_downloader")
+        assert.are.equal(33554432, OfflineStore.OFFLINE_MIN_FREE_MARGIN_BYTES)
+        assert.are.equal(0.12, OfflineDownloader.OFFLINE_PROGRESS_THROTTLE_SEC)
     end)
 end)

@@ -38,6 +38,10 @@ function ShellSubviews.attach(EinkShell, deps)
         self:_unscheduleStatusBarClock()
         self:_stopWifiKeepalive()
         self:cancelInFlightRequests()
+        self:_resetOfflineDownloader()
+        if not self:_hasValidAuth() then
+            self.user_id = nil
+        end
         self:_freeAllCovers()
         self:_freeTransientWidgets()
         if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then
@@ -98,16 +102,23 @@ function ShellSubviews.attach(EinkShell, deps)
         if self._closed then
             return
         end
+        self:_resetOfflineDownloader()
         if type(new_auth) == "table" then
             self.auth = {
                 server_url = new_auth.server_url or "",
                 api_key = new_auth.api_key or "",
+                username = (type(new_auth.username) == "string" and new_auth.username ~= "") and new_auth.username or nil,
                 insecure_tls = new_auth.insecure_tls == true,
                 proxy_mode = new_auth.proxy_mode,
                 proxy_url = new_auth.proxy_url,
                 proxy_username = new_auth.proxy_username,
                 proxy_password = new_auth.proxy_password,
             }
+            if self.auth.username ~= nil then
+                self.user_id = self.auth.username
+            else
+                self.user_id = nil
+            end
             self._explicit_auth = nil
         else
             self:_loadConfigAndPrefs()
@@ -390,6 +401,92 @@ function ShellSubviews.attach(EinkShell, deps)
     end
 
     -- ========================================================================
+    -- Offline Scope Key & Single-Concurrency Downloader Lifecycle
+    -- ========================================================================
+
+    function EinkShell:_resetOfflineDownloader()
+        local dl = self.offline_downloader
+        self.offline_downloader = nil
+        self._offline_downloader_scope_key = nil
+        if type(dl) == "table" and type(dl.cancelAll) == "function" then
+            pcall(dl.cancelAll, dl)
+        end
+    end
+
+    function EinkShell:_resolveOfflineScopeKey()
+        local OfflineStore = H.safeRequire("offline/offline_store")
+        if type(OfflineStore) ~= "table" or type(OfflineStore.computeScopeKey) ~= "function" then
+            return (type(self.api_client) == "table" and type(self.api_client.scope_key) == "string"
+                and self.api_client.scope_key ~= "") and self.api_client.scope_key or nil
+        end
+        local origin = (type(self.auth) == "table" and type(self.auth.server_url) == "string" and self.auth.server_url ~= "")
+            and self.auth.server_url
+            or (type(self.api_client) == "table" and self.api_client.server_url)
+            or ""
+        if origin == "" then
+            return nil
+        end
+        local function nonEmpty(v)
+            return (type(v) == "string" and v ~= "") and v or nil
+        end
+        local uid = nonEmpty(type(self.auth) == "table" and self.auth.username or nil)
+            or nonEmpty(type(self.api_client) == "table" and self.api_client.username or nil)
+            or nonEmpty(self.user_id)
+        local scope_key
+        if uid ~= nil then
+            scope_key = OfflineStore.computeScopeKey(origin, uid)
+            if type(self.api_client) == "table" then
+                self.api_client.scope_key = scope_key
+            end
+        elseif type(self.api_client) == "table"
+            and type(self.api_client.scope_key) == "string"
+            and self.api_client.scope_key ~= "" then
+            -- Preserve verified scope_key already computed on api_client; NEVER overwrite with "default".
+            scope_key = self.api_client.scope_key
+        else
+            scope_key = OfflineStore.computeScopeKey(origin, "default")
+        end
+        if self._offline_downloader_scope_key ~= nil and self._offline_downloader_scope_key ~= scope_key then
+            self:_resetOfflineDownloader()
+        end
+        return scope_key
+    end
+
+    function EinkShell:_getOfflineDownloader()
+        local scope_key = self:_resolveOfflineScopeKey()
+        if type(self.offline_downloader) == "table" then
+            local dl_sk = self.offline_downloader.scope_key or self._offline_downloader_scope_key
+            if scope_key == nil or (dl_sk ~= nil and dl_sk ~= scope_key) then
+                self:_resetOfflineDownloader()
+            else
+                return self.offline_downloader
+            end
+        end
+        if not scope_key or not self.api_client then
+            return nil
+        end
+        local OfflineDownloader = H.safeRequire("offline/offline_downloader")
+        if type(OfflineDownloader) == "table" and type(OfflineDownloader.new) == "function" then
+            local uid = (type(self.auth) == "table" and type(self.auth.username) == "string" and self.auth.username ~= "")
+                and self.auth.username
+                or (type(self.api_client) == "table" and type(self.api_client.username) == "string"
+                    and self.api_client.username ~= "" and self.api_client.username)
+                or self.user_id
+                or "default"
+            self.offline_downloader = OfflineDownloader.new({
+                api_client = self.api_client,
+                storage_opts = self.storage_opts,
+                scope_key = scope_key,
+                server_origin = self.auth and self.auth.server_url or "",
+                user_id = uid,
+            })
+            self._offline_downloader_scope_key = scope_key
+            return self.offline_downloader
+        end
+        return nil
+    end
+
+    -- ========================================================================
     -- 6th-Tab Embedded SettingsView Lifecycle
     -- ========================================================================
 
@@ -427,6 +524,20 @@ function ShellSubviews.attach(EinkShell, deps)
             modal_sheet = self._raw_modal_sheet,
             ui_manager = self.ui_manager,
             network_mgr = self.network_mgr,
+            offline_downloader_fn = function()
+                return self:_getOfflineDownloader()
+            end,
+            offline_scope_key_fn = function()
+                return self:_resolveOfflineScopeKey()
+            end,
+            on_open_offline_book = function(book, ctx)
+                return self:openBook(book, ctx)
+            end,
+            on_offline_changed = function()
+                if self.mode == "shelf" and self.is_offline then
+                    self:_loadOfflineShelf()
+                end
+            end,
             on_open_search = function()
                 self:openSearchDialog()
             end,

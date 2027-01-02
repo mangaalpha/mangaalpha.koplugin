@@ -122,6 +122,7 @@ def _populate_mini_plugin_repo(repo: Path, *, version: str = "0.1.0", include_ko
     _write(repo / "net" / "http_transport.lua", "local M = {}\nreturn M\n")
     _write(repo / "ui" / "theme.lua", "local M = {}\nreturn M\n")
     _write(repo / "reader" / "stream_reader.lua", "local M = {}\nreturn M\n")
+    _write(repo / "offline" / "offline_store.lua", "local M = {}\nreturn M\n")
     _write(
         repo / "docs" / "DECISIONS.md",
         "# Decisions\n\n"

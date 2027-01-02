@@ -445,6 +445,13 @@ function SettingsView:reloadConfig()
 
     local cfg = self:_loadConfigSafe()
     self.config = cfg
+    if type(self.account) == "table" and type(cfg) == "table" and type(cfg.auth) == "table" then
+        if type(cfg.auth.username) == "string" and cfg.auth.username ~= "" then
+            self.account.username = cfg.auth.username
+        elseif cfg.auth.api_key == "" then
+            self.account.username = nil
+        end
+    end
     self.device_prefs = self:_extractDevicePrefs(cfg)
     self.text_scale = self.theme.clampTextScale(self.device_prefs.text_scale or self.text_scale or 1.0)
     return cfg
@@ -482,6 +489,9 @@ function SettingsView:_extractDevicePrefs(cfg)
     end
     if prefs.keep_wifi_alive == nil then
         prefs.keep_wifi_alive = true
+    end
+    if prefs.auto_delete_read_offline == nil then
+        prefs.auto_delete_read_offline = false
     end
     local raw_display = type(cfg) == "table" and rawget(cfg, "display") or nil
     local raw_theme = raw.theme_mode
@@ -1256,6 +1266,18 @@ function SettingsView:computeStorageUsage()
     local epub_b, epub_f = Util.measureDir(zones.epub_temp)
     local cache_b, cache_f = Util.measureDir(zones.cache)
     local dl_b, dl_f = Util.measureDir(zones.downloads)
+    local OfflineStore = Util.tryRequire("offline/offline_store")
+    if type(OfflineStore) == "table" then
+        local root_fn = OfflineStore.getRootDir or OfflineStore.getOfflineRoot
+        if type(root_fn) == "function" then
+            local ok_off, off_root = pcall(root_fn, self.storage_opts)
+            if ok_off and type(off_root) == "string" and off_root ~= "" and off_root ~= zones.downloads then
+                local off_b, off_f = Util.measureDir(off_root)
+                dl_b = dl_b + off_b
+                dl_f = dl_f + off_f
+            end
+        end
+    end
     return {
         covers_bytes = covers_b,
         covers_files = covers_f,

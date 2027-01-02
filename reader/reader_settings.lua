@@ -39,6 +39,7 @@ ReaderSettings.DEVICE_ONLY_KEYS = {
     language = true,
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
+    auto_delete_read_offline = true,
 }
 
 -- Complete reader/filter/device defaults (1:1 aligned with Android e-ink edition, no continuous webtoon).
@@ -96,6 +97,7 @@ ReaderSettings.DEFAULTS = {
     },
     lockscreen_manga_cover = true,
     keep_wifi_alive = true,
+    auto_delete_read_offline = false,
 }
 
 -- Enum whitelists (notably excludes continuous webtoon scrolling per UD-05).

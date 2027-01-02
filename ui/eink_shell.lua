@@ -240,6 +240,7 @@ function EinkShell:_loadConfigAndPrefs(restore_shelf_state)
     self.auth = {
         server_url = type(auth.server_url) == "string" and auth.server_url or "",
         api_key = type(auth.api_key) == "string" and auth.api_key or "",
+        username = (type(auth.username) == "string" and auth.username ~= "") and auth.username or nil,
         insecure_tls = auth.insecure_tls == true,
         proxy_mode = type(auth.proxy_mode) == "string" and auth.proxy_mode or nil,
         proxy_url = type(auth.proxy_url) == "string" and auth.proxy_url or nil,
@@ -1496,6 +1497,9 @@ function EinkShell:_teardownResources()
     self:_unscheduleStatusBarClock()
     self:_stopWifiKeepalive()
     self:cancelInFlightRequests()
+    if type(self._resetOfflineDownloader) == "function" then
+        self:_resetOfflineDownloader()
+    end
     self:_freeAllCovers()
     self:_freeTransientWidgets()
     if self._embedded_settings and type(self._embedded_settings.onCloseWidget) == "function" then

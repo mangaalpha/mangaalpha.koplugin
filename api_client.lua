@@ -697,6 +697,14 @@ function ApiClient.new(opts)
         owns_pool = true
     end
     local server_url = type(opts.server_url) == "string" and opts.server_url:gsub("/+$", "") or ""
+    local username = (type(opts.username) == "string" and opts.username ~= "") and opts.username or nil
+    local scope_key = (type(opts.scope_key) == "string" and opts.scope_key ~= "") and opts.scope_key or nil
+    if scope_key == nil and server_url ~= "" and username ~= nil then
+        local ok_os, OfflineStore = pcall(require, "offline.offline_store")
+        if ok_os and type(OfflineStore) == "table" and type(OfflineStore.computeScopeKey) == "function" then
+            scope_key = OfflineStore.computeScopeKey(server_url, username)
+        end
+    end
     local writer_id
     if type(opts.progress_writer_id) == "string"
         and #opts.progress_writer_id == 32
@@ -708,7 +716,9 @@ function ApiClient.new(opts)
     local client = setmetatable({
         server_url = server_url,
         api_key = opts.api_key,
+        username = username,
         device_id = opts.device_id,
+        scope_key = scope_key,
         insecure_tls = opts.insecure_tls == true,
         custom_cafile = opts.custom_cafile,
         pool = pool,
@@ -747,10 +757,25 @@ function ApiClient:setProxyConfig(proxy_cfg)
     end
 end
 
+function ApiClient:_syncScopeKey()
+    if type(self.server_url) ~= "string" or self.server_url == "" then
+        self.scope_key = nil
+        return nil
+    end
+    local ok_os, OfflineStore = pcall(require, "offline.offline_store")
+    if ok_os and type(OfflineStore) == "table" and type(OfflineStore.computeScopeKey) == "function" then
+        self.scope_key = OfflineStore.computeScopeKey(self.server_url, self.username)
+        return self.scope_key
+    end
+    return self.scope_key
+end
+
 function ApiClient:applyAuthConfig(auth)
     if type(auth) ~= "table" then
         return
     end
+    local prev_url = self.server_url
+    local prev_key = self.api_key
     if type(auth.server_url) == "string" then
         local normalized = auth.server_url:gsub("/+$", "")
         if normalized ~= self.server_url then
@@ -759,6 +784,20 @@ function ApiClient:applyAuthConfig(auth)
     end
     if auth.api_key ~= nil then
         self:setApiKey(auth.api_key)
+    end
+    local creds_changed = (self.server_url ~= prev_url)
+        or (auth.api_key ~= nil and auth.api_key ~= prev_key)
+    if auth.username ~= nil then
+        self.username = (type(auth.username) == "string" and auth.username ~= "") and auth.username or nil
+    elseif self.api_key == "" or creds_changed then
+        self.username = nil
+    end
+    if type(auth.scope_key) == "string" and auth.scope_key ~= "" then
+        self.scope_key = auth.scope_key
+    elseif self.server_url == "" or self.api_key == "" then
+        self.scope_key = nil
+    elseif self.username ~= nil or creds_changed or auth.username == "" then
+        self:_syncScopeKey()
     end
     if auth.insecure_tls ~= nil then
         self:setInsecureTls(auth.insecure_tls == true)
@@ -806,7 +845,11 @@ function ApiClient:testProxyConnection(server_url, opts, cb)
 end
 
 function ApiClient:setServerUrl(url)
-    self.server_url = type(url) == "string" and url:gsub("/+$", "") or ""
+    local next_url = type(url) == "string" and url:gsub("/+$", "") or ""
+    if next_url ~= self.server_url then
+        self.scope_key = nil
+    end
+    self.server_url = next_url
     self.server_capabilities = {}
     self.parsed_capabilities = OffloadClient.parseCapabilities(nil)
     self.cloud_settings_supported = true
@@ -816,6 +859,15 @@ function ApiClient:setServerUrl(url)
 end
 
 function ApiClient:setApiKey(api_key)
+    if api_key == nil or api_key == "" then
+        self.api_key = api_key
+        self.username = nil
+        self.scope_key = nil
+        return
+    end
+    if self.api_key ~= api_key then
+        self.username = nil
+    end
     self.api_key = api_key
 end
 
@@ -963,6 +1015,10 @@ function ApiClient:checkAuthStatus(cb)
         local parsed_caps = OffloadClient.parseCapabilities(caps)
         self.server_capabilities = caps
         self.parsed_capabilities = parsed_caps
+        if type(data) == "table" and type(data.username) == "string" and data.username ~= "" then
+            self.username = data.username
+            self:_syncScopeKey()
+        end
         if type(cb) == "function" then
             cb(true, {
                 claimed = data.claimed == true,
@@ -1362,6 +1418,7 @@ local function buildCasRemoveOpts(storage_opts, entry)
             remove_opts.expected_completed = entry.completed == true
         end
         if entry.write_seq ~= nil then remove_opts.expected_write_seq = entry.write_seq end
+        if type(entry.scope_key) == "string" and entry.scope_key ~= "" then remove_opts.scope_key = entry.scope_key end
     end
     return remove_opts
 end
@@ -1464,6 +1521,14 @@ function ApiClient:flushProgressOutbox(storage_mod, storage_opts, cb)
             return
         end
         local item = items[idx]
+        local item_scope = type(item.entry) == "table" and item.entry.scope_key or nil
+        if type(self.scope_key) == "string" and self.scope_key ~= ""
+            and type(item_scope) == "string" and item_scope ~= ""
+            and item_scope ~= self.scope_key then
+            summary.skipped = (summary.skipped or 0) + 1
+            processNext()
+            return
+        end
         self:getBook(item.book_id, function(get_ok, book_data)
             if not get_ok then
                 summary.failed = summary.failed + 1

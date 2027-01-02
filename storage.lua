@@ -268,6 +268,27 @@ function Storage.getDataRoot(opts)
     return trimTrailingSlashes(base_dir) .. "/mangaalpha"
 end
 
+-- Private isolated offline cache root under DataStorage:getDataDir()/mangaalpha_offline.
+-- NEVER writes to or scans KOReader public/local book directories (UD-05).
+function Storage.getOfflineRoot(opts)
+    if opts and type(opts.offline_root) == "string" and opts.offline_root ~= "" then
+        return trimTrailingSlashes(opts.offline_root)
+    end
+    local base_dir
+    if opts and type(opts.data_dir) == "string" and opts.data_dir ~= "" then
+        base_dir = opts.data_dir
+    else
+        local ds = getDataStorage(opts)
+        if ds and type(ds.getDataDir) == "function" then
+            base_dir = ds:getDataDir()
+        end
+    end
+    if type(base_dir) ~= "string" or base_dir == "" then
+        error("Storage.getOfflineRoot: data_dir unavailable (DataStorage not loaded)")
+    end
+    return trimTrailingSlashes(base_dir) .. "/mangaalpha_offline"
+end
+
 function Storage.getSettingsDir(opts)
     if opts and type(opts.settings_dir) == "string" and opts.settings_dir ~= "" then
         return trimTrailingSlashes(opts.settings_dir)
@@ -783,6 +804,7 @@ local VALID_PROXY_MODES = {
 }
 
 local AUTH_DEFAULTS = {
+    username = "",
     proxy_mode = "off",
     proxy_url = "",
     proxy_username = "",
@@ -854,6 +876,9 @@ local function normalizeConfig(raw)
     auth.server_url = type(auth_in.server_url) == "string" and auth_in.server_url or ""
     auth.api_key = type(auth_in.api_key) == "string" and auth_in.api_key or ""
     auth.insecure_tls = auth_in.insecure_tls == true
+    if auth_in.username ~= nil then
+        auth.username = type(auth_in.username) == "string" and auth_in.username or ""
+    end
     if auth_in.proxy_mode ~= nil then
         auth.proxy_mode = normalizeProxyMode(auth_in.proxy_mode)
     end
@@ -921,11 +946,17 @@ function Storage.saveAuth(auth_fields, opts)
         return false, "invalid_auth_fields"
     end
     local cfg = Storage.loadConfig(opts)
+    local prev_url = cfg.auth.server_url or ""
+    local prev_key = cfg.auth.api_key or ""
     for k, v in pairs(auth_fields) do
         if k == "insecure_tls" then
             cfg.auth.insecure_tls = v == true
         elseif k == "proxy_mode" then
             cfg.auth.proxy_mode = normalizeProxyMode(v)
+        elseif k == "username" then
+            if type(v) == "string" then
+                cfg.auth.username = v
+            end
         elseif k == "server_url" or k == "api_key"
             or k == "proxy_url" or k == "proxy_username"
             or k == "proxy_password" or k == "device_id"
@@ -937,12 +968,18 @@ function Storage.saveAuth(auth_fields, opts)
             cfg.auth[k] = v
         end
     end
+    if auth_fields.username == nil
+        and ((auth_fields.api_key ~= nil and tostring(auth_fields.api_key) ~= prev_key)
+            or (auth_fields.server_url ~= nil and tostring(auth_fields.server_url) ~= prev_url)) then
+        cfg.auth.username = ""
+    end
     return Storage.saveConfig(cfg, opts)
 end
 
 function Storage.clearAuth(opts)
     local cfg = Storage.loadConfig(opts)
     cfg.auth.api_key = ""
+    cfg.auth.username = ""
     if opts and opts.clear_server == true then
         cfg.auth.server_url = ""
         cfg.auth.insecure_tls = false
@@ -1206,6 +1243,23 @@ function Storage.loadProgressOutbox(opts)
     return data, nil
 end
 
+function Storage.loadProgressOutboxForScope(scope_key, opts)
+    local outbox, err = Storage.loadProgressOutbox(opts)
+    if type(scope_key) ~= "string" or scope_key == "" then
+        return outbox, err
+    end
+    local filtered = {}
+    for k, entry in pairs(outbox) do
+        if type(entry) == "table" then
+            local es = entry.scope_key
+            if es == nil or es == "" or es == scope_key then
+                filtered[k] = entry
+            end
+        end
+    end
+    return filtered, err
+end
+
 local function positiveIntPage(val)
     local n = tonumber(val)
     if n and n == n and n ~= math.huge and n ~= -math.huge and n >= 1 then
@@ -1219,8 +1273,10 @@ function Storage.enqueueProgress(entry, opts)
         return false, "invalid_progress_entry"
     end
     local book_id = tostring(entry.book_id)
+    local scope_key = (type(entry.scope_key) == "string" and entry.scope_key ~= "") and entry.scope_key or nil
+    local storage_key = scope_key and (scope_key .. "::" .. book_id) or book_id
     local outbox = Storage.loadProgressOutbox(opts)
-    local prev = type(outbox[book_id]) == "table" and outbox[book_id] or nil
+    local prev = type(outbox[storage_key]) == "table" and outbox[storage_key] or nil
 
     local merged = prev and shallowCopyTable(prev) or {}
     for k, v in pairs(entry) do
@@ -1284,10 +1340,13 @@ function Storage.enqueueProgress(entry, opts)
         prev_seq = math.floor(prev_seq)
     end
     merged.book_id = book_id
+    if scope_key then
+        merged.scope_key = scope_key
+    end
     merged.client_ts = now_ts
     merged.write_seq = prev_seq + 1
 
-    outbox[book_id] = merged
+    outbox[storage_key] = merged
     local ok, err = Storage.atomicWriteLuaTable(Storage.getProgressOutboxPath(opts), outbox, opts)
     if not ok then
         return false, err
@@ -1299,8 +1358,23 @@ function Storage.removeProgressOutbox(book_id, opts)
     if book_id == nil or tostring(book_id) == "" then
         return false, "invalid_book_id"
     end
-    local key = tostring(book_id)
+    local raw_key = tostring(book_id)
+    local scope_key = (type(opts) == "table" and type(opts.scope_key) == "string" and opts.scope_key ~= "")
+        and opts.scope_key or nil
     local outbox = Storage.loadProgressOutbox(opts)
+    local key = raw_key
+    if scope_key then
+        local scoped_key = scope_key .. "::" .. raw_key
+        if outbox[scoped_key] ~= nil then
+            key = scoped_key
+        elseif outbox[raw_key] ~= nil then
+            local existing = outbox[raw_key]
+            if type(existing) == "table" and existing.scope_key ~= nil
+                and existing.scope_key ~= "" and existing.scope_key ~= scope_key then
+                return true, nil
+            end
+        end
+    end
     local current = outbox[key]
     if current == nil then
         return true, nil

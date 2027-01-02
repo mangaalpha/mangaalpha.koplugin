@@ -324,17 +324,56 @@ function Methods:flushProgressNow(opts)
     -- Step 1: True atomic write into persistent progress outbox FIRST.
     -- Explicit in-reader navigation (including backward jumps / re-reads) represents
     -- authoritative latest user intent and must force-overwrite stale higher outbox entries.
+    local scope_key = (type(self.scope_key) == "string" and self.scope_key ~= "") and self.scope_key
+        or (type(self.api_client) == "table" and type(self.api_client.scope_key) == "string"
+            and self.api_client.scope_key ~= "" and self.api_client.scope_key)
+        or (type(self.book) == "table" and type(self.book.offline_scope_key) == "string"
+            and self.book.offline_scope_key ~= "" and self.book.offline_scope_key)
+        or nil
+    local offline_store = self.offline_store
+    if offline_store == nil and scope_key ~= nil then
+        offline_store = Theme.safeRequire("offline.offline_store")
+    end
+
+    if type(offline_store) == "table" and scope_key ~= nil
+        and type(offline_store.updateLocalProgress) == "function" then
+        pcall(offline_store.updateLocalProgress, scope_key, book_id, page, completed, self.storage_opts)
+    end
+
     local saved_entry = nil
+    local outbox_persisted = false
     if self.storage and type(self.storage.enqueueProgress) == "function" then
         local call_ok, enq_ok, enq_err, saved = pcall(self.storage.enqueueProgress, {
             book_id = book_id,
+            scope_key = scope_key,
             page = page,
             completed = completed,
             force = true,
         }, self.storage_opts)
-        if call_ok and enq_ok and enq_err == nil and type(saved) == "table" then
-            saved_entry = saved
+        if call_ok and enq_ok and enq_err == nil then
+            outbox_persisted = true
+            if type(saved) == "table" then
+                saved_entry = saved
+            end
         end
+    end
+
+    local function maybeAutoDeleteOffline()
+        if not completed or scope_key == nil or self._auto_deleted_offline_book_id == book_id then
+            return
+        end
+        if type(offline_store) ~= "table" or type(offline_store.deleteOfflineBook) ~= "function" then
+            return
+        end
+        local eff = type(self.getEffectiveSettings) == "function" and self:getEffectiveSettings() or nil
+        if type(eff) == "table" and eff.auto_delete_read_offline == true then
+            self._auto_deleted_offline_book_id = book_id
+            pcall(offline_store.deleteOfflineBook, scope_key, book_id, self.storage_opts)
+        end
+    end
+
+    if completed and outbox_persisted then
+        maybeAutoDeleteOffline()
     end
 
     -- Step 2: Patch server with strictly `{ page, completed }` (zero unknown fields).
@@ -351,14 +390,22 @@ function Methods:flushProgressNow(opts)
                 rm_opts[k] = v
             end
         end
+        if scope_key ~= nil then
+            rm_opts.scope_key = scope_key
+        end
         rm_opts.expected_client_ts = saved_entry and saved_entry.client_ts or nil
         rm_opts.expected_page = page
         rm_opts.expected_completed = completed
         rm_opts.expected_write_seq = saved_entry and saved_entry.write_seq or nil
 
         self.api_client:patchReadProgress(book_id, payload, function(ok)
-            if ok and self.storage and type(self.storage.removeProgressOutbox) == "function" then
-                pcall(self.storage.removeProgressOutbox, book_id, rm_opts)
+            if ok then
+                if self.storage and type(self.storage.removeProgressOutbox) == "function" then
+                    pcall(self.storage.removeProgressOutbox, book_id, rm_opts)
+                end
+                if completed and not outbox_persisted then
+                    maybeAutoDeleteOffline()
+                end
             end
             if type(self.on_progress_saved) == "function" then
                 pcall(self.on_progress_saved, book_id, payload, ok)

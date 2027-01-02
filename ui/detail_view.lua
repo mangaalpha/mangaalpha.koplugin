@@ -271,9 +271,15 @@ function DetailView:paintTo(bb, x, y)
     end
     local cta_w = 0
     if self._continue_button and type(self._continue_button.paintTo) == "function" then
-        local csz = type(self._continue_button.getSize) == "function" and self._continue_button:getSize() or { w = 160, h = 44 }
-        cta_w = (csz.w or 160) + 12
-        self._continue_button:paintTo(bb, rx + w - pad_h - (csz.w or 160), cur_y)
+        local csz = type(self._continue_button.getSize) == "function" and self._continue_button:getSize() or { w = 140, h = 44 }
+        cta_w = (csz.w or 140) + 12
+        self._continue_button:paintTo(bb, rx + w - pad_h - (csz.w or 140), cur_y)
+    end
+    if self._offline_button and type(self._offline_button.paintTo) == "function" then
+        local osz = type(self._offline_button.getSize) == "function" and self._offline_button:getSize() or { w = 96, h = 44 }
+        local ow = osz.w or 96
+        self._offline_button:paintTo(bb, rx + w - pad_h - cta_w - ow + 4, cur_y)
+        cta_w = cta_w + ow + 8
     end
     local title_w = math.max(60, w - pad_h * 2 - back_w - cta_w)
     local title_pt = self.theme.scaleFont(18, self.text_scale)
@@ -772,8 +778,25 @@ function DetailView:rebuild()
     }
 
     local header_content_w = math.max(200, self.metrics.w - 28)
-    local cta_w = math.max(140, math.floor(header_content_w * 0.28))
-    local left_col_w = math.max(140, header_content_w - cta_w - 12)
+    local offline_w = math.max(82, math.floor(header_content_w * 0.13))
+    local cta_w = math.max(116, math.floor(header_content_w * 0.20))
+    local left_col_w = math.max(140, header_content_w - cta_w - offline_w - 20)
+
+    self._offline_button = self.theme.MonoButton:new{
+        text = _("离线下载"),
+        width = offline_w,
+        font_size = 14,
+        padding_h = math.floor(6 * self.text_scale + 0.5),
+        padding_v = math.floor(6 * self.text_scale + 0.5),
+        bordersize = self.theme.BORDER_THIN,
+        enabled = #self.books > 0,
+        text_scale = self.text_scale,
+        screen = self.screen,
+        show_parent = self,
+        callback = function()
+            self:openOfflineDownloadDialog()
+        end,
+    }
 
     self._continue_button = self.theme.MonoButton:new{
         text = _("继续阅读"),
@@ -956,6 +979,98 @@ function DetailView:_markDirty(refresh_mode, region)
             self.ui_manager:setDirty(self, refresh_mode or "ui")
         end
     end
+end
+
+function DetailView:_resolveOfflineContext()
+    local store = self.offline_store or Util.tryRequire("offline.offline_store")
+    local scope_key = self.scope_key
+    if (type(scope_key) ~= "string" or scope_key == "") and type(self.api_client) == "table" then
+        if type(self.api_client.scope_key) == "string" and self.api_client.scope_key ~= "" then
+            scope_key = self.api_client.scope_key
+        elseif type(self.api_client.server_url) == "string" and self.api_client.server_url ~= ""
+            and type(store) == "table" and type(store.computeScopeKey) == "function" then
+            scope_key = store.computeScopeKey(self.api_client.server_url, self.user_id or self.api_client.username)
+        end
+    end
+    return store, scope_key, self.offline_downloader
+end
+
+function DetailView:_mergeOfflineStates(books)
+    if type(books) ~= "table" or #books == 0 then
+        return
+    end
+    local store, scope_key, downloader = self:_resolveOfflineContext()
+    if type(scope_key) ~= "string" or scope_key == "" then
+        return
+    end
+    for i = 1, #books do
+        local nb = books[i]
+        if type(nb) == "table" and nb.id and nb.id ~= "" and (nb.local_state == nil or nb.local_state == "none") then
+            local state = nil
+            if type(downloader) == "table" and type(downloader.getBookState) == "function" then
+                local ok_s, st = pcall(downloader.getBookState, downloader, nb.id)
+                if ok_s and (st == "ready" or st == "downloading" or st == "queued") then
+                    state = st
+                end
+            elseif type(store) == "table" and type(store.isBookComplete) == "function" then
+                local ok_c, complete = pcall(store.isBookComplete, scope_key, nb.id, self.storage_opts)
+                if ok_c and complete == true then
+                    state = "ready"
+                end
+            end
+            if state then
+                nb.local_state = state
+                if self.theme and type(self.theme.formatItemBadge) == "function" then
+                    nb.badge = self.theme.formatItemBadge(nb)
+                end
+            end
+        end
+    end
+end
+
+function DetailView:openOfflineDownloadDialog()
+    local OfflineUI = Util.tryRequire("ui.offline_ui")
+    if type(OfflineUI) ~= "table" or type(OfflineUI.showBatchDownloadDialog) ~= "function" then
+        return nil
+    end
+    local store, scope_key, downloader = self:_resolveOfflineContext()
+    if downloader == nil and self.api_client ~= nil and type(scope_key) == "string" and scope_key ~= "" then
+        local OfflineDownloader = Util.tryRequire("offline.offline_downloader")
+        if type(OfflineDownloader) == "table" and type(OfflineDownloader.new) == "function" then
+            downloader = OfflineDownloader.new({
+                api_client = self.api_client,
+                offline_store = store,
+                storage_opts = self.storage_opts,
+                scope_key = scope_key,
+            })
+            self.offline_downloader = downloader
+        end
+    end
+    local dlg = OfflineUI.showBatchDownloadDialog({
+        series = self.series,
+        books = self.books,
+        downloader = downloader,
+        offline_store = store,
+        scope_key = scope_key,
+        storage_opts = self.storage_opts,
+        current_book_id = self.continue_book and self.continue_book.id or nil,
+        current_index = self.continue_book_index,
+        modal_sheet = self.modal_sheet,
+        theme = self.theme,
+        screen = self.screen,
+        ui_manager = self.ui_manager,
+        text_scale = self.text_scale,
+        is_remote_enabled = function()
+            return self:_isRemoteControlEnabled()
+        end,
+        on_enqueued = function()
+            self:_mergeOfflineStates(self.books)
+            self:rebuild()
+            self:_markDirty("ui")
+        end,
+    })
+    self._active_dialog = dlg
+    return dlg
 end
 
 function DetailView:openContinueBook()
@@ -1166,6 +1281,8 @@ function DetailView:_applyBooksResponse(data, gen, req_page_size)
             self._loaded_page_size = cur_ps
         end
     end
+
+    self:_mergeOfflineStates(normalized)
 
     self.books = normalized
     self.total_elements = total_elements
@@ -1407,6 +1524,9 @@ function DetailView:getFocusLayout()
     local top_row = {}
     if self._back_button then
         top_row[#top_row + 1] = self._back_button
+    end
+    if self._offline_button and self._offline_button.enabled ~= false then
+        top_row[#top_row + 1] = self._offline_button
     end
     if self._continue_button then
         top_row[#top_row + 1] = self._continue_button

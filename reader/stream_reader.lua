@@ -245,6 +245,8 @@ local MangaReader = Theme.BaseWidget:extend{
     reader_settings = nil,
     storage = nil,
     storage_opts = nil,
+    offline_store = nil,
+    scope_key = nil,
     api_client = nil,
     plugin = nil,
     pool = nil,
@@ -312,6 +314,47 @@ function MangaReader:_resolveDependencies()
                 screen = self.screen,
                 ui_manager = self.ui_manager,
             })
+        end
+    end
+
+    if (type(self.scope_key) ~= "string" or self.scope_key == "")
+        and type(self.api_client) == "table" and type(self.api_client.scope_key) == "string"
+        and self.api_client.scope_key ~= "" then
+        self.scope_key = self.api_client.scope_key
+    end
+
+    if self.page_source == nil and type(self.scope_key) == "string" and self.scope_key ~= "" then
+        local ostore = self.offline_store or Theme.safeRequire("offline.offline_store")
+        local ops_mod = Theme.safeRequire("offline.offline_page_source")
+        if type(ostore) == "table" and type(ops_mod) == "table" and type(ops_mod.new) == "function" then
+            self.offline_store = ostore
+            local fallback_remote = nil
+            if self.api_client ~= nil then
+                local pmod = Theme.safeRequire("reader.page_source")
+                if type(pmod) == "table" then
+                    if type(pmod.RemotePageSource) == "table" and type(pmod.RemotePageSource.new) == "function" then
+                        fallback_remote = pmod.RemotePageSource.new(self.api_client)
+                    elseif type(pmod.new) == "function" then
+                        fallback_remote = pmod.new({ api_client = self.api_client })
+                    end
+                end
+            end
+            self.page_source = ops_mod.new({
+                offline_store = ostore,
+                scope_key = self.scope_key,
+                storage_opts = self.storage_opts,
+                fallback_remote = fallback_remote,
+                owns_fallback_remote = fallback_remote ~= nil,
+                is_online_fn = function()
+                    return not self:_isNetworkDisconnected()
+                end,
+            })
+            self._owns_page_source = true
+        end
+    elseif type(self.page_source) == "table" and self.page_source.fallback_remote ~= nil
+        and self.page_source.is_online_fn == nil and type(self.page_source.hasLocalPage) == "function" then
+        self.page_source.is_online_fn = function()
+            return not self:_isNetworkDisconnected()
         end
     end
 

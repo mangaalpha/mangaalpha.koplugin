@@ -328,7 +328,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
         local page_size = self.grid_layout.page_size
         local provided = {}
 
-        -- Future offline hook (UD-05): NEVER scan local books; defaults to empty list.
+        -- Private offline store (UD-05): NEVER scan KOReader local book directories.
         if type(self.offline_shelf_provider) == "function" then
             local ok, res = pcall(self.offline_shelf_provider, {
                 tab = self.active_tab,
@@ -338,6 +338,16 @@ function ShellCatalogIO.attach(EinkShell, deps)
             })
             if ok and type(res) == "table" then
                 provided = res
+            end
+        else
+            local OfflineStore = H.safeRequire("offline/offline_store")
+            local scope_key = type(self._resolveOfflineScopeKey) == "function" and self:_resolveOfflineScopeKey() or nil
+            if type(OfflineStore) == "table" and type(OfflineStore.buildOfflineShelfPayload) == "function"
+                and type(scope_key) == "string" and scope_key ~= "" then
+                local ok_off, off_items = pcall(OfflineStore.buildOfflineShelfPayload, scope_key, self.storage_opts)
+                if ok_off and type(off_items) == "table" then
+                    provided = off_items
+                end
             end
         end
 
@@ -366,6 +376,12 @@ function ShellCatalogIO.attach(EinkShell, deps)
             self:_rebuildShelfUI()
             self:loadLibraries()
             self:_maybePullCloudSettings(true)
+            if self.api_client and type(self.api_client.flushProgressOutbox) == "function" and self._storage then
+                if type(self._resolveOfflineScopeKey) == "function" then
+                    self:_resolveOfflineScopeKey()
+                end
+                pcall(self.api_client.flushProgressOutbox, self.api_client, self._storage, self.storage_opts)
+            end
             self:loadCurrentTab()
             if type(cb) == "function" then
                 cb(true)
@@ -393,6 +409,12 @@ function ShellCatalogIO.attach(EinkShell, deps)
             self:_rebuildShelfUI()
             self:loadLibraries()
             self:_maybePullCloudSettings(true)
+            if self.api_client and type(self.api_client.flushProgressOutbox) == "function" and self._storage then
+                if type(self._resolveOfflineScopeKey) == "function" then
+                    self:_resolveOfflineScopeKey()
+                end
+                pcall(self.api_client.flushProgressOutbox, self.api_client, self._storage, self.storage_opts)
+            end
             self:loadCurrentTab()
         end
     end
@@ -868,7 +890,10 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 break
             end
             local item = items[i]
-            if item.thumbnail_kind and item.thumbnail_id then
+            local offline_cover = type(item.raw) == "table" and item.raw.offline_cover_path or nil
+            if type(offline_cover) == "string" and offline_cover ~= "" and H.fileSize(offline_cover) > 0 then
+                self:_decodeAndApplyCover(item, offline_cover, gen)
+            elseif item.thumbnail_kind and item.thumbnail_id then
                 -- Cover disk cache MUST live under Storage hidden cache/covers/, NEVER /tmp.
                 local ok_path, cache_path = pcall(
                     self._storage.getCoverCachePath,
@@ -1325,6 +1350,8 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 api_client = self.api_client,
                 storage = self._storage,
                 storage_opts = self.storage_opts,
+                offline_downloader = type(self._getOfflineDownloader) == "function" and self:_getOfflineDownloader() or nil,
+                scope_key = type(self._resolveOfflineScopeKey) == "function" and self:_resolveOfflineScopeKey() or nil,
                 diag = self._diag,
                 device_id = self.device_id,
                 grid_density = self.grid_density,
@@ -1372,6 +1399,13 @@ function ShellCatalogIO.attach(EinkShell, deps)
             return nil
         end
 
+        local OfflineStore = H.safeRequire("offline/offline_store")
+        local scope_key = (type(ctx) == "table" and type(ctx.scope_key) == "string" and ctx.scope_key ~= "")
+            and ctx.scope_key
+            or (type(book_obj.offline_scope_key) == "string" and book_obj.offline_scope_key ~= "" and book_obj.offline_scope_key)
+            or (type(self._resolveOfflineScopeKey) == "function" and self:_resolveOfflineScopeKey())
+            or nil
+
         local NativeEpubBridge = H.safeRequire("reader/native_epub_bridge")
         local function handoffToNativeEpub(target_book, target_ctx, force_handoff)
             if type(NativeEpubBridge) ~= "table" then
@@ -1387,6 +1421,8 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 api_client = self.api_client,
                 storage = self._storage,
                 storage_opts = self.storage_opts,
+                offline_store = OfflineStore,
+                scope_key = scope_key,
                 launcher = self._launcher,
                 diag = self.diag or self._diag,
                 device_id = self:_resolveDeviceId(),
@@ -1402,7 +1438,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
             return bridge:openEpub(target_book, epub_ctx)
         end
 
-        -- 1. Online reflowable/DRM EPUB -> hand off to native KOReader ReaderUI via NativeEpubBridge.
+        -- 1. Online/offline reflowable/DRM EPUB -> hand off to native KOReader ReaderUI via NativeEpubBridge.
         if type(NativeEpubBridge) == "table"
             and type(NativeEpubBridge.isTextOrDrmEpub) == "function"
             and NativeEpubBridge.isTextOrDrmEpub(book_obj) then
@@ -1413,8 +1449,30 @@ function ShellCatalogIO.attach(EinkShell, deps)
         end
 
         -- 2. Comic archive (CBZ/CBR/PDF/DIVINA) -> open inside our low-memory streaming MangaReader.
-        --    If server lazily discovers a freshly-scanned .epub is reflowable/DRM (HTTP 422 on /pages),
-        --    MangaReader closes itself and delegates here via on_epub_handoff.
+        --    Always mount hybrid OfflinePageSource (with RemotePageSource fallback when api_client exists)
+        --    whenever scope_key is available so in-place switchVolume & partial caches hit local first seamlessly.
+        local offline_page_source = nil
+        if type(OfflineStore) == "table" and type(scope_key) == "string" and scope_key ~= "" then
+            local OfflinePageSource = H.safeRequire("offline/offline_page_source")
+            if type(OfflinePageSource) == "table" and type(OfflinePageSource.new) == "function" then
+                local fallback_remote = nil
+                if self.api_client then
+                    local PageSource = H.safeRequire("reader/page_source")
+                    if type(PageSource) == "table" and type(PageSource.RemotePageSource) == "table"
+                        and type(PageSource.RemotePageSource.new) == "function" then
+                        fallback_remote = PageSource.RemotePageSource.new(self.api_client)
+                    end
+                end
+                offline_page_source = OfflinePageSource.new({
+                    offline_store = OfflineStore,
+                    scope_key = scope_key,
+                    storage_opts = self.storage_opts,
+                    fallback_remote = fallback_remote,
+                    owns_fallback_remote = fallback_remote ~= nil,
+                })
+            end
+        end
+
         local StreamReader = H.safeRequire("reader/stream_reader")
         if type(StreamReader) == "table" and type(StreamReader.new) == "function" then
             local snap = self:_captureVisualSnapshot()
@@ -1425,6 +1483,9 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 series = type(ctx) == "table" and ctx.series or nil,
                 plugin = self.plugin,
                 api_client = self.api_client,
+                page_source = offline_page_source,
+                offline_store = OfflineStore,
+                scope_key = scope_key,
                 storage = self._storage,
                 storage_opts = self.storage_opts,
                 diag = self.diag or self._diag,
@@ -1433,6 +1494,7 @@ function ShellCatalogIO.attach(EinkShell, deps)
                 screen = self.screen,
                 device = self.device,
                 ui_manager = self.ui_manager,
+                network_mgr = self.network_mgr,
                 text_scale = self.text_scale,
                 on_epub_handoff = function(hbook, hctx)
                     return handoffToNativeEpub(hbook, hctx or ctx, true)
@@ -1521,18 +1583,32 @@ function ShellCatalogIO.attach(EinkShell, deps)
     function EinkShell:_handleSettingsAuthChanged(new_auth)
         if type(new_auth) == "table" then
             local prev = type(self.auth) == "table" and self.auth or {}
+            local next_url = new_auth.server_url or ""
+            local next_key = new_auth.api_key or ""
+            local next_user = nil
+            if type(new_auth.username) == "string" and new_auth.username ~= "" then
+                next_user = new_auth.username
+            elseif new_auth.username == nil
+                and next_url == (prev.server_url or "") and next_key == (prev.api_key or "") then
+                next_user = prev.username
+            end
             self.auth = {
-                server_url = new_auth.server_url or "",
-                api_key = new_auth.api_key or "",
+                server_url = next_url,
+                api_key = next_key,
+                username = next_user,
                 insecure_tls = new_auth.insecure_tls == true,
                 proxy_mode = new_auth.proxy_mode ~= nil and new_auth.proxy_mode or prev.proxy_mode,
                 proxy_url = new_auth.proxy_url ~= nil and new_auth.proxy_url or prev.proxy_url,
                 proxy_username = new_auth.proxy_username ~= nil and new_auth.proxy_username or prev.proxy_username,
                 proxy_password = new_auth.proxy_password ~= nil and new_auth.proxy_password or prev.proxy_password,
             }
+            self.user_id = next_user
             self._explicit_auth = nil
         else
             self:_loadConfigAndPrefs()
+        end
+        if type(self._resetOfflineDownloader) == "function" then
+            self:_resetOfflineDownloader()
         end
         local diag = self.diag or self._diag
         if type(diag) == "table" and type(diag.invalidateSecretsCache) == "function" then

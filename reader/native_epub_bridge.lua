@@ -458,6 +458,8 @@ function NativeEpubBridge.new(opts)
         plugin = opts.plugin,
         storage = opts.storage or Storage,
         storage_opts = opts.storage_opts,
+        offline_store = opts.offline_store,
+        scope_key = opts.scope_key,
         launcher = opts.launcher or Launcher,
         api_client = opts.api_client,
         api_client_factory = opts.api_client_factory,
@@ -659,9 +661,21 @@ function NativeEpubBridge:_createDedicatedApiClient(session, fallback_client)
     local proxy_mode, proxy_url, proxy_username, proxy_password =
         resolveDedicatedProxyFields(auth, fallback_client)
 
+    local username = (type(auth.username) == "string" and auth.username ~= "")
+        and auth.username
+        or (type(fallback_client) == "table" and type(fallback_client.username) == "string"
+            and fallback_client.username ~= "" and fallback_client.username)
+        or nil
+    local scope_key = (type(session) == "table" and type(session.scope_key) == "string"
+            and session.scope_key ~= "" and session.scope_key)
+        or (type(fallback_client) == "table" and type(fallback_client.scope_key) == "string"
+            and fallback_client.scope_key ~= "" and fallback_client.scope_key)
+        or nil
     local client_opts = {
         server_url = server_url,
         api_key = api_key,
+        username = username,
+        scope_key = scope_key,
         insecure_tls = insecure_tls,
         custom_cafile = custom_cafile,
         proxy_mode = proxy_mode,
@@ -907,35 +921,87 @@ function NativeEpubBridge:_flushProgressNow(session, on_done)
     local storage = session.storage or self.storage
     local storage_opts = session.storage_opts or self.storage_opts
     local api_client = self:_ensureSessionApiClient(session)
+    local scope_key = (type(session.scope_key) == "string" and session.scope_key ~= "") and session.scope_key
+        or (type(api_client) == "table" and type(api_client.scope_key) == "string"
+            and api_client.scope_key ~= "" and api_client.scope_key)
+        or nil
+    local offline_store = session.offline_store or (scope_key and safeRequire("offline.offline_store") or nil)
+
+    if type(offline_store) == "table" and scope_key ~= nil
+        and type(offline_store.updateLocalProgress) == "function" then
+        pcall(offline_store.updateLocalProgress, scope_key, session.book_id, payload.page, payload.completed == true, storage_opts)
+    end
 
     local client_ts = self.now_fn()
     local outbox_entry = {
         book_id = session.book_id,
+        scope_key = scope_key,
         page = payload.page,
         completed = payload.completed == true,
         client_ts = client_ts,
     }
+    local outbox_persisted = false
     if storage and type(storage.enqueueProgress) == "function" then
         local ok_enq, err_enq, merged_entry = storage.enqueueProgress(outbox_entry, storage_opts)
-        if ok_enq and err_enq == nil and type(merged_entry) == "table" then
-            outbox_entry = merged_entry
+        if ok_enq and err_enq == nil then
+            outbox_persisted = true
+            if type(merged_entry) == "table" then
+                outbox_entry = merged_entry
+            end
         end
+    end
+
+    local function maybeAutoDeleteOfflineEpub()
+        if payload.completed ~= true or scope_key == nil or session._auto_deleted_offline then
+            return
+        end
+        if type(offline_store) ~= "table" or type(offline_store.deleteOfflineBook) ~= "function" then
+            return
+        end
+        local auto_del = false
+        if storage and type(storage.loadConfig) == "function" then
+            local ok_cfg, cfg = pcall(storage.loadConfig, storage_opts)
+            if ok_cfg and type(cfg) == "table" and type(cfg.devices) == "table" then
+                local dev_id = self:_resolveDeviceId(session, api_client, cfg.auth)
+                local node = dev_id and cfg.devices[dev_id] or nil
+                if type(node) == "table" and type(node.device_prefs) == "table"
+                    and node.device_prefs.auto_delete_read_offline == true then
+                    auto_del = true
+                end
+            end
+        end
+        if auto_del then
+            session._auto_deleted_offline = true
+            pcall(offline_store.deleteOfflineBook, scope_key, session.book_id, storage_opts)
+        end
+    end
+
+    if payload.completed == true and outbox_persisted then
+        maybeAutoDeleteOfflineEpub()
     end
 
     if api_client and type(api_client.patchReadProgress) == "function" then
         api_client:patchReadProgress(session.book_id, payload, function(ok)
-            if ok and storage and type(storage.removeProgressOutbox) == "function" then
-                local remove_opts = {}
-                if type(storage_opts) == "table" then
-                    for k, v in pairs(storage_opts) do
-                        remove_opts[k] = v
+            if ok then
+                if storage and type(storage.removeProgressOutbox) == "function" then
+                    local remove_opts = {}
+                    if type(storage_opts) == "table" then
+                        for k, v in pairs(storage_opts) do
+                            remove_opts[k] = v
+                        end
                     end
+                    if scope_key ~= nil then
+                        remove_opts.scope_key = scope_key
+                    end
+                    remove_opts.expected_client_ts = outbox_entry.client_ts
+                    remove_opts.expected_page = outbox_entry.page
+                    remove_opts.expected_completed = outbox_entry.completed == true
+                    remove_opts.expected_write_seq = outbox_entry.write_seq
+                    storage.removeProgressOutbox(session.book_id, remove_opts)
                 end
-                remove_opts.expected_client_ts = outbox_entry.client_ts
-                remove_opts.expected_page = outbox_entry.page
-                remove_opts.expected_completed = outbox_entry.completed == true
-                remove_opts.expected_write_seq = outbox_entry.write_seq
-                storage.removeProgressOutbox(session.book_id, remove_opts)
+                if payload.completed == true and not outbox_persisted then
+                    maybeAutoDeleteOfflineEpub()
+                end
             end
             if type(on_done) == "function" then
                 on_done(ok == true, payload)
@@ -994,6 +1060,8 @@ function NativeEpubBridge:_handleEndOfBook(session)
             diag = session.diag,
             storage = session.storage,
             storage_opts = session.storage_opts,
+            offline_store = session.offline_store,
+            scope_key = session.scope_key,
             launcher = session.launcher,
             reader_ui = session.reader_ui,
             free_bytes_fn = session.free_bytes_fn,
@@ -1123,8 +1191,36 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         pcall(storage.ensureZones, storage_opts)
     end
 
-    -- Deterministic cache path preserves KOReader .sdr xpointer sidecars across sessions.
-    local epub_path = storage.getEpubCachePath(book_id, storage_opts)
+    -- Prefer complete offline book.epub (zero-network direct handoff) before volatile epub_temp cache.
+    local scope_key = (type(ctx.scope_key) == "string" and ctx.scope_key ~= "") and ctx.scope_key
+        or (type(self.scope_key) == "string" and self.scope_key ~= "" and self.scope_key)
+        or (type(book.offline_scope_key) == "string" and book.offline_scope_key ~= "" and book.offline_scope_key)
+        or (type(api_client) == "table" and type(api_client.scope_key) == "string"
+            and api_client.scope_key ~= "" and api_client.scope_key)
+        or nil
+    local offline_store = ctx.offline_store or self.offline_store
+    if offline_store == nil and scope_key ~= nil then
+        offline_store = safeRequire("offline.offline_store")
+    end
+
+    local epub_path = nil
+    local is_offline_epub = false
+    if type(book.offline_epub_path) == "string" and book.offline_epub_path ~= ""
+        and file_exists_fn(book.offline_epub_path) then
+        epub_path = book.offline_epub_path
+        is_offline_epub = true
+    elseif type(offline_store) == "table" and type(offline_store.getOfflineEpubPath) == "function"
+        and scope_key ~= nil then
+        local ok_op, off_path = pcall(offline_store.getOfflineEpubPath, scope_key, book_id, storage_opts)
+        if ok_op and type(off_path) == "string" and off_path ~= "" and file_exists_fn(off_path) then
+            epub_path = off_path
+            is_offline_epub = true
+        end
+    end
+    if not epub_path then
+        -- Deterministic cache path preserves KOReader .sdr xpointer sidecars across sessions.
+        epub_path = storage.getEpubCachePath(book_id, storage_opts)
+    end
     local next_book, next_index = findNextBook(book, ctx)
     local series_id = book.seriesId or book.series_id
         or (type(ctx.series) == "table" and (ctx.series.id or ctx.series.series_id))
@@ -1137,6 +1233,9 @@ function NativeEpubBridge:openEpub(book, ctx, cb)
         book = book,
         plugin = ctx.plugin or self.plugin,
         epub_path = epub_path,
+        is_offline_epub = is_offline_epub,
+        offline_store = offline_store,
+        scope_key = scope_key,
         remote_pages = resolveRemotePages(book),
         books = ctx.books,
         index = ctx.index,

@@ -292,6 +292,43 @@ describe("ui/icons TYPE_BB8 SVG stamp engine", function()
             assert.is_true(stamps[i].freed)
         end
     end)
+
+    it("explicitly frees temporary TYPE_BB8 stamp in Icons.paint when opts.no_cache == true (P2-2)", function()
+        local free_count = 0
+        local fake_bb_mod = {
+            TYPE_BB8 = 1,
+            Color8 = function(v) return v end,
+            new = function(w, h)
+                return {
+                    w = w,
+                    h = h,
+                    getWidth = function(s) return s.w end,
+                    getHeight = function(s) return s.h end,
+                    setPixel = function() end,
+                    free = function() free_count = free_count + 1 end,
+                }
+            end,
+        }
+        local target_bb = makeTrackedBB(120, 120)
+        assert.is_true(Icons.paint(target_bb, "home", 4, 4, 24, 0x00, 0xEE, {
+            no_cache = true,
+            force_vector = true,
+            blitbuffer = fake_bb_mod,
+        }))
+        assert.are.equal(1, free_count)
+        assert.are.equal(1, #target_bb.blits)
+        assert.are.equal(0, Icons.getStats().count)
+
+        -- Cached paint preserves stamp until Icons.freeAll().
+        assert.is_true(Icons.paint(target_bb, "home", 32, 4, 24, 0x00, 0xEE, {
+            force_vector = true,
+            blitbuffer = fake_bb_mod,
+        }))
+        assert.are.equal(1, free_count)
+        assert.are.equal(1, Icons.getStats().count)
+        Icons.freeAll()
+        assert.are.equal(2, free_count)
+    end)
 end)
 
 -- ============================================================================

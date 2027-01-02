@@ -484,8 +484,45 @@ function Methods:_getNetworkMgr()
     return Theme.safeRequire("ui/network/manager")
 end
 
+function Methods:_isCurrentBookLocal()
+    if not self.page_source then
+        return false
+    end
+    if type(self.page_source.hasLocalBook) == "function" then
+        local ok_hb, has_b = pcall(self.page_source.hasLocalBook, self.page_source, self:getBookId())
+        if ok_hb and has_b == true then
+            return true
+        end
+        return self.page_source.fallback_remote == nil
+    end
+    if type(self.page_source.isLocal) == "function" then
+        local ok_loc, is_loc = pcall(self.page_source.isLocal, self.page_source)
+        return ok_loc and is_loc == true
+    end
+    return false
+end
+
+function Methods:_isPageLocal(book_id, page_num)
+    if not self.page_source then
+        return false
+    end
+    if type(self.page_source.hasLocalPage) == "function" then
+        local ok_hp, has_p = pcall(self.page_source.hasLocalPage, self.page_source, book_id, page_num)
+        if ok_hp and has_p == true then
+            return true
+        end
+        return self.page_source.fallback_remote == nil
+    end
+    if type(self.page_source.isLocal) == "function" then
+        local ok_loc, is_loc = pcall(self.page_source.isLocal, self.page_source)
+        return ok_loc and is_loc == true
+    end
+    return false
+end
+
 function Methods:_isServerLoopback()
-    if self.page_source and type(self.page_source.isLocal) == "function" then
+    if self.page_source and type(self.page_source.isLocal) == "function"
+        and self.page_source.fallback_remote == nil then
         local ok_loc, is_loc = pcall(self.page_source.isLocal, self.page_source)
         if ok_loc and is_loc == true then
             return true
@@ -679,7 +716,7 @@ function Methods:loadManifest(opts)
     self._slot_error_msg = nil
     self._error_panel_buttons = nil
 
-    if not options.after_reconnect and self:_isNetworkDisconnected() then
+    if not options.after_reconnect and not self:_isCurrentBookLocal() and self:_isNetworkDisconnected() then
         self._slot_load_state = "reconnecting"
         self:_setDirty("ui")
         self:_runWhenConnected(function()
@@ -1313,7 +1350,8 @@ function Methods:loadCurrentSlot(opts)
         if not self:_getDecodedStash(book_id, sk, gen) then
             local prof = self:_buildRenderProfile(slot, "interactive", item.page, item)
             profiles[i] = prof
-            if not self:_getRawCache(book_id, item.page, prof.raw_cache_key) then
+            if not self:_getRawCache(book_id, item.page, prof.raw_cache_key)
+                and not self:_isPageLocal(book_id, item.page) then
                 needs_network = true
             end
         end

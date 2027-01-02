@@ -117,6 +117,7 @@ def _populate_mini_repo_for_lock4(repo: Path, *, version: str = "0.1.0") -> str:
     _write(repo / "net" / "http_transport.lua", "return {}\n")
     _write(repo / "ui" / "theme.lua", "return {}\n")
     _write(repo / "reader" / "stream_reader.lua", "return {}\n")
+    _write(repo / "offline" / "offline_store.lua", "return {}\n")
     _write(
         repo / "docs" / "DECISIONS.md",
         "# Decisions\n\n## UD-01 Sovereign\n- **UD-01**: Fixture.\n\n"
