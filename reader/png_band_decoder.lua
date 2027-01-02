@@ -52,9 +52,9 @@ local Z_BUF_ERROR = -5
 -- Ancillary chunks skipped via png_set_keep_unknown_chunks(PNG_HANDLE_CHUNK_NEVER)
 -- so malformed metadata chunks never trigger libpng chunk errors.
 local IGNORED_ANCILLARY_CHUNKS =
-    "bKGD\0cHRM\0cICP\0cLLi\0eXIf\0gAMA\0hIST\0iCCP\0iTXt\0" ..
-    "mDCv\0oFFs\0pCAL\0pHYs\0sBIT\0sCAL\0sPLT\0sRGB\0tEXt\0tIME\0zTXt\0"
-local IGNORED_ANCILLARY_COUNT = 20
+    "bKGD\0cHRM\0cICP\0cLLI\0cLLi\0eXIf\0gAMA\0hIST\0iCCP\0iTXt\0" ..
+    "mDCV\0mDCv\0oFFs\0pCAL\0pHYs\0sBIT\0sCAL\0sPLT\0sRGB\0tEXt\0tIME\0zTXt\0"
+local IGNORED_ANCILLARY_COUNT = 22
 
 local LOCAL_HOST = {
     zlib_checked = false,
@@ -139,7 +139,8 @@ local function isValidChunkType(bytes, pos)
     local function isAlpha(b)
         return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
     end
-    return isAlpha(c1) and isAlpha(c2) and isAlpha(c3) and isAlpha(c4)
+    -- PNG spec reserved bit (byte 3) MUST be uppercase A..Z; lowercase causes libpng png_error/SIGABRT.
+    return isAlpha(c1) and isAlpha(c2) and (c3 >= 65 and c3 <= 90) and isAlpha(c4)
 end
 
 local function pixelBitsForIhdr(color_type, bit_depth)
@@ -233,7 +234,8 @@ local ZLIB_REQUIRED_SYMS = { "zlibVersion", "inflateInit_", "inflate", "inflateE
 local LIBC_REQUIRED_SYMS = { "fmemopen", "fclose", "malloc", "free" }
 local PNG_CORE_SYMS = {
     "png_get_libpng_ver", "png_create_read_struct", "png_create_info_struct",
-    "png_destroy_read_struct", "png_init_io", "png_read_info",
+    "png_destroy_read_struct", "png_init_io", "png_set_benign_errors",
+    "png_set_keep_unknown_chunks", "png_read_info",
     "png_get_image_width", "png_get_image_height", "png_set_strip_16",
     "png_set_palette_to_rgb", "png_set_expand_gray_1_2_4_to_8",
     "png_set_tRNS_to_alpha", "png_read_update_info", "png_get_rowbytes",
@@ -356,8 +358,6 @@ local function ensureLibPng(deps)
         lib = lib,
         has_bg_fixed = has_bg_fixed,
         has_gray_fixed = has_gray_fixed,
-        has_benign = hasSymbol(lib, "png_set_benign_errors"),
-        has_keep_unk = hasSymbol(lib, "png_set_keep_unknown_chunks"),
     }
     host.png_info = info
     return info
@@ -710,7 +710,7 @@ function PngBandDecoder.validateStreamablePng(bytes, deps)
         elseif ctype == "IHDR" then
             return false, nil, "duplicate PNG IHDR chunk", "invalid"
         elseif ctype == "PLTE" then
-            if saw_plte or saw_idat then
+            if saw_plte or saw_trns or saw_idat then
                 return false, nil, "misplaced or duplicate PNG PLTE chunk", "invalid"
             end
             if info.color_type == 0 or info.color_type == 4 then
@@ -894,12 +894,9 @@ function PngBandDecoder.decode(deps, bytes, opts)
             return nil, nil, "png_create_info_struct_failed"
         end
 
-        if png_env.has_benign then
-            png.png_set_benign_errors(png_ptr, 1)
-        end
-        if png_env.has_keep_unk then
-            png.png_set_keep_unknown_chunks(png_ptr, 1, IGNORED_ANCILLARY_CHUNKS, IGNORED_ANCILLARY_COUNT)
-        end
+        png.png_set_benign_errors(png_ptr, 1)
+        png.png_set_keep_unknown_chunks(png_ptr, 1, nil, 0)
+        png.png_set_keep_unknown_chunks(png_ptr, 1, IGNORED_ANCILLARY_CHUNKS, IGNORED_ANCILLARY_COUNT)
 
         png.png_init_io(png_ptr, fp)
         png.png_read_info(png_ptr, info_ptr)

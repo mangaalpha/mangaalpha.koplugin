@@ -674,7 +674,8 @@ local function isValidPngChunkType(bytes, pos)
     local function isAlpha(b)
         return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
     end
-    return isAlpha(c1) and isAlpha(c2) and isAlpha(c3) and isAlpha(c4)
+    -- PNG spec reserved bit (byte 3) MUST be uppercase A..Z.
+    return isAlpha(c1) and isAlpha(c2) and (c3 >= 65 and c3 <= 90) and isAlpha(c4)
 end
 
 local function isValidPngIhdrFormat(color_type, bit_depth)

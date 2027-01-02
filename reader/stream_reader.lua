@@ -465,6 +465,7 @@ function MangaReader:init()
     self._last_nav_dir = 1
     self._zoom_active = false
     self._zoom_parent_bb = nil
+    self._zoom_item = nil
     self._zoom_scaled_bb = nil
     self._zoom_scaled_src = nil
     self._zoom_scaled_key = nil
@@ -1114,8 +1115,17 @@ function MangaReader:onHoldReader(arg, ges)
         and type(self.enterPanelZoom) == "function" then
         local eff = self:getEffectiveSettings()
         if eff.panel_zoom_enabled ~= false then
-            local layout_rect = type(self._last_paint_layout) == "table" and self._last_paint_layout.rect or nil
-            if type(layout_rect) == "table" and Theme.rectContainsPoint(layout_rect, g.pos) then
+            local layout = type(self._last_paint_layout) == "table" and self._last_paint_layout or nil
+            local hit_image = false
+            if layout then
+                if layout.kind == "dual" then
+                    hit_image = (type(layout.left) == "table" and Theme.rectContainsPoint(layout.left, g.pos))
+                        or (type(layout.right) == "table" and Theme.rectContainsPoint(layout.right, g.pos))
+                elseif type(layout.rect) == "table" then
+                    hit_image = Theme.rectContainsPoint(layout.rect, g.pos)
+                end
+            end
+            if hit_image then
                 if self:enterPanelZoom(g.pos, { require_hit = true }) then
                     return true
                 end

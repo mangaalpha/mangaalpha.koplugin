@@ -942,6 +942,8 @@ function PoolRouter:setConfig(proxy_cfg)
 end
 
 function PoolRouter:_enqueueAutoDirect(job_id, lane, req_opts, on_done, on_progress, already_retried)
+    local dispatched_req = cloneReqWithProxy(req_opts, nil)
+    dispatched_req.lane = lane
     local wrapped_done = function(res)
         if not ProxyTunnel.isNetworkLayerError(res) then
             self._direct_net_errors = 0
@@ -953,11 +955,30 @@ function PoolRouter:_enqueueAutoDirect(job_id, lane, req_opts, on_done, on_progr
             and self._mode == "auto" and self._cfg ~= nil
         then
             self._route, self._probe_ts = "unknown", nil
-            self._pending[#self._pending + 1] = {
-                id = job_id, lane = lane, req_opts = req_opts, on_done = on_done, on_progress = on_progress,
+            -- Preserve Pool:promoteToInteractive lane upgrades recorded on dispatched_req.
+            local cur_lane = dispatched_req.lane or lane
+            local pending_req = req_opts
+            if type(req_opts) == "table" and req_opts.lane ~= cur_lane then
+                pending_req = cloneReqWithProxy(req_opts, req_opts.proxy)
+                pending_req.lane = cur_lane
+            end
+            local item = {
+                id = job_id, lane = cur_lane, req_opts = pending_req, on_done = on_done, on_progress = on_progress,
                 retry_only_on_proxy = true, fallback_res = res, cancelled = false,
             }
-            if not self._probe_in_flight then self:_startProbe(req_opts) end
+            if cur_lane == self._h.lane_interactive then
+                local insert_pos = #self._pending + 1
+                for j = 1, #self._pending do
+                    if self._pending[j].lane ~= self._h.lane_interactive then
+                        insert_pos = j
+                        break
+                    end
+                end
+                table.insert(self._pending, insert_pos, item)
+            else
+                self._pending[#self._pending + 1] = item
+            end
+            if not self._probe_in_flight then self:_startProbe(pending_req) end
             return
         end
         if self._direct_net_errors >= 2 then
@@ -965,7 +986,7 @@ function PoolRouter:_enqueueAutoDirect(job_id, lane, req_opts, on_done, on_progr
         end
         if type(on_done) == "function" then pcall(on_done, res) end
     end
-    return self._h.enqueue_raw(job_id, lane, cloneReqWithProxy(req_opts, nil), wrapped_done, on_progress)
+    return self._h.enqueue_raw(job_id, lane, dispatched_req, wrapped_done, on_progress)
 end
 
 function PoolRouter:_finishProbe(gen, is_direct)

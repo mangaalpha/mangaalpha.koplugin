@@ -217,6 +217,65 @@ function Methods:_releaseZoomScaledBuffer()
     self._zoom_scaled_key = nil
 end
 
+local function findSlotItemByPage(slot, page_num)
+    if type(slot) ~= "table" or type(slot.items) ~= "table" or page_num == nil then
+        return nil
+    end
+    for i = 1, #slot.items do
+        if slot.items[i] and slot.items[i].page == page_num then
+            return slot.items[i]
+        end
+    end
+    return nil
+end
+
+function Methods:_resolveZoomTarget(slot, screen_pos)
+    if type(slot) ~= "table" or type(slot.items) ~= "table" then
+        return nil, nil, false
+    end
+    local layout = type(self._last_paint_layout) == "table" and self._last_paint_layout or nil
+    local has_pos = (type(screen_pos) == "table" and screen_pos.x ~= nil and screen_pos.y ~= nil)
+
+    if (layout and layout.kind == "dual") or slot.kind == "dual" then
+        local is_rtl
+        if layout and type(layout.is_rtl) == "boolean" then
+            is_rtl = layout.is_rtl
+        else
+            is_rtl = RZ.isRtl(self, self:getEffectiveSettings())
+        end
+        local left_item = (layout and findSlotItemByPage(slot, layout.left_page))
+            or (is_rtl and slot.items[2] or slot.items[1])
+        local right_item = (layout and findSlotItemByPage(slot, layout.right_page))
+            or (is_rtl and slot.items[1] or slot.items[2])
+        if has_pos then
+            if layout and type(layout.left) == "table" and Theme.rectContainsPoint(layout.left, screen_pos)
+                and left_item then
+                return left_item, layout.left, true
+            end
+            if layout and type(layout.right) == "table" and Theme.rectContainsPoint(layout.right, screen_pos)
+                and right_item then
+                return right_item, layout.right, true
+            end
+            return slot.items[1] or slot.items[2], nil, false
+        end
+        local default_item = slot.items[1] or slot.items[2]
+        local default_rect = nil
+        if layout and layout.kind == "dual" then
+            if default_item == left_item then
+                default_rect = layout.left
+            elseif default_item == right_item then
+                default_rect = layout.right
+            end
+        end
+        return default_item, default_rect, false
+    end
+
+    local target_item = slot.items[1]
+    local target_rect = layout and layout.rect or nil
+    local hit = has_pos and type(target_rect) == "table" and Theme.rectContainsPoint(target_rect, screen_pos)
+    return target_item, target_rect, hit
+end
+
 function Methods:enterQuadrantZoom(start_index)
     if not self.quadrant_zoom or type(self.quadrant_zoom.openQuadrant) ~= "function" then
         return false
@@ -225,8 +284,14 @@ function Methods:enterQuadrantZoom(start_index)
     if not slot or not slot.items or not slot.items[1] then
         return false
     end
+    local target_item = slot.items[1]
     local gen = self:getRenderProfileGen()
-    local entry = self:_getDecodedStash(self:getBookId(), RZ.slotItemCacheKey(self, slot, slot.items[1]), gen)
+    local entry = self:_getDecodedStash(self:getBookId(), RZ.slotItemCacheKey(self, slot, target_item), gen)
+    if (not entry or type(entry.bb) == "nil" or entry.bb == false)
+        and slot.kind == "dual" and slot.items[2] then
+        target_item = slot.items[2]
+        entry = self:_getDecodedStash(self:getBookId(), RZ.slotItemCacheKey(self, slot, target_item), gen)
+    end
     if not entry or type(entry.bb) == "nil" or entry.bb == false then
         return false
     end
@@ -240,6 +305,7 @@ function Methods:enterQuadrantZoom(start_index)
     })
     self._zoom_active = true
     self._zoom_parent_bb = entry.bb
+    self._zoom_item = target_item
     if self.chrome and type(self.chrome.syncFromReader) == "function" then
         self.chrome:syncFromReader()
     end
@@ -257,8 +323,16 @@ function Methods:enterPanelZoom(screen_pos, opts)
     if not slot or not slot.items or not slot.items[1] then
         return false
     end
+    local o = type(opts) == "table" and opts or {}
+    local target_item, target_rect, hit = self:_resolveZoomTarget(slot, screen_pos)
+    if type(screen_pos) == "table" and screen_pos.x ~= nil and screen_pos.y ~= nil
+        and o.require_hit == true and not hit then
+        return false
+    end
+    target_item = target_item or slot.items[1]
+
     local gen = self:getRenderProfileGen()
-    local entry = self:_getDecodedStash(self:getBookId(), RZ.slotItemCacheKey(self, slot, slot.items[1]), gen)
+    local entry = self:_getDecodedStash(self:getBookId(), RZ.slotItemCacheKey(self, slot, target_item), gen)
     if not entry or type(entry.bb) == "nil" or entry.bb == false then
         return false
     end
@@ -270,11 +344,9 @@ function Methods:enterPanelZoom(screen_pos, opts)
         return false
     end
 
-    local o = type(opts) == "table" and opts or {}
     local bx, by
     if type(screen_pos) == "table" and screen_pos.x ~= nil and screen_pos.y ~= nil then
-        local layout_rect = type(self._last_paint_layout) == "table" and self._last_paint_layout.rect or nil
-        bx, by = PanelZoom.screenToBufferPos(layout_rect, screen_pos.x, screen_pos.y, bw, bh)
+        bx, by = PanelZoom.screenToBufferPos(target_rect, screen_pos.x, screen_pos.y, bw, bh)
         if bx == nil or by == nil then
             if o.require_hit == true then
                 return false
@@ -297,8 +369,10 @@ function Methods:enterPanelZoom(screen_pos, opts)
 
     local eff = self:getEffectiveSettings()
     local metrics = self:getScreenMetrics()
+    local meta_rot = (type(entry.meta) == "table" and tonumber(entry.meta.rotate_deg)) or 0
+    local viewer_rotated = ((meta_rot % 180) ~= 0)
     local want_rot = PanelZoom.shouldRotate(
-        rect.w, rect.h, metrics.w, metrics.h, false, eff.panel_zoom_autorotate ~= false
+        rect.w, rect.h, metrics.w, metrics.h, viewer_rotated, eff.panel_zoom_autorotate ~= false
     )
 
     self:_releaseZoomScaledBuffer()
@@ -316,6 +390,7 @@ function Methods:enterPanelZoom(screen_pos, opts)
 
     self._zoom_active = true
     self._zoom_parent_bb = entry.bb
+    self._zoom_item = target_item
     if self.chrome and type(self.chrome.syncFromReader) == "function" then
         self.chrome:syncFromReader()
     end
@@ -389,9 +464,9 @@ function Methods:upgradeZoomToRaw(cb)
     end
 
     local book_id = self:getBookId()
-    local page_num = slot.progress_page
+    local item = self._zoom_item or slot.items[1] or { page = slot.progress_page }
+    local page_num = (item and item.page) or slot.progress_page
     local seq = self._load_seq
-    local item = slot.items[1] or { page = page_num }
     local eff = self:getEffectiveSettings()
     local metrics = self:getScreenMetrics()
     local want_color = RZ.isColorScreen(self) and (eff.grayscale_mode ~= true)
@@ -428,9 +503,10 @@ function Methods:upgradeZoomToRaw(cb)
             orig_h = tonumber(stash_meta.orig_h) or tonumber(item.height) or 0
         end
         self:_releaseZoomScaledBuffer()
+        local rot90 = (self.quadrant_zoom and self.quadrant_zoom.auto_rotate_90 == true)
         self.quadrant_zoom:upgradeToRaw(raw_bytes, orig_w, orig_h, {
-            max_w = metrics.w,
-            max_h = metrics.h,
+            max_w = rot90 and metrics.h or metrics.w,
+            max_h = rot90 and metrics.w or metrics.h,
             levels = decode_opts.levels,
             rotate_deg = rotate_deg,
             source_meta = source_meta,
@@ -471,7 +547,8 @@ function Methods:upgradeZoomToRaw(cb)
     }
     self.page_source:fetchSlotBytes(book_id, raw_item, { bypass_low_bw = true, lane = "interactive" },
         function(ok, raw_bytes, _meta, err)
-            if self._closed or seq ~= self._load_seq or not self._zoom_active then
+            if self._closed or seq ~= self._load_seq or not self._zoom_active
+                or (self._zoom_item ~= nil and self._zoom_item ~= item) then
                 if type(cb) == "function" then
                     cb(false, "stale_or_closed")
                 end
@@ -501,6 +578,7 @@ function Methods:exitQuadrantZoom()
     end
     self._zoom_active = false
     self._zoom_parent_bb = nil
+    self._zoom_item = nil
     if type(self._syncSlotDitherState) == "function" then
         self:_syncSlotDitherState(self:getCurrentSlot(), self:getBookId(), self:getRenderProfileGen())
     end

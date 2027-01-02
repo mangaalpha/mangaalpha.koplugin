@@ -1028,7 +1028,7 @@ function PanelZoom.screenToBufferPos(layout_rect, sx, sy, buf_w, buf_h)
     local src_x = tonumber(layout_rect.sx) or 0
     local src_y = tonumber(layout_rect.sy) or 0
     local bx, by
-    if src_x > 0 or src_y > 0 then
+    if layout_rect.sx ~= nil or layout_rect.sy ~= nil then
         bx = clampInt(math.floor(src_x + (px - rx)), 0, bw - 1)
         by = clampInt(math.floor(src_y + (py - ry)), 0, bh - 1)
     else

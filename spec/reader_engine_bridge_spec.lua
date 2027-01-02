@@ -387,26 +387,31 @@ describe("RemotePageSource (reader/page_source.lua)", function()
 
         assert.are.equal(3, #reqs)
         assert.are.equal(2, src:getActivePrefetchCount())
+        -- Opaque listener handles are decoupled from underlying mock pool task IDs (1, 2, 3).
+        local tid_inter, tid_pf1, tid_pf2 = 1, 2, 3
+        assert.are_not.equal(t_inter, t_pf1)
+        assert.are_not.equal(t_pf1, t_pf2)
 
-        -- Cancel a single prefetch task.
+        -- Cancel a single prefetch task via its opaque handle (and verify idempotent 2nd cancel).
         assert.is_true(src:cancelPrefetch(t_pf1))
-        assert.is_true(cancelled[t_pf1])
-        assert.is_nil(cancelled[t_pf2])
-        assert.is_nil(cancelled[t_inter])
+        assert.is_false(src:cancelPrefetch(t_pf1))
+        assert.is_true(cancelled[tid_pf1])
+        assert.is_nil(cancelled[tid_pf2])
+        assert.is_nil(cancelled[tid_inter])
         assert.are.equal(1, src:getActivePrefetchCount())
 
         -- Cancel all remaining prefetch tasks without cancelling interactive task.
         local count = src:cancelPrefetch(nil)
         assert.are.equal(1, count)
-        assert.is_true(cancelled[t_pf2])
-        assert.is_nil(cancelled[t_inter])
+        assert.is_true(cancelled[tid_pf2])
+        assert.is_nil(cancelled[tid_inter])
         assert.are.equal(0, src:getActivePrefetchCount())
 
         -- Close cancels remaining interactive tasks as well.
         src:close()
-        assert.is_true(cancelled[t_inter])
+        assert.is_true(cancelled[tid_inter])
         assert.are.equal(0, cb_called)
-        assert.is_nil(deferred[t_inter])
+        assert.is_nil(deferred[tid_inter])
     end)
 end)
 

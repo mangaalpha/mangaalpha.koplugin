@@ -326,11 +326,21 @@ describe("PanelZoom detector & pure geometry helpers", function()
         assert.is_nil((PanelZoom.screenToBufferPos(layout, 350, 750, 1000, 1400)))
         assert.is_nil((PanelZoom.screenToBufferPos(nil, 350, 400, 1000, 1400)))
 
-        -- Cropped source offset (sx, sy) support
+        -- Cropped source offset (sx, sy) support (both positive offsets AND sx=0, sy=0 1:1 oversized bitmaps!)
         local panned = { x = 0, y = 0, w = 600, h = 800, sx = 200, sy = 100 }
         local pbx, pby = PanelZoom.screenToBufferPos(panned, 50, 60, 1200, 1600)
         assert.are.equal(250, pbx)
         assert.are.equal(160, pby)
+
+        local top_left_oversized = { x = 0, y = 0, w = 1200, h = 1600, sx = 0, sy = 0 }
+        local obx, oby = PanelZoom.screenToBufferPos(top_left_oversized, 300, 800, 1200, 2400)
+        assert.are.equal(300, obx)
+        assert.are.equal(800, oby)
+
+        local offset_oversized = { x = 100, y = 50, w = 600, h = 800, sx = 0, sy = 0 }
+        local obx2, oby2 = PanelZoom.screenToBufferPos(offset_oversized, 250, 350, 1200, 1600)
+        assert.are.equal(150, obx2)
+        assert.are.equal(300, oby2)
     end)
 
     it("verifies pure LuaJIT 8-connected Union-Find (U-shape & diagonals) and cache_host reuse", function()
@@ -738,5 +748,195 @@ describe("MangaReader & ReaderChrome Panel Zoom integration", function()
         assert.are.equal("ui", ui.dirty[#ui.dirty].mode)
 
         reader:onCloseWidget()
+    end)
+
+    it("swaps max_w/max_h on auto_rotate_90 /raw upgrade and respects viewer_rotated (meta.rotate_deg=90/270)", function()
+        local ui = makeFakeUIManager()
+        local rs = makeMockReaderSettings({ keep_wifi_alive = false })
+        local captured_crop_opts = {}
+        local meta_rotate_deg = 0
+
+        local pipe = {}
+        function pipe.probeDimensions() return 2000, 2800, "jpeg" end
+        function pipe.decodeAndTransform()
+            local bb = makePixelBuffer(1000, 1400, 1, 250)
+            bb:drawFrame(60, 80, 880, 360, 8, 10)  -- wide top panel (rot90 candidate)
+            bb:drawFrame(60, 540, 400, 760, 8, 10) -- tall bottom-left panel (no rotate)
+            return bb, {
+                orig_w = 2000, orig_h = 2800, width = 1000, height = 1400,
+                bytes = 1400000, rotate_deg = meta_rotate_deg,
+            }, nil
+        end
+        function pipe.decodeRegionCrop(_bytes, region, opts)
+            captured_crop_opts[#captured_crop_opts + 1] = opts
+            return makePixelBuffer(math.min(900, region.w), math.min(900, region.h), 1, 120),
+                { orig_w = 2000, orig_h = 2800, region = region }, nil
+        end
+
+        local src = makeMockPageSource({
+            b_rot = {
+                book_id = "b_rot",
+                total_pages = 2,
+                pages = {
+                    { number = 1, width = 2000, height = 2800 },
+                    { number = 2, width = 2000, height = 2800 },
+                },
+            },
+        })
+        local qz = QuadrantZoom.new({ image_pipeline = pipe })
+        local reader = StreamReader.new({
+            book = { id = "b_rot", title = "Rot Vol 1" },
+            page_source = src,
+            image_pipeline = pipe,
+            quadrant_zoom = qz,
+            reader_settings = rs,
+            ui_manager = ui,
+            screen = { w = 1200, h = 1600, dpi = 300 },
+            device = makeMockDevice(false),
+        })
+        reader:open()
+        reader:paintTo(makeMockBlitbuffer(1200, 1600, "p1"), 0, 0)
+
+        -- 1. Wide panel with meta.rotate_deg == 0 -> auto_rotate_90 == true -> /raw swaps max_w=1600, max_h=1200!
+        assert.is_true(reader:enterPanelZoom({ x = 600, y = 300 }, { require_hit = true }))
+        assert.is_true(qz.auto_rotate_90)
+        assert.are.equal(1, #captured_crop_opts)
+        assert.are.equal(1600, captured_crop_opts[1].max_w)
+        assert.are.equal(1200, captured_crop_opts[1].max_h)
+
+        -- 2. Tall panel -> auto_rotate_90 == false -> /raw keeps max_w=1200, max_h=1600.
+        reader:exitQuadrantZoom()
+        reader:paintTo(makeMockBlitbuffer(1200, 1600, "p1b"), 0, 0)
+        assert.is_true(reader:enterPanelZoom({ x = 350, y = 900 }, { require_hit = true }))
+        assert.is_false(qz.auto_rotate_90)
+        assert.are.equal(2, #captured_crop_opts)
+        assert.are.equal(1200, captured_crop_opts[2].max_w)
+        assert.are.equal(1600, captured_crop_opts[2].max_h)
+
+        -- 3. Pre-rotated page (meta.rotate_deg == 90 or 270) -> viewer_rotated == true prevents 180° double-flip!
+        reader:exitQuadrantZoom()
+        meta_rotate_deg = 90
+        reader:goToSlot(2)
+        reader:paintTo(makeMockBlitbuffer(1200, 1600, "p2"), 0, 0)
+        assert.is_true(reader:enterPanelZoom({ x = 600, y = 300 }, { require_hit = true }))
+        assert.is_false(qz.auto_rotate_90)
+        assert.are.equal(3, #captured_crop_opts)
+        assert.are.equal(1200, captured_crop_opts[3].max_w)
+        assert.are.equal(1600, captured_crop_opts[3].max_h)
+
+        reader:onCloseWidget()
+    end)
+
+    it("handles dual-page long-press positioning and /raw exact page fetch in both RTL and LTR", function()
+        local function runDualModeCase(reading_mode)
+            local ui = makeFakeUIManager()
+            local rs = makeMockReaderSettings({
+                keep_wifi_alive = false,
+                dual_page_mode = "always",
+                cover_first = false,
+                reading_mode = reading_mode,
+            })
+            local raw_pages_fetched = {}
+            local crop_tags = {}
+
+            local pipe = {}
+            function pipe.probeDimensions() return 1400, 2000, "jpeg" end
+            function pipe.decodeAndTransform(bytes)
+                local page_tag = tostring(bytes)
+                local bb = makePixelBuffer(700, 1000, 1, 250)
+                bb.page_tag = page_tag
+                bb:drawFrame(60, 100, 580, 400, 8, 10)
+                return bb, { orig_w = 1400, orig_h = 2000, width = 700, height = 1000, bytes = 700000 }, nil
+            end
+            function pipe.decodeRegionCrop(bytes, region)
+                crop_tags[#crop_tags + 1] = tostring(bytes)
+                return makePixelBuffer(math.min(600, region.w), math.min(600, region.h), 1, 100),
+                    { orig_w = 1400, orig_h = 2000, region = region }, nil
+            end
+
+            local base_src = makeMockPageSource({
+                b_dual = {
+                    book_id = "b_dual",
+                    total_pages = 2,
+                    pages = {
+                        { number = 1, width = 1400, height = 2000 },
+                        { number = 2, width = 1400, height = 2000 },
+                    },
+                },
+            })
+            local orig_fetch = base_src.fetchSlotBytes
+            function base_src:fetchSlotBytes(bid, item, prof, cb)
+                if type(item) == "table" and item.raw == true then
+                    raw_pages_fetched[#raw_pages_fetched + 1] = item.page
+                end
+                return orig_fetch(self, bid, item, prof, cb)
+            end
+
+            local qz = QuadrantZoom.new({ image_pipeline = pipe })
+            local reader = StreamReader.new({
+                book = { id = "b_dual", title = "Dual Vol" },
+                page_source = base_src,
+                image_pipeline = pipe,
+                quadrant_zoom = qz,
+                reader_settings = rs,
+                ui_manager = ui,
+                screen = { w = 1600, h = 1200, dpi = 300 },
+                device = makeMockDevice(false),
+            })
+            reader:open()
+            reader:paintTo(makeMockBlitbuffer(1600, 1200, "dual_paint"), 0, 0)
+
+            local layout = reader._last_paint_layout
+            assert.are.equal("dual", layout.kind)
+            assert.is_table(layout.left)
+            assert.is_table(layout.right)
+            local expected_left_page = (reading_mode == "rtl") and 2 or 1
+            local expected_right_page = (reading_mode == "rtl") and 1 or 2
+
+            -- 1. Long-press on LEFT page half -> exact left page zoomed & /raw fetched!
+            local lx = layout.left.x + math.floor(layout.left.w * 0.5)
+            local ly = layout.left.y + 250
+            assert.is_true(reader:onHoldReader({ pos = { x = lx, y = ly } }))
+            assert.is_true(reader:isQuadrantZoomActive())
+            assert.are.equal(expected_left_page, reader._zoom_item.page)
+            assert.is_truthy(reader._zoom_parent_bb.page_tag:find("_P" .. tostring(expected_left_page), 1, true))
+            assert.are.equal(expected_left_page, raw_pages_fetched[1])
+            assert.is_truthy(crop_tags[1]:find("_P" .. tostring(expected_left_page), 1, true))
+
+            -- 2. Exit zoom clears _zoom_item; repaint & long-press on RIGHT page half -> exact right page!
+            reader:exitQuadrantZoom()
+            assert.is_nil(reader._zoom_item)
+            reader:paintTo(makeMockBlitbuffer(1600, 1200, "dual_paint_2"), 0, 0)
+
+            local rx = layout.right.x + math.floor(layout.right.w * 0.5)
+            local ry = layout.right.y + 250
+            assert.is_true(reader:onHoldReader({ pos = { x = rx, y = ry } }))
+            assert.is_true(reader:isQuadrantZoomActive())
+            assert.are.equal(expected_right_page, reader._zoom_item.page)
+            assert.is_truthy(reader._zoom_parent_bb.page_tag:find("_P" .. tostring(expected_right_page), 1, true))
+            assert.are.equal(expected_right_page, raw_pages_fetched[2])
+            assert.is_truthy(crop_tags[2]:find("_P" .. tostring(expected_right_page), 1, true))
+
+            -- 3. enterQuadrantZoom(1) + upgradeZoomToRaw() uses items[1] (page 1), NOT slot.progress_page (page 2)!
+            reader:exitQuadrantZoom()
+            assert.is_true(reader:enterQuadrantZoom(1))
+            assert.are.equal(1, reader._zoom_item.page)
+            assert.is_true(reader:upgradeZoomToRaw())
+            assert.are.equal(1, raw_pages_fetched[3])
+            assert.is_truthy(crop_tags[3]:find("_P1", 1, true))
+
+            -- 4. Long-press outside both halves (top margin y=10) -> falls back to long-press menu!
+            reader:exitQuadrantZoom()
+            reader:paintTo(makeMockBlitbuffer(1600, 1200, "dual_paint_3"), 0, 0)
+            assert.is_true(reader:onHoldReader({ pos = { x = 800, y = 10 } }))
+            assert.is_false(reader:isQuadrantZoomActive())
+            assert.is_not_nil(reader.chrome.active_long_press_menu)
+            reader.chrome.active_long_press_menu:close()
+
+            reader:onCloseWidget()
+        end
+
+        runDualModeCase("rtl")
+        runDualModeCase("ltr")
     end)
 end)

@@ -388,6 +388,84 @@ describe("KO-D01: HttpWorker.Pool:promoteToInteractive", function()
         assert.is_not_nil(t1)
         pool:closeAll()
     end)
+
+    it("preserves promoted interactive lane when auto-proxy direct attempt fails back into router pending queue", function()
+        local now = 100
+        local direct_cbs = {}
+        local proxy_started = {}
+        local probe_cbs = nil
+        local probe_count = 0
+        local pool = HttpWorker.Pool.new({
+            max_workers = 2,
+            auto_detect_ram = false,
+            clock = function() return now end,
+            proxy_config = {
+                mode = "auto",
+                proxy_url = "http://proxy.internal:8080",
+                server_url = "http://server.internal:8080",
+            },
+            transport = function(req, cbs)
+                if req._is_router_probe then
+                    probe_count = probe_count + 1
+                    if probe_count == 1 then
+                        -- Initial probe succeeds -> route becomes "direct".
+                        cbs.on_done({ ok = true, status = 200, body = '{"service":"mangaalpha"}' })
+                    else
+                        probe_cbs = cbs
+                    end
+                    return { cancel = function() end }
+                end
+                if req.proxy ~= nil then
+                    proxy_started[#proxy_started + 1] = { url = req.url, lane = req.lane }
+                    cbs.on_done({ ok = true, status = 200, body = "VIA_PROXY" })
+                    return { cancel = function() end }
+                end
+                direct_cbs[req.url] = cbs
+                return { cancel = function() end }
+            end,
+        })
+
+        -- Enqueue two direct prefetch jobs (after probe #1 caches route="direct").
+        local t_stay_pf = pool:enqueue({
+            url = "http://server.internal:8080/pf_stay",
+            lane = HttpWorker.LANE_PREFETCH,
+        }, function() end)
+        local t_prom = pool:enqueue({
+            url = "http://server.internal:8080/pf_promoted",
+            lane = HttpWorker.LANE_PREFETCH,
+        }, function() end)
+        assert.is_not_nil(direct_cbs["http://server.internal:8080/pf_stay"])
+        assert.is_not_nil(direct_cbs["http://server.internal:8080/pf_promoted"])
+
+        -- Promote the second direct prefetch job to interactive while in-flight.
+        local ok_p, reason_p = pool:promoteToInteractive(t_prom)
+        assert.is_true(ok_p)
+        assert.are.equal("promoted_active", reason_p)
+
+        -- Fail the unpromoted prefetch job first -> parks in router._pending as prefetch & starts probe #2.
+        direct_cbs["http://server.internal:8080/pf_stay"].on_done({
+            ok = false, status = nil, error = "connection reset",
+        })
+        assert.is_not_nil(probe_cbs)
+
+        -- Fail the promoted job second -> MUST preserve interactive lane & jump ahead in router._pending!
+        direct_cbs["http://server.internal:8080/pf_promoted"].on_done({
+            ok = false, status = nil, error = "connection reset",
+        })
+        local st = pool:stats()
+        assert.are.equal(1, st.queued_by_lane.interactive)
+        assert.are.equal(1, st.queued_by_lane.prefetch)
+
+        -- Probe #2 fails -> route switches to "proxy"; promoted job must run FIRST with interactive lane!
+        probe_cbs.on_done({ ok = false, status = nil, error = "unreachable" })
+        assert.are.equal(2, #proxy_started)
+        assert.are.equal("http://server.internal:8080/pf_promoted", proxy_started[1].url)
+        assert.are.equal(HttpWorker.LANE_INTERACTIVE, proxy_started[1].lane)
+        assert.are.equal("http://server.internal:8080/pf_stay", proxy_started[2].url)
+        assert.are.equal(HttpWorker.LANE_PREFETCH, proxy_started[2].lane)
+        assert.is_not_nil(t_stay_pf)
+        pool:closeAll()
+    end)
 end)
 
 -- ============================================================================
@@ -407,6 +485,8 @@ describe("KO-D01: RemotePageSource in-flight dedup & lane promotion", function()
             end)
         assert.are.equal(1, #state.enqueued)
         assert.are.equal(1, src:getActivePrefetchCount())
+        local tid1 = state.enqueued[1].tid
+        assert.is_truthy(tostring(h_pf):match("^ps_%d+$"))
 
         local int_ok, int_bytes, int_meta
         local h_int = src:fetchSlotBytes("bk-10", { page = 2 }, { lane = "interactive", bypass_low_bw = true },
@@ -415,12 +495,13 @@ describe("KO-D01: RemotePageSource in-flight dedup & lane promotion", function()
             end)
         -- Zero duplicate pool:enqueue calls!
         assert.are.equal(1, #state.enqueued)
-        assert.are.same({ h_pf }, state.promoted)
+        assert.are.same({ tid1 }, state.promoted)
         assert.are.equal(0, src:getActivePrefetchCount())
         assert.are_not.equal(h_pf, h_int)
+        assert.is_truthy(tostring(h_int):match("^ps_%d+$"))
 
         -- Resolve single underlying request -> both listeners receive same bytes & independent meta copies
-        state.deferred[h_pf].on_done({
+        state.deferred[tid1].on_done({
             ok = true,
             status = 200,
             headers = { ["content-type"] = "image/jpeg" },
@@ -451,18 +532,22 @@ describe("KO-D01: RemotePageSource in-flight dedup & lane promotion", function()
             assert.are.equal("P2_DATA", bytes)
         end)
         assert.are.equal(2, #state.enqueued)
+        local tid2 = state.enqueued[1].tid
+        local tid3 = state.enqueued[2].tid
 
         -- cancelPrefetch(nil) cancels page 3 pure prefetch and detaches page 2 prefetch listener,
         -- NEVER cancelling page 2's promoted underlying HTTP request.
         local cancelled_cnt = src:cancelPrefetch(nil)
         assert.are.equal(1, cancelled_cnt)
-        assert.is_true(state.cancelled[h_pf3])
-        assert.is_nil(state.cancelled[h_pf2])
+        assert.is_true(state.cancelled[tid3])
+        assert.is_nil(state.cancelled[tid2])
 
-        state.deferred[h_pf2].on_done({ ok = true, status = 200, headers = {}, body = "P2_DATA" })
+        state.deferred[tid2].on_done({ ok = true, status = 200, headers = {}, body = "P2_DATA" })
         assert.are.equal(0, pf_called)
         assert.are.equal(0, other_pf_called)
         assert.are.equal(1, int_called)
+        assert.is_not_nil(h_pf2)
+        assert.is_not_nil(h_pf3)
         assert.is_not_nil(h_int2)
 
         -- Single-handle cancel on a shared entry cancels only that listener; cancelling both kills pool task.
@@ -473,10 +558,12 @@ describe("KO-D01: RemotePageSource in-flight dedup & lane promotion", function()
         local h_int4 = src:fetchSlotBytes("bk-11", { page = 4 }, { lane = "interactive" }, function()
             int4_cb = int4_cb + 1
         end)
+        local tid4 = state.enqueued[3].tid
         assert.is_true(src:cancelPrefetch(h_pf4))
-        assert.is_nil(state.cancelled[h_pf4])
+        assert.is_false(src:cancelPrefetch(h_pf4)) -- idempotent 2nd cancel MUST NOT kill h_int4 or tid4!
+        assert.is_nil(state.cancelled[tid4])
         assert.is_true(src:cancelPrefetch(h_int4))
-        assert.is_true(state.cancelled[h_pf4])
+        assert.is_true(state.cancelled[tid4])
         assert.are.equal(0, pf4_cb)
         assert.are.equal(0, int4_cb)
     end)
@@ -496,7 +583,8 @@ describe("KO-D01: RemotePageSource in-flight dedup & lane promotion", function()
         assert.are.equal(1, #state.enqueued)
         assert.are.equal(1, src:getActivePrefetchCount())
         assert.are_not.equal(hp1, hp2)
-        state.deferred[hp1].on_done({ ok = true, status = 200, headers = {}, body = "P1" })
+        local tid1 = state.enqueued[1].tid
+        state.deferred[tid1].on_done({ ok = true, status = 200, headers = {}, body = "P1" })
         assert.are.equal(1, c1)
         assert.are.equal(1, c2)
 
@@ -508,9 +596,11 @@ describe("KO-D01: RemotePageSource in-flight dedup & lane promotion", function()
             retry_bytes, retry_meta = b, m
         end)
         assert.are.equal(2, #state.enqueued)
+        assert.is_not_nil(h_pf)
+        local tid5 = state.enqueued[2].tid
 
         -- First response has low-bandwidth header -> triggers attempt 2
-        state.deferred[h_pf].on_done({
+        state.deferred[tid5].on_done({
             ok = true,
             status = 200,
             headers = { ["X-FK115-Low-Bandwidth"] = "1" },
@@ -524,6 +614,80 @@ describe("KO-D01: RemotePageSource in-flight dedup & lane promotion", function()
         state.deferred[retry_entry.tid].on_done({ ok = true, status = 200, headers = {}, body = "HIGH_RES" })
         assert.are.equal("HIGH_RES", retry_bytes)
         assert.is_true(retry_meta.retried_high_res)
+    end)
+
+    it("keeps idempotent cancelPrefetch(h1) isolated from sibling prefetch & isolates _fanOut exceptions/reentrancy", function()
+        local client, state = makeDeferredMockPool()
+        local src = PageSource.RemotePageSource.new(client)
+
+        -- 1. Two coalesced prefetch listeners: duplicate cancelPrefetch(h1) returns false and NEVER kills h2 or tid1!
+        local pf1_hits, pf2_hits = 0, 0
+        local h1 = src:fetchSlotBytes("bk-iso", { page = 1 }, { lane = "prefetch" }, function()
+            pf1_hits = pf1_hits + 1
+        end)
+        local h2 = src:fetchSlotBytes("bk-iso", { page = 1 }, { lane = "prefetch" }, function(ok, b)
+            if ok and b == "P1_OK" then pf2_hits = pf2_hits + 1 end
+        end)
+        local tid1 = state.enqueued[1].tid
+        assert.is_true(src:cancelPrefetch(h1))
+        assert.is_false(src:cancelPrefetch(h1))
+        assert.is_nil(state.cancelled[tid1])
+        assert.are.equal(1, src:getActivePrefetchCount())
+        state.deferred[tid1].on_done({ ok = true, status = 200, headers = {}, body = "P1_OK" })
+        assert.are.equal(0, pf1_hits)
+        assert.are.equal(1, pf2_hits)
+        assert.is_not_nil(h2)
+
+        -- 2. _fanOut isolates listener exception via pcall so subsequent interactive callback still fires!
+        local int_got_body = nil
+        local h_bad = src:fetchSlotBytes("bk-iso", { page = 2 }, { lane = "prefetch" }, function()
+            error("listener_boom")
+        end)
+        local h_good = src:fetchSlotBytes("bk-iso", { page = 2 }, { lane = "interactive" }, function(ok, body)
+            assert.is_true(ok)
+            int_got_body = body
+        end)
+        local tid2 = state.enqueued[2].tid
+        state.deferred[tid2].on_done({ ok = true, status = 200, headers = {}, body = "P2_SAFE" })
+        assert.are.equal("P2_SAFE", int_got_body)
+        assert.is_not_nil(h_bad)
+        assert.is_not_nil(h_good)
+
+        -- 3. Reentrant cancelPrefetch & re-enqueue during _fanOut: sibling cancelled skipped, fresh enqueue preserved.
+        local l2_called = 0
+        local re_enqueued_body = nil
+        local h_r2 = nil
+        src:fetchSlotBytes("bk-iso", { page = 3 }, { lane = "prefetch" }, function()
+            assert.is_true(src:cancelPrefetch(h_r2))
+            -- Re-requesting the same page inside callback must create a new pool request (dedup key detached first).
+            src:fetchSlotBytes("bk-iso", { page = 3 }, { lane = "interactive" }, function(ok, body)
+                if ok then re_enqueued_body = body end
+            end)
+        end)
+        h_r2 = src:fetchSlotBytes("bk-iso", { page = 3 }, { lane = "prefetch" }, function()
+            l2_called = l2_called + 1
+        end)
+        local tid3 = state.enqueued[3].tid
+        state.deferred[tid3].on_done({ ok = true, status = 200, headers = {}, body = "P3_OLD" })
+        assert.are.equal(0, l2_called)
+        assert.are.equal(4, #state.enqueued)
+        local tid4 = state.enqueued[4].tid
+        state.deferred[tid4].on_done({ ok = true, status = 200, headers = {}, body = "P3_NEW" })
+        assert.are.equal("P3_NEW", re_enqueued_body)
+
+        -- 4. Legacy raw pool_task_id cancel respects active interactive listeners (never kills live interactive task).
+        local leg_pf, leg_int = 0, 0
+        src:fetchSlotBytes("bk-iso", { page = 4 }, { lane = "prefetch" }, function() leg_pf = leg_pf + 1 end)
+        src:fetchSlotBytes("bk-iso", { page = 4 }, { lane = "interactive" }, function(ok)
+            if ok then leg_int = leg_int + 1 end
+        end)
+        local tid5 = state.enqueued[5].tid
+        assert.is_true(src:cancelPrefetch(tid5))
+        assert.is_false(src:cancelPrefetch(tid5))
+        assert.is_nil(state.cancelled[tid5])
+        state.deferred[tid5].on_done({ ok = true, status = 200, headers = {}, body = "P4_INT" })
+        assert.are.equal(0, leg_pf)
+        assert.are.equal(1, leg_int)
     end)
 
     it("integrates end-to-end with real HttpWorker.Pool to prioritize promoted prefetch over older prefetch", function()
@@ -956,6 +1120,93 @@ if ffi then
             assert.is_nil(pm)
             assert.are.equal("libpng_stream_unavailable", perr)
             assert.is_false(patt)
+
+            -- 10) Lowercase reserved bit (byte 3) chunk type "tExt" with valid CRC-32 -> blocked before libpng!
+            local big_rows = string.rep("\0" .. string.rep("\160", 200), 200)
+            local text_reserved_png = buildSyntheticPng(zlib, 200, 200, 0, 8, big_rows, {
+                pre_chunks = { { "tExt", "Comment\0bad-reserved-bit" } },
+            })
+            local ok_res, i_res, err_res, st_res = PngBandDecoder.validateStreamablePng(text_reserved_png, base_deps)
+            assert.is_false(ok_res)
+            assert.is_nil(i_res)
+            assert.are.equal("invalid PNG chunk type", err_res)
+            assert.are.equal("invalid", st_res)
+            local rbb, rmeta, rerr, ratt = PngBandDecoder.decode(base_deps, text_reserved_png, {
+                want_color = false,
+                lowmem_work_max_bytes = 64 * 1024,
+            })
+            assert.is_nil(rbb)
+            assert.is_nil(rmeta)
+            assert.are.equal("invalid PNG chunk type", rerr)
+            assert.is_true(ratt)
+            -- ImageDecoders.validatePngIntegrity (non-band path) MUST also reject lowercase byte 3 ("tExt")!
+            local small_text_reserved = buildSyntheticPng(zlib, 4, 4, 0, 8, string.rep("\0\128\128\128\128", 4), {
+                pre_chunks = { { "tExt", "Comment\0bad-reserved-bit" } },
+            })
+            local sbb, smeta, serr = ImagePipeline.decodeAndTransform(small_text_reserved, {
+                want_color = false,
+            })
+            assert.is_nil(sbb)
+            assert.is_nil(smeta)
+            assert.are.equal("invalid PNG chunk type", serr)
+
+            -- 11) tRNS before PLTE on RGB PNG -> blocked before libpng!
+            local rgb_rows = string.rep("\0" .. string.rep("\10\20\30", 4), 4)
+            local trns_before_plte = buildSyntheticPng(zlib, 4, 4, 2, 8, rgb_rows, {
+                pre_chunks = { { "tRNS", "\0\0\0\0\0\0" } },
+                plte = "\0\0\0\255\255\255",
+            })
+            local ok_tp, i_tp, err_tp, st_tp = PngBandDecoder.validateStreamablePng(trns_before_plte, base_deps)
+            assert.is_false(ok_tp)
+            assert.is_nil(i_tp)
+            assert.are.equal("invalid", st_tp)
+            assert.is_truthy(err_tp:find("PLTE", 1, true))
+
+            -- 12) Malformed cLLI, mDCV, and unknown ancillary chunks on oversized PNG -> safely ignored (0 SIGABRT)!
+            local hdr_ancillary_png = buildSyntheticPng(zlib, 200, 200, 0, 8, big_rows, {
+                pre_chunks = {
+                    { "cLLI", "\1" },
+                    { "mDCV", "\2\3" },
+                    { "aBCd", "\9\8\7" },
+                },
+            })
+            local abb, ameta, aerr, aatt = PngBandDecoder.decode(base_deps, hdr_ancillary_png, {
+                want_color = false,
+                max_w = 100,
+                max_h = 100,
+                lowmem_work_max_bytes = 64 * 1024,
+            })
+            assert.is_nil(aerr)
+            assert.is_true(aatt)
+            assert.is_not_nil(abb)
+            assert.are.equal("png-band-stream", ameta.decoder)
+            assert.are.equal(160, ffi.cast("uint8_t *", abb.data)[10 * abb.stride + 10])
+            abb:free()
+
+            -- 13) Missing required png_set_benign_errors / png_set_keep_unknown_chunks -> attempted=false!
+            local partial_png_lib = {
+                png_get_libpng_ver = true, png_create_read_struct = true, png_create_info_struct = true,
+                png_destroy_read_struct = true, png_init_io = true, png_read_info = true,
+                png_get_image_width = true, png_get_image_height = true, png_set_strip_16 = true,
+                png_set_palette_to_rgb = true, png_set_expand_gray_1_2_4_to_8 = true,
+                png_set_tRNS_to_alpha = true, png_read_update_info = true, png_get_rowbytes = true,
+                png_read_row = true, png_set_background_fixed = true, png_set_rgb_to_gray_fixed = true,
+            }
+            local partial_deps = {
+                pipeline = ImagePipeline,
+                getBlitbuffer = function() return bb_mod end,
+                safeFree = function(b) if b and b.free then b:free() end end,
+                loadSharedLib = function(ko_args)
+                    if ko_args and ko_args[1] == "z" then return zlib end
+                    return partial_png_lib
+                end,
+                host = {},
+            }
+            local mbb, mm, merr, matt = PngBandDecoder.decode(partial_deps, valid_small, { want_color = false })
+            assert.is_nil(mbb)
+            assert.is_nil(mm)
+            assert.are.equal("libpng_stream_unavailable", merr)
+            assert.is_false(matt)
         end)
     end)
 end

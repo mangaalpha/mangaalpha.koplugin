@@ -250,10 +250,11 @@ function RemotePageSource:getManifest(book_id, cb)
     end)
 end
 
-function RemotePageSource:_allocListenerHandle(preferred_id)
-    if preferred_id ~= nil and self._handles[preferred_id] == nil then
-        return preferred_id
-    end
+local function isListenerHandle(id)
+    return type(id) == "string" and id:match("^ps_%d+$") ~= nil
+end
+
+function RemotePageSource:_allocListenerHandle()
     local hid
     repeat
         self._next_listener_seq = self._next_listener_seq + 1
@@ -307,30 +308,31 @@ function RemotePageSource:_recomputeEntryPrefetch(entry)
 end
 
 function RemotePageSource:_fanOut(entry, ok, body, meta, err)
+    if not entry then
+        return
+    end
+    -- Detach dedup key first so callbacks re-requesting the same page start a fresh entry,
+    -- while preserving entry/handles during dispatch so reentrant cancelPrefetch/close work safely.
+    if entry.key ~= nil and self._inflight_by_key[entry.key] == entry then
+        self._inflight_by_key[entry.key] = nil
+    end
+    entry.pool_task_id = nil
     local listeners = entry.listeners or {}
-    self:_untrackEntry(entry)
     for i = 1, #listeners do
         local l = listeners[i]
-        if not l.cancelled and type(l.cb) == "function" then
-            l.cb(ok, body, shallowCopy(meta), err)
+        if not self._closed and not entry.cancelled and not l.cancelled and type(l.cb) == "function" then
+            pcall(l.cb, ok, body, shallowCopy(meta), err)
         end
     end
+    self:_untrackEntry(entry)
 end
 
-function RemotePageSource:_findEntry(task_id)
-    if task_id == nil then
+function RemotePageSource:_findEntryByPoolTaskId(pool_task_id)
+    if pool_task_id == nil then
         return nil
     end
-    local binding = self._handles[task_id]
-    if binding and binding.entry then
-        return binding.entry
-    end
-    local direct = self._inflight[task_id]
-    if direct then
-        return direct
-    end
     for _k, entry in pairs(self._inflight) do
-        if entry.pool_task_id == task_id then
+        if entry.pool_task_id == pool_task_id then
             return entry
         end
     end
@@ -407,7 +409,7 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
     -- identical request instead of issuing a duplicate HTTP download.
     local existing = self._inflight_by_key[inflight_key]
     if existing and not existing.cancelled and self._inflight[existing.id] == existing then
-        local handle_id = self:_allocListenerHandle(nil)
+        local handle_id = self:_allocListenerHandle()
         local listener = {
             handle_id = handle_id,
             cb = cb,
@@ -427,8 +429,9 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
     end
 
     self._next_handle_id = self._next_handle_id + 1
+    local first_handle_id = self:_allocListenerHandle()
     local first_listener = {
-        handle_id = nil,
+        handle_id = first_handle_id,
         cb = cb,
         is_prefetch = is_prefetch,
         cancelled = false,
@@ -443,6 +446,7 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
     }
     self._inflight[entry.id] = entry
     self._inflight_by_key[inflight_key] = entry
+    self._handles[first_handle_id] = { entry = entry, listener = first_listener }
     if is_prefetch then
         self._prefetch_tasks[entry.id] = entry
     end
@@ -565,15 +569,8 @@ function RemotePageSource:fetchSlotBytes(book_id, slot_item, render_profile, cb)
         return returned_tid
     end
 
-    local first_tid = dispatchAttempt(req, 1)
-    if self._inflight[entry.id] == entry and not entry.cancelled then
-        -- Prefer underlying pool task id for the initial listener for backward compatibility.
-        local handle_id = self:_allocListenerHandle(first_tid)
-        first_listener.handle_id = handle_id
-        self._handles[handle_id] = { entry = entry, listener = first_listener }
-        return handle_id
-    end
-    return entry.id
+    dispatchAttempt(req, 1)
+    return first_handle_id
 end
 
 function RemotePageSource:cancelPrefetch(task_id_or_nil)
@@ -602,7 +599,13 @@ function RemotePageSource:cancelPrefetch(task_id_or_nil)
             return true
         end
 
-        local entry = self:_findEntry(task_id_or_nil)
+        -- Opaque listener handle ("ps_*") already cancelled or completed: strict idempotent no-op.
+        if isListenerHandle(task_id_or_nil) then
+            return false
+        end
+
+        -- Backward-compatible raw pool_task_id path: never kill underlying task while interactive listeners exist.
+        local entry = self:_findEntryByPoolTaskId(task_id_or_nil)
         if entry then
             local active_interactive = select(2, self:_recomputeEntryPrefetch(entry))
             if active_interactive > 0 then
